@@ -146,6 +146,8 @@ internal object ThreadEventApply {
     /**
      * Applies one `text-delta` item (`{target: message|turn-item|plan, id, offset, chunk, occurredAt, ...}`). Returns null
      * when its base record is missing, not streaming, or its text length differs from `offset`, so the caller resyncs.
+     * Collapses updates to `messages`/`plans`, `turnItems`, `visibleTurnItems`, and `updatedAt` into a single shallow
+     * [LinkedHashMap] copy of [projection].
      */
     fun applyTextDelta(projection: JsonObject, delta: JsonObject, options: Options = Options()): JsonObject? {
         val id = delta.string("id").ifEmpty { return null }
@@ -172,22 +174,23 @@ internal object ThreadEventApply {
                         if (done) it["streaming"] = JsonPrimitive(false)
                     })
                 }
-                val next = if (message === existing) {
-                    projection.with("updatedAt", occurredAt)
-                } else {
-                    JsonObject(LinkedHashMap(projection).also {
-                        it["updatedAt"] = occurredAt
-                        it["messages"] = replaceAt(messages, index, message)
-                    })
+                val nextMessages = if (message === existing) null else replaceAt(messages, index, message)
+                val mirror = delta.string("mirrorItemId")
+                if (mirror.isEmpty()) {
+                    return commitTextDeltaProjection(projection, occurredAt, nextMessages = nextMessages)
                 }
-                val mirror = delta.string("mirrorItemId").ifEmpty { return next }
                 applyTurnItemTextDelta(
-                    next, mirror, "assistant_message", id, offset, chunk, occurredAt,
+                    projection, mirror, "assistant_message", id, offset, chunk, occurredAt,
                     delta["mirrorUpdatedAt"] ?: updatedAt, done, options,
                     reusedSourceText = existingText, reusedAppendedPrimitive = appendedPrimitive,
+                    extraFieldKey = if (nextMessages != null) "messages" else null,
+                    extraFieldValue = nextMessages,
                 )
             }
-            "turn-item" -> applyTurnItemTextDelta(projection, id, null, null, offset, chunk, occurredAt, delta["updatedAt"] ?: occurredAt, done, options)
+            "turn-item" -> applyTurnItemTextDelta(
+                projection, id, null, null, offset, chunk, occurredAt,
+                delta["updatedAt"] ?: occurredAt, done, options,
+            )
             "plan" -> {
                 val plans = projection["plans"] as? JsonArray ?: return null
                 val (index, existing) = findLastById(plans, "id", id) ?: return null
@@ -196,30 +199,54 @@ internal object ThreadEventApply {
                     existingMarkdown.length.toLong() != offset
                 ) return null
                 val appendedPrimitive = if (chunk.isNotEmpty()) JsonPrimitive(existingMarkdown + chunk) else null
-                val next = if (appendedPrimitive == null) {
-                    projection.with("updatedAt", occurredAt)
-                } else {
-                    val plan = existing.withReplaced("markdown", appendedPrimitive)
-                    JsonObject(LinkedHashMap(projection).also {
-                        it["updatedAt"] = occurredAt
-                        it["plans"] = replaceAt(plans, index, plan)
-                    })
+                val nextPlans = if (appendedPrimitive == null) null else replaceAt(plans, index, existing.withReplaced("markdown", appendedPrimitive))
+                val mirror = delta.string("mirrorItemId")
+                if (mirror.isEmpty()) {
+                    return commitTextDeltaProjection(projection, occurredAt, nextPlans = nextPlans)
                 }
-                val mirror = delta.string("mirrorItemId").ifEmpty { return next }
                 applyTurnItemTextDelta(
-                    next, mirror, "proposed_plan", id, offset, chunk, occurredAt,
+                    projection, mirror, "proposed_plan", id, offset, chunk, occurredAt,
                     delta["mirrorUpdatedAt"] ?: occurredAt, false, options,
                     reusedSourceText = existingMarkdown, reusedAppendedPrimitive = appendedPrimitive,
+                    extraFieldKey = if (nextPlans != null) "plans" else null,
+                    extraFieldValue = nextPlans,
                 )
             }
             else -> null
         }
     }
 
+    private fun commitTextDeltaProjection(
+        projection: JsonObject,
+        occurredAt: JsonElement,
+        nextMessages: JsonArray? = null,
+        nextPlans: JsonArray? = null,
+        nextTurnItems: JsonArray? = null,
+        nextVisibleTurnItems: JsonArray? = null,
+        extraFieldKey: String? = null,
+        extraFieldValue: JsonElement? = null,
+    ): JsonObject {
+        val updatedAtChanged = projection["updatedAt"] != occurredAt
+        if (!updatedAtChanged && nextMessages == null && nextPlans == null && nextTurnItems == null &&
+            nextVisibleTurnItems == null && extraFieldKey == null
+        ) {
+            return projection
+        }
+        return JsonObject(LinkedHashMap(projection).also { map ->
+            if (updatedAtChanged) map["updatedAt"] = occurredAt
+            if (nextMessages != null) map["messages"] = nextMessages
+            if (nextPlans != null) map["plans"] = nextPlans
+            if (extraFieldKey != null && extraFieldValue != null) map[extraFieldKey] = extraFieldValue
+            if (nextTurnItems != null) map["turnItems"] = nextTurnItems
+            if (nextVisibleTurnItems != null) map["visibleTurnItems"] = nextVisibleTurnItems
+        })
+    }
+
     private fun applyTurnItemTextDelta(
         projection: JsonObject, id: String, expectedType: String?, expectedRecordId: String?, offset: Long, chunk: String,
         occurredAt: JsonElement, updatedAt: JsonElement, done: Boolean, options: Options,
         reusedSourceText: String? = null, reusedAppendedPrimitive: JsonPrimitive? = null,
+        extraFieldKey: String? = null, extraFieldValue: JsonElement? = null,
     ): JsonObject? {
         val turnItems = projection["turnItems"] as? JsonArray ?: return null
         val (index, existing) = findLastById(turnItems, "id", id) ?: return null
@@ -255,15 +282,8 @@ internal object ThreadEventApply {
                 }
             })
         }
-        val next = if (!itemChanged) {
-            projection.with("updatedAt", occurredAt)
-        } else {
-            JsonObject(LinkedHashMap(projection).also {
-                it["updatedAt"] = occurredAt
-                it["turnItems"] = replaceAt(turnItems, index, item)
-            })
-        }
-        val visibleArray = next["visibleTurnItems"] as? JsonArray
+        val nextTurnItems = if (itemChanged) replaceAt(turnItems, index, item) else null
+        val visibleArray = projection["visibleTurnItems"] as? JsonArray
         val existingVisible = findLastById(visibleArray, "sourceItemId", id)
         if (visibleArray != null && existingVisible != null) {
             val (visIndex, prevRow) = existingVisible
@@ -271,20 +291,95 @@ internal object ThreadEventApply {
             if (prevRow.string("visibility") == "local" && prevRow["sourceThreadId"] == threadId &&
                 prevRow.obj("item").longField("ordinal") == item.longField("ordinal")
             ) {
-                if (!itemChanged && (prevRow["item"] === existing || prevRow["item"] == item)) return next
-                val updatedRow = JsonObject(linkedMapOf(
-                    "position" to JsonPrimitive(prevRow.position() ?: visIndex),
-                    "visibility" to JsonPrimitive("local"),
-                    "sourceThreadId" to threadId,
-                    "sourceItemId" to JsonPrimitive(id),
-                    "item" to item,
-                ))
-                return next.withReplaced("visibleTurnItems", replaceAt(visibleArray, visIndex, updatedRow))
+                val nextVisible = if (!itemChanged && (prevRow["item"] === existing || prevRow["item"] == item)) {
+                    null
+                } else {
+                    val updatedRow = JsonObject(linkedMapOf(
+                        "position" to JsonPrimitive(prevRow.position() ?: visIndex),
+                        "visibility" to JsonPrimitive("local"),
+                        "sourceThreadId" to threadId,
+                        "sourceItemId" to JsonPrimitive(id),
+                        "item" to item,
+                    ))
+                    replaceAt(visibleArray, visIndex, updatedRow)
+                }
+                return commitTextDeltaProjection(
+                    projection,
+                    occurredAt,
+                    nextTurnItems = nextTurnItems,
+                    nextVisibleTurnItems = nextVisible,
+                    extraFieldKey = extraFieldKey,
+                    extraFieldValue = extraFieldValue,
+                )
             }
         }
-        val rows = if (isVisible(next, item)) upsertVisibleTurnItem(next, item, options.partialTimeline, options.latestLocalTurnOrdinal)
-        else removeVisibleItem(rows(next), id)
-        return next.with("visibleTurnItems", JsonArray(rows))
+        val intermediate = commitTextDeltaProjection(
+            projection,
+            occurredAt,
+            nextTurnItems = nextTurnItems,
+            extraFieldKey = extraFieldKey,
+            extraFieldValue = extraFieldValue,
+        )
+        val rows = if (isVisible(intermediate, item)) upsertVisibleTurnItem(intermediate, item, options.partialTimeline, options.latestLocalTurnOrdinal)
+        else removeVisibleItem(rows(intermediate), id)
+        return intermediate.with("visibleTurnItems", JsonArray(rows))
+    }
+
+    /**
+     * Merges adjacent `text-delta` items in [items] starting at [startIndex] when they target the same
+     * `(target, id, mirrorItemId)`, have contiguous `offset == prevOffset + prevChunk.length`, and each predecessor
+     * has `done != true`. Preserves the first item's `offset` and the last item's metadata.
+     */
+    fun coalesceTextDeltaRun(
+        items: List<JsonObject>,
+        startIndex: Int,
+        knownSequence: Long?,
+    ): Pair<JsonObject, Int> {
+        val first = items[startIndex]
+        if (startIndex + 1 >= items.size || first.string("kind") != "text-delta" || first.flagTrue("done")) {
+            return first to (startIndex + 1)
+        }
+        val firstSeq = first.longField("sequence") ?: return first to (startIndex + 1)
+        if (knownSequence != null && firstSeq <= knownSequence) return first to (startIndex + 1)
+        val target = first.string("target").ifEmpty { return first to (startIndex + 1) }
+        val id = first.string("id").ifEmpty { return first to (startIndex + 1) }
+        val mirror = first.string("mirrorItemId")
+        val firstOffset = first.longField("offset") ?: return first to (startIndex + 1)
+        val firstChunk = (first["chunk"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return first to (startIndex + 1)
+        if (first["occurredAt"] == null) return first to (startIndex + 1)
+
+        var expectedOffset = firstOffset + firstChunk.length.toLong()
+        var lastSeq = firstSeq
+        var lastItem = first
+        var sb: StringBuilder? = null
+        var nextIndex = startIndex + 1
+        while (nextIndex < items.size) {
+            val candidate = items[nextIndex]
+            if (candidate.string("kind") != "text-delta") break
+            if (candidate.string("target") != target || candidate.string("id") != id || candidate.string("mirrorItemId") != mirror) break
+            val candSeq = candidate.longField("sequence") ?: break
+            if (candSeq <= lastSeq) break
+            val candOffset = candidate.longField("offset") ?: break
+            if (candOffset != expectedOffset) break
+            val candChunk = (candidate["chunk"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: break
+            if (candidate["occurredAt"] == null) break
+            val builder = sb ?: StringBuilder(firstChunk.length + candChunk.length + 64).also {
+                it.append(firstChunk)
+                sb = it
+            }
+            builder.append(candChunk)
+            expectedOffset += candChunk.length.toLong()
+            lastSeq = candSeq
+            lastItem = candidate
+            nextIndex++
+            if (candidate.flagTrue("done")) break
+        }
+        val mergedBuilder = sb ?: return first to (startIndex + 1)
+        val mergedMap = LinkedHashMap<String, JsonElement>(lastItem.size + 2)
+        mergedMap.putAll(lastItem)
+        mergedMap["offset"] = first.getValue("offset")
+        mergedMap["chunk"] = JsonPrimitive(mergedBuilder.toString())
+        return JsonObject(mergedMap) to nextIndex
     }
 
     private fun findLastById(array: JsonArray?, idKey: String, id: String): Pair<Int, JsonObject>? {
@@ -619,7 +714,10 @@ internal class ThreadLiveApply {
 
         sequence = snapshotSequence; latestLocalTurnOrdinal = latestOrdinal; stale = false
         var current = window
-        for (item in kept) {
+        var i = 0
+        while (i < kept.size) {
+            val (item, nextIdx) = ThreadEventApply.coalesceTextDeltaRun(kept, i, sequence)
+            i = nextIdx
             when (val outcome = receiveInternal(item, current, null, partial, trackWsMutation = false)) {
                 Outcome.Skip -> Unit
                 is Outcome.Applied -> current = outcome.projection

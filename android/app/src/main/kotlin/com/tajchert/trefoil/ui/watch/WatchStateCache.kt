@@ -35,12 +35,14 @@ private data class WatchDiskCachePayload(
  * Two-tier Watch snapshot cache:
  * 1. Disk-persisted home list (`threads` & `projects` per machine) loaded synchronously on cold
  *    start so Watch home opens instantly with cached conversations even offline or after process kill.
- * 2. In-memory LRU cache of the last 20 opened conversations (`messages`, `activities`, `runs`,
+ * 2. In-memory LRU cache of the last [maxCachedThreads] opened conversations (`messages`, `activities`, `runs`,
  *    model & runtime selection) so jumping back and forth never flashes blank screens.
  */
 internal class WatchStateCache(
     private val storage: WatchCacheStorage = WatchCacheStorage(),
-    private val maxCachedThreads: Int = 20,
+    private val maxCachedThreads: Int = 5,
+    private val maxMessagesPerThread: Int = 120,
+    private val maxActivitiesPerThread: Int = 200,
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -204,9 +206,11 @@ internal class WatchStateCache(
                     lastRecordedSelectedModel = state.selectedModel
                     lastRecordedSelectedModelOptions = state.selectedModelOptions
                     lastRecordedSelectedRuntimeMode = state.selectedRuntimeMode
+                    val cappedMessages = if (state.messages.size > maxMessagesPerThread) state.messages.takeLast(maxMessagesPerThread) else state.messages
+                    val cappedActivities = if (state.activities.size > maxActivitiesPerThread) state.activities.takeLast(maxActivitiesPerThread) else state.activities
                     threadSnapshots[key] = ThreadSnapshot(
-                        messages = if (hasTimeline) state.messages else prev!!.messages,
-                        activities = if (hasTimeline) state.activities else prev!!.activities,
+                        messages = if (hasTimeline) cappedMessages else prev!!.messages,
+                        activities = if (hasTimeline) cappedActivities else prev!!.activities,
                         runs = if (state.runs.isNotEmpty() || hasTimeline) state.runs else prev?.runs.orEmpty(),
                         selectedModel = state.selectedModel ?: prev?.selectedModel,
                         selectedModelOptions = if (state.selectedModelOptions.isNotEmpty() || state.selectedModel != null) {

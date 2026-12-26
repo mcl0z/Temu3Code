@@ -19,15 +19,8 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusTarget
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isAltPressed
-import androidx.compose.ui.input.key.isCtrlPressed
-import androidx.compose.ui.input.key.isMetaPressed
-import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
@@ -73,18 +66,23 @@ import com.tajchert.trefoil.ui.ports.PortsUiState
 import com.tajchert.trefoil.ui.ports.ThreadPortsChip
 import com.tajchert.trefoil.ui.htmlrender.HtmlPreviewThemeEffect
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
-import com.tajchert.trefoil.ui.adaptive.LocalFold
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.ThreadListChrome
 import com.tajchert.trefoil.ui.adaptive.WindowSpec
 import com.tajchert.trefoil.ui.adaptive.rememberTwoPaneState
 import com.tajchert.trefoil.ui.adaptive.resolvePanes
 import com.tajchert.trefoil.ui.adaptive.shellPolicy
+import com.tajchert.trefoil.ui.adaptive.zoomedFold
 import androidx.compose.ui.focus.FocusRequester
 import com.tajchert.trefoil.ui.adaptive.HingeAt
 import com.tajchert.trefoil.ui.adaptive.SidePanelMode
 import com.tajchert.trefoil.ui.ports.chipPorts
+import com.tajchert.trefoil.ui.shell.DesktopSidebarFooter
+import com.tajchert.trefoil.ui.shell.DesktopSidebarHeaderChrome
+import com.tajchert.trefoil.ui.shell.DesktopWindowTopStrip
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import com.tajchert.trefoil.ui.shell.SidePanel
+import com.tajchert.trefoil.ui.shell.SidePanelThreadTab
 import com.tajchert.trefoil.ui.shell.PanelAction
 import com.tajchert.trefoil.ui.shell.PanelActionsEffect
 import com.tajchert.trefoil.ui.shell.SidePanelAgents
@@ -92,6 +90,7 @@ import com.tajchert.trefoil.ui.shell.threadTabLabel
 import com.tajchert.trefoil.ui.shell.ThreadContextSidebar
 import com.tajchert.trefoil.ui.shell.ThreadContextSidebarActions
 import com.tajchert.trefoil.ui.shell.ThreadContextSidebarMinWindowWidth
+import com.tajchert.trefoil.ui.shell.ThreadContextSidebarPopover
 import com.tajchert.trefoil.ui.shell.ThreadContextSidebarToggle
 import com.tajchert.trefoil.ui.shell.shouldShowThreadContextSidebar
 import com.tajchert.trefoil.ui.shell.SidePanelTab
@@ -201,11 +200,22 @@ internal val LocalDeferConversationTimeline = androidx.compose.runtime.compositi
 
 private val EmptyListBanner: @Composable () -> Unit = {}
 
+private data class DesktopNavHistoryEntry(
+    val destination: ShellDestination,
+    val threadId: String?,
+)
+
+private const val MAX_DESKTOP_NAV_HISTORY = 40
+private const val MAX_INSPECTED_THREAD_TABS = 8
+
 private class StableShortcutHandlers(
     val commandPalette: () -> Boolean,
     val showShortcuts: () -> Boolean,
     val openSettings: () -> Boolean,
     val dismiss: () -> Boolean,
+    val zoomIn: () -> Boolean,
+    val zoomOut: () -> Boolean,
+    val zoomReset: () -> Boolean,
     val newThread: () -> Boolean,
     val findInThread: () -> Boolean,
     val searchThreads: () -> Boolean,
@@ -224,11 +234,14 @@ private class StableShortcutHandlers(
     val modalOpen: () -> Boolean,
     val onKeyEvent: (KeyEvent) -> Boolean,
 ) {
-    fun buildBindings(mask: Int): Map<ShortcutId, () -> Boolean> = buildMap(18) {
+    fun buildBindings(mask: Int): Map<ShortcutId, () -> Boolean> = buildMap(21) {
         put(ShortcutId.CommandPalette, commandPalette)
         put(ShortcutId.ShowShortcuts, showShortcuts)
         put(ShortcutId.OpenSettings, openSettings)
         put(ShortcutId.Dismiss, dismiss)
+        put(ShortcutId.ZoomIn, zoomIn)
+        put(ShortcutId.ZoomOut, zoomOut)
+        put(ShortcutId.ZoomReset, zoomReset)
         if ((mask and (1 shl 0)) != 0) put(ShortcutId.NewThread, newThread)
         put(ShortcutId.FindInThread, findInThread)
         put(ShortcutId.SearchThreads, searchThreads)
@@ -460,10 +473,19 @@ fun TrefoilApp(
         // inspected thread. Nothing live (a tunnel page, a screen stream) stays open behind a closed panel; switching tabs keeps all of it.
         // An issue opened from a thread chip is held for the panel's Issue tab until the panel closes.
         var panelIssueOpen by rememberSaveable { mutableStateOf(false) }
+        var sidePanelMaximized by rememberSaveable(environmentId) { mutableStateOf(false) }
+        var inspectedThreadHistory by rememberSaveable(environmentId, state.selectedThreadId) { mutableStateOf<List<String>>(emptyList()) }
+        LaunchedEffect(activeInspectorThreadId) {
+            val id = activeInspectorThreadId ?: return@LaunchedEffect
+            if (id !in inspectedThreadHistory) {
+                inspectedThreadHistory = (inspectedThreadHistory + id).takeLast(MAX_INSPECTED_THREAD_TABS)
+            }
+        }
         // On a phone the opened detail replaces the list; two panes keep it beside the list. Saved, with the controller holding the issue.
         var issueDetailOpen by rememberSaveable { mutableStateOf(false) }
         val closePanel: () -> Unit = {
             panelIssueOpen = false
+            sidePanelMaximized = false
             changesFocus = null
             if (portBrowser != null) onClosePortBrowser()
             screenFullscreen = false; onCloseScreen()
@@ -720,7 +742,6 @@ fun TrefoilApp(
             if (!state.localServers.live || selectedId == null) emptyList()
             else state.localServers.servers.filter { it.belongsToThread(selectedId) }
         }
-        val inboxUi = LocalInboxUi.current
         val latestNavigate by rememberUpdatedState(navigate)
         val latestOnDisconnect by rememberUpdatedState(onDisconnect)
         val latestOnOpenUsage by rememberUpdatedState(onOpenUsage)
@@ -733,9 +754,9 @@ fun TrefoilApp(
         val hasLimitOrderChange = onLimitOrderChange != null
         val latestOnUpdateThreadGroup by rememberUpdatedState(onUpdateThreadGroup)
         val hasUpdateThreadGroup = onUpdateThreadGroup != null
-        val inboxNeedsYou = inboxUi.aggregation.totalNeedsYou
         val isDesktop = settingsActions.isDesktop
         var contextSidebarOpen by rememberSaveable { mutableStateOf(true) }
+        var contextSidebarPopoverOpen by rememberSaveable(environmentId, state.selectedThreadId) { mutableStateOf(false) }
         var settingsSectionRequest by remember { mutableStateOf<Pair<Int, SettingsSection>?>(null) }
         val openPeerLinksSettings: () -> Unit = remember(handoff) {
             {
@@ -758,7 +779,6 @@ fun TrefoilApp(
             portsAvailable,
             issuesAvailable,
             pullRequestsOpenable,
-            inboxNeedsYou,
             keepConnected,
             agentNotifications,
             agentNotificationsOnlyWhenNeeded,
@@ -771,7 +791,7 @@ fun TrefoilApp(
                 onMachines = { latestNavigate(ShellDestination.Machines); showThread = false },
                 onConnectMachine = { adding = true },
                 onInbox = { latestNavigate(ShellDestination.Inbox) },
-                inboxNeedsYou = inboxNeedsYou,
+                inboxNeedsYou = 0,
                 onScreens = if (connected) ({ latestNavigate(ShellDestination.Screens) }) else null,
                 onDevServers = if (portsAvailable) ({ latestNavigate(ShellDestination.Servers) }) else null,
                 // Offline the screen shows cached limits; only a connection that can read usage fetches (the effect above covers a later connect).
@@ -944,44 +964,95 @@ fun TrefoilApp(
             val latestAppearance by rememberUpdatedState(appearance)
             val latestOnUpdateAppearance by rememberUpdatedState(effectiveSettingsActions.onUpdateAppearance)
             val handleRootKeyEvent: (KeyEvent) -> Boolean = remember(shortcutHost) {
-                { event ->
-                    val handledZoom = if (
-                        !shortcutHost.modalOpen() &&
-                        event.type == KeyEventType.KeyDown &&
-                        (event.isCtrlPressed || event.isMetaPressed) &&
-                        !event.isAltPressed
-                    ) {
-                        val cur = latestAppearance
-                        val curZoom = normalizeUiZoom(cur.uiZoom)
-                        when (event.key) {
-                            Key.Equals, Key.Plus, Key.NumPadAdd -> {
-                                val next = normalizeUiZoom(curZoom + UI_ZOOM_STEP)
-                                if (next != curZoom) latestOnUpdateAppearance(cur.copy(uiZoom = next))
-                                true
-                            }
-                            Key.Minus, Key.NumPadSubtract -> {
-                                val next = normalizeUiZoom(curZoom - UI_ZOOM_STEP)
-                                if (next != curZoom) latestOnUpdateAppearance(cur.copy(uiZoom = next))
-                                true
-                            }
-                            Key.Zero, Key.NumPad0 -> {
-                                if (curZoom != 1.0f) latestOnUpdateAppearance(cur.copy(uiZoom = 1.0f))
-                                true
-                            }
-                            else -> false
-                        }
-                    } else false
-                    handledZoom || shortcutHost.dispatch(event)
+                { event -> shortcutHost.dispatch(event) }
+            }
+            val rawDesktopChrome = LocalDesktopWindowChrome.current
+            val useDesktopSingleSidebar = rawDesktopChrome != null && rawDesktopChrome.unifiedSingleSidebar
+            // Lightweight navigation history stack for Desktop back/forward chrome buttons.
+            val desktopNavHistory = remember(environmentId) { mutableStateListOf<DesktopNavHistoryEntry>() }
+            var desktopNavHistoryIndex by remember(environmentId) { mutableIntStateOf(-1) }
+            var applyingDesktopHistory by remember(environmentId) { mutableStateOf(false) }
+            LaunchedEffect(useDesktopSingleSidebar, connected, destination, state.selectedThreadId, draft != null) {
+                if (!useDesktopSingleSidebar || !connected || draft != null) return@LaunchedEffect
+                val entry = DesktopNavHistoryEntry(
+                    destination = destination,
+                    threadId = if (destination == ShellDestination.Threads) state.selectedThreadId else null,
+                )
+                if (applyingDesktopHistory) {
+                    applyingDesktopHistory = false
+                    return@LaunchedEffect
+                }
+                val current = desktopNavHistory.getOrNull(desktopNavHistoryIndex)
+                if (current == entry) return@LaunchedEffect
+                while (desktopNavHistory.size > desktopNavHistoryIndex + 1) {
+                    desktopNavHistory.removeAt(desktopNavHistory.lastIndex)
+                }
+                desktopNavHistory.add(entry)
+                if (desktopNavHistory.size > MAX_DESKTOP_NAV_HISTORY) {
+                    desktopNavHistory.removeAt(0)
+                }
+                desktopNavHistoryIndex = desktopNavHistory.lastIndex
+            }
+            val applyDesktopHistoryEntry: (DesktopNavHistoryEntry) -> Unit = { entry ->
+                applyingDesktopHistory = true
+                if (entry.destination != destination) {
+                    navigate(entry.destination)
+                }
+                if (entry.destination == ShellDestination.Threads) {
+                    onClosePortBrowser()
+                    val tid = entry.threadId
+                    if (tid != null && tid != state.selectedThreadId) {
+                        select(tid)
+                    } else if (tid == null) {
+                        cancelDraft()
+                        showThread = false
+                    }
                 }
             }
+            val desktopCanGoBack = desktopNavHistoryIndex > 0
+            val desktopCanGoForward = desktopNavHistoryIndex in 0 until (desktopNavHistory.size - 1)
+            val desktopGoBack: () -> Unit = {
+                if (desktopNavHistoryIndex > 0) {
+                    desktopNavHistoryIndex -= 1
+                    applyDesktopHistoryEntry(desktopNavHistory[desktopNavHistoryIndex])
+                }
+            }
+            val desktopGoForward: () -> Unit = {
+                if (desktopNavHistoryIndex in 0 until (desktopNavHistory.size - 1)) {
+                    desktopNavHistoryIndex += 1
+                    applyDesktopHistoryEntry(desktopNavHistory[desktopNavHistoryIndex])
+                }
+            }
+            val enrichedDesktopChrome = remember(
+                rawDesktopChrome,
+                desktopCanGoBack,
+                desktopCanGoForward,
+                desktopGoBack,
+                desktopGoForward,
+            ) {
+                rawDesktopChrome?.copy(
+                    canGoBack = desktopCanGoBack,
+                    canGoForward = desktopCanGoForward,
+                    onGoBack = desktopGoBack,
+                    onGoForward = desktopGoForward,
+                )
+            }
             // The window decides how many panes exist; every screen sizes itself from the container it is given.
+            CompositionLocalProvider(LocalDesktopWindowChrome provides enrichedDesktopChrome) {
             BoxWithConstraints(Modifier.padding(padding).fillMaxSize().onPreviewKeyEvent(handleRootKeyEvent)
                 .onFocusChanged { rootHasFocus = it.hasFocus }.focusRequester(rootFocus).focusTarget()) {
                 // Without a machine there is no rail, so a split window's start region begins at the window edge (the hinge itself does not move).
                 // The target is attached once this subcomposition lays out; a field, Tab or a tap that took focus first keeps it.
                 LaunchedEffect(Unit) { withFrameNanos { }; if (!rootHasFocus) rootFocus.requestFocus() }
-                val policy = shellPolicy(WindowSpec(maxWidth.value, maxHeight.value, LocalFold.current)).let { if (!connected && it.splitFold != null) it.copy(rail = false) else it }
+                val rawPolicy = shellPolicy(WindowSpec(maxWidth.value, maxHeight.value, zoomedFold()))
+                    .let { if (!connected && it.splitFold != null) it.copy(rail = false) else it }
+                val policy = if (useDesktopSingleSidebar && rawPolicy.twoPane && rawPolicy.splitFold == null) {
+                    rawPolicy.copy(rail = false, listCollapsible = true)
+                } else {
+                    rawPolicy
+                }
                 val twoPane = policy.twoPane
+                val hasDesktopSidebarNav = useDesktopSingleSidebar && connected && twoPane && policy.splitFold == null
                 SideEffect { wideLayout = twoPane }
                 val listState = rememberShellListState(policy, environmentId, start.listCollapsed)
                 // The Issues destination's own list width, never collapsed (the thread list's collapsed flag belongs to Threads).
@@ -1047,7 +1118,7 @@ fun TrefoilApp(
                 val listHidden by remember(twoPane, panesState) {
                     derivedStateOf { twoPane && panesState.value.list == 0f }
                 }
-                val nav = navChrome(policy.rail, twoPane, policy.compactHeight, connected)
+                val nav = if (hasDesktopSidebarNav) NavChrome.Header else navChrome(policy.rail, twoPane, policy.compactHeight, connected)
                 LaunchedEffect(nav) {
                     if (nav != NavChrome.Drawer && drawerState.isOpen) {
                         drawerState.snapTo(DrawerValue.Closed)
@@ -1115,7 +1186,6 @@ fun TrefoilApp(
                     twoPane = twoPane,
                     showConversation = showThread && (state.selectedThreadId != null || draft != null),
                 )
-                val initialRouteZOffset = remember { shellRouteDepth(shellRoute) }
                 val back = shellBack(destination, connected, browserHosted, twoPane, showThread, backParent != null, panelDocked = docked, besideRail = besideRail, inspectorOpen = inspectorShown,
                     issueDetailOpen = showIssues && issueOpen && !issuesTwoPane, listHidden = listHidden)
                 PlatformBackHandler(back != null) {
@@ -1210,7 +1280,7 @@ fun TrefoilApp(
                 // the hinge). Not while the keyboard layouts override the list, nor where a side panel already replaced it (the list is hidden).
                 // Never with the header chrome (compact height): the list header is then the only navigation, so the list must stay.
                 val canFullScreen = twoPane && !secondaryHosted && destination == ShellDestination.Threads && hasConversation && connected &&
-                    !listHidden && transient == TransientList.None && (policy.listCollapsible || split) && nav != NavChrome.Header
+                    !listHidden && transient == TransientList.None && (policy.listCollapsible || split) && (nav != NavChrome.Header || hasDesktopSidebarNav)
                 val goFullScreen: () -> Unit = { listState.collapsed = true; focusRequest = showListFocus }
                 // A hinge in full screen without a thread would centre the empty state across the hinge: the list comes back instead.
                 val emptyFullScreen = connected && split && !secondaryHosted && !hasConversation && listState.collapsed
@@ -1299,6 +1369,16 @@ fun TrefoilApp(
                     hasConversation &&
                     draft == null &&
                     windowWidthDp >= ThreadContextSidebarMinWindowWidth
+                val canShowContextPopover = twoPane &&
+                    connected &&
+                    hasConversation &&
+                    draft == null &&
+                    !(canShowContextSidebar && !docked)
+                LaunchedEffect(canShowContextPopover) {
+                    if (!canShowContextPopover && contextSidebarPopoverOpen) {
+                        contextSidebarPopoverOpen = false
+                    }
+                }
                 val showContextSidebar = shouldShowThreadContextSidebar(
                     windowWidthDp = windowWidthDp,
                     twoPane = twoPane,
@@ -1319,8 +1399,8 @@ fun TrefoilApp(
                 // The threads are on screen in every layout of this destination: both panes, the conversation alone, or a narrow window's list alone.
                 val threadsVisible = destination == ShellDestination.Threads && !secondaryHosted && draft == null && live
                 val conversationActions = selectedThreadActionsVisible(twoPane, showThread, draft, state.selectedThreadId) && !secondaryHosted
-                val railOrDrawer = nav == NavChrome.Rail || nav == NavChrome.Drawer
-                val showThreadList: Boolean = twoPane && !secondaryHosted && (listHidden || canFullScreen || (nav != NavChrome.Header && policy.listCollapsible))
+                val railOrDrawer = nav == NavChrome.Rail || nav == NavChrome.Drawer || hasDesktopSidebarNav
+                val showThreadList: Boolean = twoPane && !secondaryHosted && (listHidden || canFullScreen || ((nav != NavChrome.Header || hasDesktopSidebarNav) && policy.listCollapsible))
                 val stepThread: (Int) -> Boolean = { step ->
                     val target = if (threadsVisible) adjacentThreadId(listedThreadIds(state.threads), state.selectedThreadId, step) else null
                     if (target != null && target != state.selectedThreadId) { select(target); true } else false
@@ -1333,10 +1413,11 @@ fun TrefoilApp(
                     (nav == NavChrome.Drawer && drawerState.isOpen) ||
                     recentSwitcher != null ||
                     commandPaletteOpen
+                val inboxUiForRefresh = if (showInbox) LocalInboxUi.current else null
                 // Refresh follows the screen in front and the same enabled rule as its refresh button.
                 val refreshMode = when {
                     machines || browserHosted || (showPorts && portsAvailable) -> 0
-                    showInbox -> if (!inboxUi.isRefreshing) 1 else 0
+                    showInbox -> if (inboxUiForRefresh != null && !inboxUiForRefresh.isRefreshing) 1 else 0
                     showUsage -> if (usageOfflineNotice(state.connection, state.canReadUsage) == null) 2 else 0
                     showIssues -> if (live && !issues.list.refreshing && !issues.list.loading) 3 else 0
                     showScreens -> if (!screenFullscreen && live && (state.canRead || state.canWrite) && !state.screens.loading) 4 else 0
@@ -1371,7 +1452,7 @@ fun TrefoilApp(
                 val latestToggleOpen = rememberUpdatedState(toggleOpen)
                 val latestShortcutOpenAgents = rememberUpdatedState(openAgents)
                 val latestRefreshMode = rememberUpdatedState(refreshMode)
-                val latestInboxUi = rememberUpdatedState(inboxUi)
+                val latestInboxUiForRefresh = rememberUpdatedState(inboxUiForRefresh)
                 val latestOnRefreshUsage = rememberUpdatedState(onRefreshUsage)
                 val latestShortcutIssues = rememberUpdatedState(issues)
                 val latestOnRefreshScreens = rememberUpdatedState(onRefreshScreens)
@@ -1396,6 +1477,8 @@ fun TrefoilApp(
                 val latestShowFiles = rememberUpdatedState(showFiles)
                 val latestShowPullRequestList = rememberUpdatedState(showPullRequestList)
                 val latestCommandPaletteOpen = rememberUpdatedState(commandPaletteOpen)
+                val appUpdateModalOpen = LocalAppUpdateUi.current?.state?.modalMode?.let { it != AppUpdateModalMode.Hidden } == true
+                val latestAppUpdateModalOpen = rememberUpdatedState(appUpdateModalOpen)
                 val latestDestination = rememberUpdatedState(destination)
                 val latestTwoPane = rememberUpdatedState(twoPane)
                 val latestShowThread = rememberUpdatedState(showThread)
@@ -1410,7 +1493,7 @@ fun TrefoilApp(
                 val stableShortcuts = remember(shortcutHost) {
                     val modalOpenCheck: () -> Boolean = {
                         creating || latestProjectAddFlow.value || adding || sshConnecting || latestSshLogin.value != null || latestSshHostKey.value != null || pairing ||
-                            latestCommandPaletteOpen.value ||
+                            latestCommandPaletteOpen.value || latestAppUpdateModalOpen.value ||
                             shortcutsOpen || latestSwipeSettings.value || latestThreadWriteReport.value != null || showAgents || latestShowFiles.value || latestShowPullRequestList.value ||
                             (latestShowIssueLinks.value && latestShortcutIssueLinks.value.isNotEmpty()) ||
                             (latestPresentation.value.agentsSheet && latestHasRoster.value) ||
@@ -1423,6 +1506,26 @@ fun TrefoilApp(
                         openSettings = { latestNavigate(ShellDestination.Settings); true },
                         // Escape is system Back: the same dispatcher, so the same stack. With nothing enabled the activity would finish, so Escape stays unhandled.
                         dismiss = { if (latestCanNavigateBack.value) latestBackAction.value?.let { it(); true } ?: false else false },
+                        zoomIn = {
+                            val cur = latestAppearance
+                            val curZoom = normalizeUiZoom(cur.uiZoom)
+                            val next = normalizeUiZoom(curZoom + UI_ZOOM_STEP)
+                            if (next != curZoom) latestOnUpdateAppearance(cur.copy(uiZoom = next))
+                            true
+                        },
+                        zoomOut = {
+                            val cur = latestAppearance
+                            val curZoom = normalizeUiZoom(cur.uiZoom)
+                            val next = normalizeUiZoom(curZoom - UI_ZOOM_STEP)
+                            if (next != curZoom) latestOnUpdateAppearance(cur.copy(uiZoom = next))
+                            true
+                        },
+                        zoomReset = {
+                            val cur = latestAppearance
+                            val curZoom = normalizeUiZoom(cur.uiZoom)
+                            if (curZoom != 1.0f) latestOnUpdateAppearance(cur.copy(uiZoom = 1.0f))
+                            true
+                        },
                         newThread = { if (latestNewThreadEnabled.value) { creatingProject = null; creating = true; true } else false },
                         findInThread = {
                             if (latestActiveConversationForFind.value) {
@@ -1467,7 +1570,7 @@ fun TrefoilApp(
                         openAgents = { latestShortcutOpenAgents.value(); true },
                         refresh = {
                             when (latestRefreshMode.value) {
-                                1 -> { latestInboxUi.value.onRefreshAll(); true }
+                                1 -> { latestInboxUiForRefresh.value?.onRefreshAll(); true }
                                 2 -> { latestOnRefreshUsage.value(); true }
                                 3 -> { latestShortcutIssues.value.onRefreshList(); true }
                                 4 -> { latestOnRefreshScreens.value(); true }
@@ -1528,12 +1631,20 @@ fun TrefoilApp(
                 }
                 val collapseListAction: () -> Unit = remember(listState) { { listState.collapsed = true } }
                 val openDrawerAction: () -> Unit = remember(uiScope, drawerState) { { uiScope.launch { drawerState.open() } } }
-                val listChrome = remember(nav, policy.listCollapsible, policy.rail, collapseListAction, openDrawerAction) {
-                    if (nav == NavChrome.Header) ThreadListChrome() else ThreadListChrome(
-                        onCollapse = if (policy.listCollapsible) collapseListAction else null,
-                        onOpenNavigation = if (nav == NavChrome.Drawer) openDrawerAction else null,
-                        railPresent = policy.rail,
-                    )
+                val listChrome = remember(nav, hasDesktopSidebarNav, policy.listCollapsible, policy.rail, collapseListAction, openDrawerAction) {
+                    when {
+                        hasDesktopSidebarNav -> ThreadListChrome(
+                            onCollapse = null,
+                            onOpenNavigation = null,
+                            railPresent = true,
+                        )
+                        nav == NavChrome.Header -> ThreadListChrome()
+                        else -> ThreadListChrome(
+                            onCollapse = if (policy.listCollapsible) collapseListAction else null,
+                            onOpenNavigation = if (nav == NavChrome.Drawer) openDrawerAction else null,
+                            railPresent = policy.rail,
+                        )
+                    }
                 }
                 // A pick from the list beside another destination goes to Threads with that thread, as the rail's Threads entry does.
                 // Beside a hinge that list is shown despite full screen, so picking from it leaves full screen too.
@@ -1580,8 +1691,7 @@ fun TrefoilApp(
                         )
                     }
                 } else null
-                val inboxUi = com.tajchert.trefoil.ui.inbox.LocalInboxUi.current
-                val bannerMachineBadge = if (inboxUi.savedEnvironments.size > 1) shellState.environment?.name else null
+                val bannerMachineBadge = if (savedEnvironments.size > 1) shellState.environment?.name else null
                 val listBanner: @Composable () -> Unit = remember(
                     twoPane,
                     shellState,
@@ -1620,34 +1730,52 @@ fun TrefoilApp(
                 }
                 val listSelectedId = if (twoPane && draft == null) state.selectedThreadId else null
                 val list: @Composable (Modifier) -> Unit = { modifier ->
-                    Box(modifier.statusBarsPadding().then(if (twoPane) Modifier.paneGroup(tr("Thread list", "对话列表"), PaneOrder.List).then(trackFocus(PaneFocus.List)) else Modifier)) {
-                        conversationState.SaveableStateProvider("thread-list:${frozenOrLiveThreadListSlice.environment?.id}") {
-                            CompositionLocalProvider(LocalThreadListDerivedCache provides threadListDerivedCache) {
-                                ThreadList(
-                                    slice = frozenOrLiveThreadListSlice,
-                                    readMenuState = readThreadListMenuState,
-                                    select = stableListSelect,
-                                    create = onNavNewThread,
-                                    onAction = onThreadAction,
-                                    selectedId = listSelectedId,
-                                    shell = shell,
-                                    isRefreshing = isRefreshing,
-                                    onRefresh = onRefresh,
-                                    onLoadOlder = onLoadOlderThreads,
-                                    onLoadArchived = settingsActions.onLoadArchivedThreads,
-                                    composerDrafts = composerDrafts,
-                                    onOpenDraft = onOpenDraftProject,
-                                    onDiscardDraft = discardDraft,
-                                    // Two panes show one banner above both panes (ShellPanes); the phone keeps it in the list.
-                                    banner = frozenOrLiveListBanner,
-                                    chrome = listChrome,
-                                    swipes = swipeActions,
-                                    onWrite = onThreadWrites,
-                                    recentSearches = resolvedRecentSearches,
-                                    exitsOnSelect = !twoPane,
-                                )
+                    val listModifier = modifier.statusBarsPadding().then(if (twoPane) Modifier.paneGroup(tr("Thread list", "对话列表"), PaneOrder.List).then(trackFocus(PaneFocus.List)) else Modifier)
+                    val listBody: @Composable (Modifier) -> Unit = { bodyMod ->
+                        Box(bodyMod) {
+                            conversationState.SaveableStateProvider("thread-list:${frozenOrLiveThreadListSlice.environment?.id}") {
+                                CompositionLocalProvider(LocalThreadListDerivedCache provides threadListDerivedCache) {
+                                    ThreadList(
+                                        slice = frozenOrLiveThreadListSlice,
+                                        readMenuState = readThreadListMenuState,
+                                        select = stableListSelect,
+                                        create = onNavNewThread,
+                                        onAction = onThreadAction,
+                                        selectedId = listSelectedId,
+                                        shell = shell,
+                                        isRefreshing = isRefreshing,
+                                        onRefresh = onRefresh,
+                                        onLoadOlder = onLoadOlderThreads,
+                                        onLoadArchived = settingsActions.onLoadArchivedThreads,
+                                        composerDrafts = composerDrafts,
+                                        onOpenDraft = onOpenDraftProject,
+                                        onDiscardDraft = discardDraft,
+                                        // Two panes show one banner above both panes (ShellPanes); the phone keeps it in the list.
+                                        banner = frozenOrLiveListBanner,
+                                        chrome = listChrome,
+                                        swipes = swipeActions,
+                                        onWrite = onThreadWrites,
+                                        recentSearches = resolvedRecentSearches,
+                                        exitsOnSelect = !twoPane,
+                                    )
+                                }
                             }
                         }
+                    }
+                    if (hasDesktopSidebarNav && enrichedDesktopChrome != null) {
+                        Column(listModifier) {
+                            if (!enrichedDesktopChrome.isWindows) {
+                                DesktopSidebarHeaderChrome(
+                                    chrome = enrichedDesktopChrome,
+                                    model = navModel,
+                                    onCollapseSidebar = if (policy.listCollapsible) collapseListAction else null,
+                                )
+                            }
+                            listBody(Modifier.weight(1f).fillMaxWidth())
+                            DesktopSidebarFooter(model = navModel)
+                        }
+                    } else {
+                        listBody(listModifier)
                     }
                 }
                 val currentThreads by rememberUpdatedState(state.threads)
@@ -1721,16 +1849,6 @@ fun TrefoilApp(
                                     target != null
                                 }
                             }
-                            val sendMoveOnUi = rememberSendMoveOnUi(
-                                needsYouThreads = needsYouThreads,
-                                openThreadId = openThreadId,
-                                aggregation = inboxUi.aggregation,
-                                currentEnvironmentId = state.environment?.id,
-                                openAttention = openAttention,
-                                openRemoteEntry = inboxUi.onOpenEntry,
-                                uiScope = uiScope,
-                                snackbar = snackbar,
-                            )
                             val knownConversationWidthDp by remember(panesState) {
                                 derivedStateOf { panesState.value.conversation.takeIf { it > 0f } ?: Float.NaN }
                             }
@@ -1753,8 +1871,10 @@ fun TrefoilApp(
                                 budget.menuFullScreen,
                                 budget.toggle,
                                 canShowContextSidebar,
+                                canShowContextPopover,
                                 docked,
                                 contextSidebarOpen,
+                                contextSidebarPopoverOpen,
                                 hasCheckpoints,
                                 roster != null,
                                 roster?.liveCount,
@@ -1786,24 +1906,7 @@ fun TrefoilApp(
                                         }
                                     } else if (actionsVisibleForQuickActions) {
                                         val hasContextToggle = canShowContextSidebar && !docked
-                                        if (hasContextToggle) {
-                                            add(
-                                                HeaderQuickAction(
-                                                    id = "context_sidebar",
-                                                    icon = TfIcons.PanelRight,
-                                                    label = if (contextSidebarOpen) {
-                                                        if (headerQuickActionsChinese) "隐藏上下文侧栏" else "Hide context sidebar"
-                                                    } else {
-                                                        if (headerQuickActionsChinese) "显示上下文侧栏" else "Show context sidebar"
-                                                    },
-                                                    priority = 20,
-                                                    displayOrder = 85,
-                                                    active = contextSidebarOpen,
-                                                    testTag = "conversation-context-sidebar-button",
-                                                    onClick = { contextSidebarOpen = !contextSidebarOpen },
-                                                ),
-                                            )
-                                        } else if (budget.toggle) {
+                                        if (budget.toggle) {
                                             add(
                                                 HeaderQuickAction(
                                                     id = "side_panel",
@@ -1813,10 +1916,45 @@ fun TrefoilApp(
                                                     } else {
                                                         if (headerQuickActionsChinese) "打开侧面板" else "Open side panel"
                                                     },
-                                                    priority = 24,
-                                                    displayOrder = 85,
+                                                    priority = 20,
+                                                    displayOrder = 88,
                                                     active = docked,
                                                     onClick = { latestToggleOpen.value() },
+                                                ),
+                                            )
+                                        }
+                                        if (hasContextToggle) {
+                                            add(
+                                                HeaderQuickAction(
+                                                    id = "context_sidebar",
+                                                    icon = TfIcons.Layers,
+                                                    label = if (contextSidebarOpen) {
+                                                        if (headerQuickActionsChinese) "隐藏上下文侧栏" else "Hide context sidebar"
+                                                    } else {
+                                                        if (headerQuickActionsChinese) "显示上下文侧栏" else "Show context sidebar"
+                                                    },
+                                                    priority = 26,
+                                                    displayOrder = 84,
+                                                    active = contextSidebarOpen,
+                                                    testTag = "conversation-context-sidebar-button",
+                                                    onClick = { contextSidebarOpen = !contextSidebarOpen },
+                                                ),
+                                            )
+                                        } else if (canShowContextPopover) {
+                                            add(
+                                                HeaderQuickAction(
+                                                    id = "context_sidebar",
+                                                    icon = TfIcons.Layers,
+                                                    label = if (contextSidebarPopoverOpen) {
+                                                        if (headerQuickActionsChinese) "隐藏对话概览" else "Hide thread overview"
+                                                    } else {
+                                                        if (headerQuickActionsChinese) "显示对话概览" else "Show thread overview"
+                                                    },
+                                                    priority = 28,
+                                                    displayOrder = 84,
+                                                    active = contextSidebarPopoverOpen,
+                                                    testTag = "conversation-context-sidebar-button",
+                                                    onClick = { contextSidebarPopoverOpen = !contextSidebarPopoverOpen },
                                                 ),
                                             )
                                         }
@@ -1926,10 +2064,17 @@ fun TrefoilApp(
                                     }
                                 }
                             }
+                            ProvideSendMoveOnLocal(
+                                needsYouThreads = needsYouThreads,
+                                openThreadId = openThreadId,
+                                currentEnvironmentId = state.environment?.id,
+                                openAttention = openAttention,
+                                uiScope = uiScope,
+                                snackbar = snackbar,
+                            ) {
                             CompositionLocalProvider(
                                 LocalTimelineFoldMemo provides timelineFolds,
                                 LocalChangesEntry provides changesEntry,
-                                LocalSendMoveOn provides sendMoveOnUi,
                                 LocalFileLinks provides fileLinks,
                                 LocalKnownConversationWidthDp provides knownConversationWidthDp,
                             ) {
@@ -2055,7 +2200,7 @@ fun TrefoilApp(
                                                         val threadBrowsers = remember(state.screens, state.selectedThreadId) {
                                                             state.screens.browsersFor(state.selectedThreadId)
                                                         }
-                                                        val hasContextToggle = canShowContextSidebar && !docked
+                                                        val hasContextToggle = (canShowContextSidebar && !docked) || canShowContextPopover
                                                         val showBrowserMenu = threadBrowsers.isNotEmpty() && "browser" !in visibleActionIds
                                                         val showAgentsMenu = roster != null && "agents" !in visibleActionIds
                                                         val showServersMenu = portsAvailable && "servers" !in visibleActionIds
@@ -2145,15 +2290,21 @@ fun TrefoilApp(
                                                             )
                                                         }
                                                         if (showContextToggleMenu) {
+                                                            val inlineMode = canShowContextSidebar && !docked
+                                                            val openNow = if (inlineMode) contextSidebarOpen else contextSidebarPopoverOpen
                                                             DropdownMenuItem(
                                                                 text = {
                                                                     Text(
-                                                                        if (contextSidebarOpen) tr("Hide context sidebar", "隐藏上下文侧栏")
-                                                                        else tr("Show context sidebar", "显示上下文侧栏"),
+                                                                        if (openNow) tr("Hide thread overview", "隐藏对话概览")
+                                                                        else tr("Show thread overview", "显示对话概览"),
                                                                     )
                                                                 },
                                                                 leadingIcon = { Icon(TfIcons.PanelRight, null, Modifier.size(18.dp)) },
-                                                                onClick = { close(); contextSidebarOpen = !contextSidebarOpen },
+                                                                onClick = {
+                                                                    close()
+                                                                    if (inlineMode) contextSidebarOpen = !contextSidebarOpen
+                                                                    else contextSidebarPopoverOpen = !contextSidebarPopoverOpen
+                                                                },
                                                             )
                                                         }
                                                         if (showSidePanelMenu) {
@@ -2360,14 +2511,65 @@ fun TrefoilApp(
                                                         modifier = Modifier.navigationBarsPadding(),
                                                     )
                                                 }) else null,
-                                                // A collapsed list: "Show thread list" first, then the parent arrow of a subagent child.
-                                                navigationIcon = if (listHidden) ({ Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    ShowThreadListButton(otherNeedsYou, showList, showListFocus)
-                                                    if (targetBackParent != null) ParentBackButton(otherNeedsYou) { select(targetBackParent.id) }
-                                                } }) else null)
+                                                // A collapsed list: "Show thread list" first (unless DesktopWindowTopStrip already renders it), then the parent arrow of a subagent child.
+                                                navigationIcon = if (listHidden) {
+                                                    val desktopStripHandlesExpand = hasDesktopSidebarNav && enrichedDesktopChrome != null
+                                                    if (desktopStripHandlesExpand && targetBackParent == null) {
+                                                        null
+                                                    } else {
+                                                        {
+                                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                                if (!desktopStripHandlesExpand) {
+                                                                    ShowThreadListButton(otherNeedsYou, showList, showListFocus)
+                                                                }
+                                                                if (targetBackParent != null) ParentBackButton(otherNeedsYou) { select(targetBackParent.id) }
+                                                            }
+                                                        }
+                                                    }
+                                                } else null)
+                                        }
+                                        if (isCurrent && contextSidebarPopoverOpen && canShowContextPopover) {
+                                            val popoverProject = remember(state.projects, selectedThread?.projectId) {
+                                                selectedThread?.projectId?.let { pid -> state.projects.firstOrNull { it.id == pid } }
+                                            }
+                                            val popoverActions = remember(
+                                                hasCheckpoints,
+                                                hasPullRequests,
+                                                portsAvailable,
+                                                roster,
+                                                workspace.canMove,
+                                                state.threadHandoffSupported,
+                                                state.canWriteThreads,
+                                                state.connection,
+                                                selectedThread?.handoff,
+                                            ) {
+                                                ThreadContextSidebarActions(
+                                                    onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,
+                                                    onOpenPullRequest = if (hasPullRequests) openPullRequest else null,
+                                                    onOpenServers = if (portsAvailable) openServers else null,
+                                                    onOpenAgents = if (roster != null) openAgents else null,
+                                                    onOpenThread = openSideThread,
+                                                    onOpenHandoffThere = handoff.onOpenThere,
+                                                    onContinueElsewhere = if (canStartThreadHandoff(state)) handoff.onContinueElsewhere else null,
+                                                    onManagePeerLinks = openPeerLinksSettings,
+                                                    onChangeProject = if (workspace.canMove) ({ workspace.onOpenSheet(WorkspaceMoveMode.Project) }) else null,
+                                                    onCompactContext = { onSend("/compact") },
+                                                    onClose = { contextSidebarPopoverOpen = false },
+                                                )
+                                            }
+                                            ThreadContextSidebarPopover(
+                                                state = state,
+                                                thread = selectedThread,
+                                                project = popoverProject,
+                                                backParent = backParent,
+                                                threadServers = threadServers,
+                                                actions = popoverActions,
+                                                onDismiss = { contextSidebarPopoverOpen = false },
+                                            )
                                         }
                                     }
                                 }
+                            }
                             }
                         }
                     }
@@ -2403,7 +2605,6 @@ fun TrefoilApp(
                         modifier = m,
                         state = state,
                         shellState = shellState,
-                        inboxUi = inboxUi,
                         usage = usage,
                         usageTab = usageTab,
                         usageOpenRequest = usageOpenRequest,
@@ -2477,9 +2678,62 @@ fun TrefoilApp(
                                 )
                             },
                             list = { list(Modifier.fillMaxSize()) }, detail = { detail(Modifier.fillMaxSize()) }, transient = transient,
+                            sidePanelMaximized = sidePanelMaximized,
+                            onSidePanelMaximizedChange = { sidePanelMaximized = it },
                             sidePanel = if (docked && panelTab != null) ({
-                                SidePanel(panelTabs, panelTab, panelDisabled, openPanelTab, closePanelToToggle, panelTabsFocus,
-                                    Modifier.statusBarsPadding().windowInsetsPadding(BottomBarsAndIme), actions = panelHost.shown, threadLabel = threadTabLabel(inspectorKind)) { tab ->
+                                val inspectedTabs = remember(inspectedThreadHistory, state.threads, state.subagents, state.connection) {
+                                    inspectedThreadHistory.map { tid ->
+                                        val summary = state.threads.firstOrNull { it.id == tid }
+                                        val sub = state.subagents.firstOrNull { it.childThreadId == tid }
+                                        val kind = summary?.sideThreadKind()
+                                        val title = summary?.title?.takeIf { it.isNotBlank() }
+                                            ?: sub?.title?.takeIf { it.isNotBlank() }
+                                            ?: sub?.driver?.takeIf { it.isNotBlank() }
+                                            ?: ""
+                                        val ind = summary?.let { threadIndicator(it, state.connection) }
+                                        val needs = ind?.kind == "input" || ind?.kind == "attention" || (sub?.isActive == true && sub.hasPendingRequest)
+                                        val working = ind?.kind == "working" || sub?.isActive == true
+                                        SidePanelThreadTab(
+                                            threadId = tid,
+                                            title = title,
+                                            isSideChat = kind == SideThreadKind.SideChat,
+                                            working = working,
+                                            needsYou = needs,
+                                        )
+                                    }
+                                }
+                                SidePanel(
+                                    tabs = panelTabs,
+                                    selected = panelTab,
+                                    disabled = panelDisabled,
+                                    onSelect = openPanelTab,
+                                    onClose = closePanelToToggle,
+                                    tabsFocus = panelTabsFocus,
+                                    modifier = Modifier.statusBarsPadding().windowInsetsPadding(BottomBarsAndIme),
+                                    actions = panelHost.shown,
+                                    threadLabel = threadTabLabel(inspectorKind),
+                                    isMaximized = sidePanelMaximized,
+                                    onToggleMaximize = { sidePanelMaximized = !sidePanelMaximized },
+                                    inspectedThreadTabs = inspectedTabs,
+                                    activeInspectedThreadId = activeInspectorThreadId,
+                                    onSelectInspectedThread = { targetId ->
+                                        inspectorThreadId = targetId
+                                        inspectorParent = state.selectedThreadId
+                                    },
+                                    onCloseInspectedThread = { targetId ->
+                                        val remaining = inspectedThreadHistory.filterNot { it == targetId }
+                                        inspectedThreadHistory = remaining
+                                        if (activeInspectorThreadId == targetId) {
+                                            val nextId = remaining.lastOrNull()
+                                            if (nextId != null) {
+                                                inspectorThreadId = nextId
+                                            } else {
+                                                leaveInspector()
+                                            }
+                                        }
+                                    },
+                                    onOpenInspectedThreadInMain = maximizeInspector,
+                                ) { tab ->
                                     when (tab) {
                                         SidePanelTab.Preview -> devServersSurface(Modifier.fillMaxSize())
                                         SidePanelTab.Screens -> screensSurface(Modifier.fillMaxSize())
@@ -2530,10 +2784,10 @@ fun TrefoilApp(
                             modifier = Modifier.fillMaxSize(),
                             transitionSpec = {
                                 val motion = shellTransitionMotion(initialState, targetState, besideRail)
-                                val zOverride = if (motion == TransitionMotion.Push || motion == TransitionMotion.Pop) {
-                                    shellRouteDepth(targetState) - initialRouteZOffset
-                                } else {
-                                    null
+                                val zOverride = when (motion) {
+                                    TransitionMotion.Push -> shellRouteDepth(targetState) + 0.05f
+                                    TransitionMotion.Pop -> shellRouteDepth(targetState)
+                                    else -> null
                                 }
                                 contentTransformFor(
                                     motion = motion,
@@ -2563,23 +2817,23 @@ fun TrefoilApp(
                                 )
                             }
                             if (!detailPushSettled) {
-                                // Eagerly read itemVisibility during composition so Compose's DeferredAnimation attaches
-                                // to itemTransition on frame 0 even on non-backdrop themes where only draw modifiers read it.
-                                val currentVisibility = itemVisibility.value
-                                if (currentVisibility >= 0.97f ||
-                                    itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
-                                    (!itemTransition.isRunning && itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible)
-                                ) {
-                                    detailPushSettled = true
-                                } else {
-                                    LaunchedEffect(target, animationsOff, itemTransition, itemVisibility) {
-                                        withTimeoutOrNull(240L) {
-                                            snapshotFlow {
-                                                itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
-                                                    (!itemTransition.isRunning && itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible) ||
-                                                    itemVisibility.value >= 0.97f
-                                            }.first { it }
-                                        }
+                                LaunchedEffect(target, animationsOff, itemTransition, itemVisibility) {
+                                    if (itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
+                                        (!itemTransition.isRunning && itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible)
+                                    ) {
+                                        detailPushSettled = true
+                                        return@LaunchedEffect
+                                    }
+                                    withTimeoutOrNull(240L) {
+                                        snapshotFlow {
+                                            itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
+                                                (!itemTransition.isRunning && itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible) ||
+                                                itemVisibility.value >= 0.97f
+                                        }.first { it }
+                                    }
+                                    if (itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible ||
+                                        itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible
+                                    ) {
                                         detailPushSettled = true
                                     }
                                 }
@@ -2657,19 +2911,48 @@ fun TrefoilApp(
                 } } }
                 val railWidth by remember(panesState) { derivedStateOf { panesState.value.rail } }
                 CompositionLocalProvider(LocalCompactHeight provides policy.compactHeight) {
-                    when (nav) {
-                        // The rail takes the start, top and bottom insets; content beside it must not apply the start side again.
-                        NavChrome.Rail -> Row(Modifier.fillMaxSize()) {
-                            ShellNavigationRail(navModel)
-                            content(Modifier.weight(1f).fillMaxHeight().consumeWindowInsets(PaddingValues(start = railWidth.dp))
-                                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End)))
+                    val showDesktopTopStrip = useDesktopSingleSidebar && enrichedDesktopChrome != null && (
+                        enrichedDesktopChrome.isWindows ||
+                            listHidden ||
+                            secondaryHosted ||
+                            !connected ||
+                            !twoPane
+                        )
+                    if (showDesktopTopStrip && enrichedDesktopChrome != null) {
+                        val stripTitle = when {
+                            secondaryHosted -> detailPaneTitle(destination, null)
+                            !connected -> "Temu3Code"
+                            else -> state.environment?.name ?: "Temu3Code"
                         }
-                        NavChrome.Drawer -> ModalNavigationDrawer(drawerContent = { ShellDrawerSheet(navModel, drawerState) { uiScope.launch { drawerState.close() } } },
-                            drawerState = drawerState, scrimColor = c.scrim) {
-                            // A split window keeps the hinge at its window position: no start inset may shift the panes.
-                            content(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(if (split) WindowInsetsSides.End else WindowInsetsSides.Horizontal)))
+                        Column(Modifier.fillMaxSize()) {
+                            DesktopWindowTopStrip(
+                                chrome = enrichedDesktopChrome,
+                                showExpandSidebar = connected && twoPane && !secondaryHosted && listHidden,
+                                showCollapseSidebar = enrichedDesktopChrome.isWindows && connected && twoPane && !secondaryHosted && !listHidden && policy.listCollapsible,
+                                showBackToThreads = connected && secondaryHosted,
+                                needsYou = otherNeedsYou,
+                                title = stripTitle,
+                                onExpandSidebar = showList,
+                                onCollapseSidebar = collapseListAction,
+                                onBackToThreads = { navigate(ShellDestination.Threads); onClosePortBrowser() },
+                            )
+                            content(Modifier.weight(1f).fillMaxWidth())
                         }
-                        NavChrome.Header -> content(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(if (split) WindowInsetsSides.End else WindowInsetsSides.Horizontal)))
+                    } else {
+                        when (nav) {
+                            // The rail takes the start, top and bottom insets; content beside it must not apply the start side again.
+                            NavChrome.Rail -> Row(Modifier.fillMaxSize()) {
+                                ShellNavigationRail(navModel)
+                                content(Modifier.weight(1f).fillMaxHeight().consumeWindowInsets(PaddingValues(start = railWidth.dp))
+                                    .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End)))
+                            }
+                            NavChrome.Drawer -> ModalNavigationDrawer(drawerContent = { ShellDrawerSheet(navModel, drawerState) { uiScope.launch { drawerState.close() } } },
+                                drawerState = drawerState, scrimColor = c.scrim) {
+                                // A split window keeps the hinge at its window position: no start inset may shift the panes.
+                                content(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(if (split) WindowInsetsSides.End else WindowInsetsSides.Horizontal)))
+                            }
+                            NavChrome.Header -> content(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(if (split) WindowInsetsSides.End else WindowInsetsSides.Horizontal)))
+                        }
                     }
                 }
                 PlatformBackHandler(enabled = nav == NavChrome.Drawer && drawerState.isOpen) {
@@ -2934,6 +3217,7 @@ fun TrefoilApp(
                     )
                 }
             }
+            }
         }
         }
         }
@@ -2983,6 +3267,7 @@ fun TrefoilApp(
             canAttachImages = state.connection == ConnectionStatus.Connected && state.canWrite,
             onAttachImages = onAttachSharedImages,
         )
+        AppUpdateLaunchHost(clientState = state)
         // A project added from the sheet is selected there (the sheet consumes it); with the sheet closed it opens on the project.
         val addedProject = projectAdd.state.added
         LaunchedEffect(addedProject) {
@@ -2990,30 +3275,33 @@ fun TrefoilApp(
             if (addedProject.environmentId != state.environment?.id) projectAdd.actions?.consumeAdded()
             else if (!creating) { creatingProject = addedProject.projectId; creating = true }
         }
-        if (creating) NewThreadSheet(
-            state = state,
-            dismiss = { creating = false; issues.onCancelStart() },
-            start = { newDraft, prompt ->
-                seedPrompt = prompt.trim().takeIf { it.isNotEmpty() }
-                onStartDraft(newDraft); creating = false; showThread = true
-                // Started from an issue: leave the Issues destination for the new conversation.
-                if (issueStart != null) navigate(ShellDestination.Threads)
-            },
-            composerDrafts = composerDrafts,
-            openProjectId = creatingProject,
-            onSetModelFavorite = onSetModelFavorite,
-            savedEnvironments = savedEnvironments,
-            scopedMachineIds = inboxUi.scopedMachineIds,
-            machineStatuses = inboxUi.aggregation.machines,
-            onSwitchMachine = { target ->
-                creatingProject = null
-                if (inboxUi.scopedMachineIds.isNotEmpty() && target.id !in inboxUi.scopedMachineIds) {
-                    inboxUi.onSetScopedMachines(inboxUi.scopedMachineIds + target.id)
-                }
-                onConnect(target)
-            },
-            projectAdd = projectAdd,
-        )
+        if (creating) {
+            val creatingInboxUi = LocalInboxUi.current
+            NewThreadSheet(
+                state = state,
+                dismiss = { creating = false; issues.onCancelStart() },
+                start = { newDraft, prompt ->
+                    seedPrompt = prompt.trim().takeIf { it.isNotEmpty() }
+                    onStartDraft(newDraft); creating = false; showThread = true
+                    // Started from an issue: leave the Issues destination for the new conversation.
+                    if (issueStart != null) navigate(ShellDestination.Threads)
+                },
+                composerDrafts = composerDrafts,
+                openProjectId = creatingProject,
+                onSetModelFavorite = onSetModelFavorite,
+                savedEnvironments = savedEnvironments,
+                scopedMachineIds = creatingInboxUi.scopedMachineIds,
+                machineStatuses = creatingInboxUi.aggregation.machines,
+                onSwitchMachine = { target ->
+                    creatingProject = null
+                    if (creatingInboxUi.scopedMachineIds.isNotEmpty() && target.id !in creatingInboxUi.scopedMachineIds) {
+                        creatingInboxUi.onSetScopedMachines(creatingInboxUi.scopedMachineIds + target.id)
+                    }
+                    onConnect(target)
+                },
+                projectAdd = projectAdd,
+            )
+        }
         // Composed after the new-thread sheet, so it sits on top of it.
         AddProjectSheet(state, projectAdd)
     }
@@ -3025,7 +3313,6 @@ private fun TrefoilSecondaryRoute(
     modifier: Modifier,
     state: ClientState,
     shellState: ClientState,
-    inboxUi: com.tajchert.trefoil.ui.inbox.InboxUi,
     usage: UsageUiState,
     usageTab: Int,
     usageOpenRequest: Pair<Long, com.tajchert.trefoil.widget.UsageWidgetTab>?,
@@ -3068,15 +3355,18 @@ private fun TrefoilSecondaryRoute(
 ) {
     val c = Tf.colors
     when (route) {
-        SecondaryRoute.Inbox -> InboxRouteHost(
-            inbox = inboxUi,
-            state = state,
-            besideRail = besideRail,
-            connected = connected,
-            onOpenLocalThread = { id -> navigate(ShellDestination.Threads); onClosePortBrowser(); select(id) },
-            onLeave = { navigate(if (connected) ShellDestination.Threads else ShellDestination.Machines) },
-            modifier = modifier.windowInsetsPadding(WindowInsets.systemBars),
-        )
+        SecondaryRoute.Inbox -> {
+            val routeInboxUi = LocalInboxUi.current
+            InboxRouteHost(
+                inbox = routeInboxUi,
+                state = state,
+                besideRail = besideRail,
+                connected = connected,
+                onOpenLocalThread = { id -> navigate(ShellDestination.Threads); onClosePortBrowser(); select(id) },
+                onLeave = { navigate(if (connected) ShellDestination.Threads else ShellDestination.Machines) },
+                modifier = modifier.windowInsetsPadding(WindowInsets.systemBars),
+            )
+        }
         SecondaryRoute.Usage -> key(usageOpenRequest?.first) {
             UsageScreen(state, usage, if (besideRail) null else ({ navigate(ShellDestination.Threads) }), onRefreshUsage, onUsageRange, onRetryUsage,
                 modifier.windowInsetsPadding(WindowInsets.systemBars), initialTab = usageTab, onAnswerAccess = onAnswerUsageAccess,
@@ -3125,29 +3415,32 @@ private fun TrefoilSecondaryRoute(
             if (!screenFullscreen) ConnectionBanner(shellState, onReconnect, signInRejection = signInRejection, pairAgain = pairAgain)
             screensSurface(Modifier.weight(1f))
         }
-        SecondaryRoute.Settings -> SettingsScreen(
-            state = state,
-            appearance = appearance,
-            actions = remember(settingsActions, state.environment?.id, inboxUi) {
-                settingsActions.copy(
-                    onOpenArchivedThread = { targetEnvId, threadId ->
-                        navigate(ShellDestination.Threads)
-                        onClosePortBrowser()
-                        if (targetEnvId == state.environment?.id) {
-                            select(threadId)
-                        } else {
-                            inboxUi.onOpenEntry(targetEnvId, threadId)
-                        }
-                    },
-                )
-            },
-            onBack = { navigate(if (connected) ShellDestination.Threads else ShellDestination.Machines) },
-            showBack = !besideRail,
-            openSectionRequest = settingsSectionRequest,
-            modifier = modifier.windowInsetsPadding(WindowInsets.systemBars),
-            swipeActions = swipeActions,
-            onSwipeActionsChange = onSwipeActionsChange,
-        )
+        SecondaryRoute.Settings -> {
+            val routeInboxUi = LocalInboxUi.current
+            SettingsScreen(
+                state = state,
+                appearance = appearance,
+                actions = remember(settingsActions, state.environment?.id, routeInboxUi) {
+                    settingsActions.copy(
+                        onOpenArchivedThread = { targetEnvId, threadId ->
+                            navigate(ShellDestination.Threads)
+                            onClosePortBrowser()
+                            if (targetEnvId == state.environment?.id) {
+                                select(threadId)
+                            } else {
+                                routeInboxUi.onOpenEntry(targetEnvId, threadId)
+                            }
+                        },
+                    )
+                },
+                onBack = { navigate(if (connected) ShellDestination.Threads else ShellDestination.Machines) },
+                showBack = !besideRail,
+                openSectionRequest = settingsSectionRequest,
+                modifier = modifier.windowInsetsPadding(WindowInsets.systemBars),
+                swipeActions = swipeActions,
+                onSwipeActionsChange = onSwipeActionsChange,
+            )
+        }
     }
 }
 
@@ -3278,6 +3571,30 @@ private fun rememberConversationHandoffUi(
             onManagePeerLinks = if (onManagePeerLinks != null) ({ latestOnManagePeerLinks?.invoke() }) else null,
         )
     }
+}
+
+@Composable
+private fun ProvideSendMoveOnLocal(
+    needsYouThreads: List<ThreadSummary>,
+    openThreadId: String?,
+    currentEnvironmentId: String?,
+    openAttention: (String) -> Unit,
+    uiScope: kotlinx.coroutines.CoroutineScope,
+    snackbar: SnackbarHostState,
+    content: @Composable () -> Unit,
+) {
+    val inboxUi = LocalInboxUi.current
+    val sendMoveOnUi = rememberSendMoveOnUi(
+        needsYouThreads = needsYouThreads,
+        openThreadId = openThreadId,
+        aggregation = inboxUi.aggregation,
+        currentEnvironmentId = currentEnvironmentId,
+        openAttention = openAttention,
+        openRemoteEntry = inboxUi.onOpenEntry,
+        uiScope = uiScope,
+        snackbar = snackbar,
+    )
+    CompositionLocalProvider(LocalSendMoveOn provides sendMoveOnUi, content = content)
 }
 
 @Composable

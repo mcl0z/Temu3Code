@@ -24,6 +24,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 private const val FRESH_THREAD_WAIT_MS = 3_500L
+private const val BOUNDED_TRANSIENT_RETRY_MS = 350L
 /** After a route verifies, how long better-ranked routes still in flight may take to answer before it is chosen. */
 internal const val ROUTE_HEAD_START_MS = 500L
 private const val LINK_STATE_TIMEOUT_MS = 5_000L
@@ -680,14 +681,6 @@ class T3Client(
         status == 401 || status == 403 -> "Authorization expired or denied; pair again"
         else -> "Server HTTP error $status"
     })
-    /** The server answered with a failure Exit: a definite answer, not a lost reply. */
-    /**
-     * A definite rejection: [error] is the first typed `Fail` error as sent (PR failures map it), [reason] the same error reduced to
-     * content-free fields (null for a `Die`).
-     */
-    private class ServerRejected(val error: JsonObject? = null, val reason: RpcFailReason? = null) : IllegalStateException("Server rejected request; refresh before trying again")
-    /** A local check stopped the command before anything was transmitted: nothing changed, so the session stays usable. */
-    private class CommandNotSent(message: String = "The thread changed or went stale; the command was not sent") : IllegalStateException(message)
     /** A success Exit whose value is not a dispatch receipt (`{sequence: non-negative integer}`): the outcome is uncertain. */
     private class MalformedReceipt : IllegalStateException("Server answered without a command receipt")
     /** Part of a stop was sent, but work remains that nothing this client may send can stop. */
@@ -854,7 +847,8 @@ class T3Client(
                 currentCoroutineContext().ensureActive()
                 if (epoch != generation) throw RouteSelectionFailed(ConnectFailure.Other, IllegalStateException("Connection was cancelled"))
                 // Identity verified: the bearer goes to this route only.
-                val session = try { authorizedFetch(environment, "GET", base.resolve("/api/auth/session")!!) }
+                val sessionTimeout = connectionTimeoutMillis.coerceIn(3_000L, 15_000L)
+                val session = try { authorizedFetch(environment, "GET", base.resolve("/api/auth/session")!!, timeoutMillis = sessionTimeout) }
                 catch (error: CancellationException) { throw error }
                 catch (error: HttpFailure) {
                     // T3's own verdict on the credential holds on every route; a bare refusal may be a proxy on this one.
@@ -948,7 +942,8 @@ class T3Client(
         try {
             val (route, base, session, ackWindow, slim) = selectRoute(environment, routes, epoch)
             sessionChecked = true
-            suspend fun ticketRequest(path: String) = authorizedFetch(environment, "POST", base.resolve(path)!!)
+            val ticketTimeout = connectionTimeoutMillis.coerceIn(3_000L, 15_000L)
+            suspend fun ticketRequest(path: String) = authorizedFetch(environment, "POST", base.resolve(path)!!, timeoutMillis = ticketTimeout)
             val permissions = (session["permissions"] ?: session["scopes"]) as? JsonArray
             val mayOperate = permissions?.any { it.jsonPrimitive.content == "orchestration:operate" } == true
             val mayReadUsage = permissions?.any { (it as? JsonPrimitive)?.contentOrNull == "diagnostics:read" } == true
@@ -1707,11 +1702,17 @@ class T3Client(
         try { return block() } finally { mutationsInFlight.decrementAndGet() }
     }
     private fun send(frame: JsonObject) {
+        val raw = frame.toString()
         val tag = (frame["_tag"] as? JsonPrimitive)?.contentOrNull
-        // Marked before the frame goes out, so its first Chunk always finds it.
-        if (tag == "Request") synchronized(lifecycleLock) { chunkAcks.requested(frame.string("id"), frame.string("tag")) }
-        else if (tag == "Interrupt") synchronized(lifecycleLock) { chunkAcks.ended(frame.string("requestId")) }
-        try { check(socket?.send(frame.toString()) == true) { "Connection is unavailable" } } catch (error: Exception) {
+        // Serialize outside lifecycleLock; only touch chunkAcks and read the active socket reference inside the lock.
+        val ws = synchronized(lifecycleLock) {
+            if (tag == "Request") chunkAcks.requested(frame.string("id"), frame.string("tag"))
+            else if (tag == "Interrupt") chunkAcks.ended(frame.string("requestId"))
+            socket
+        }
+        try {
+            check(ws?.send(raw) == true) { "Connection is unavailable" }
+        } catch (error: Exception) {
             if (tag == "Request") synchronized(lifecycleLock) { chunkAcks.ended(frame.string("id")) }
             throw error
         }
@@ -1719,9 +1720,12 @@ class T3Client(
     }
 
     /** Marks a reply awaited and starts [watchReplies] unless one runs. Nothing runs while no request is awaited. */
-    private fun requestSent() = synchronized(lifecycleLock) {
+    private fun requestSent() = synchronized(lifecycleLock) { requestSentLocked() }
+
+    /** Caller holds [lifecycleLock]. */
+    private fun requestSentLocked() {
         awaitingReply = true
-        if (socket == null || replyWatch?.isActive == true) return@synchronized
+        if (socket == null || replyWatch?.isActive == true) return
         val epoch = generation
         replyWatch = scope.launch { watchReplies(epoch) }
     }
@@ -1800,29 +1804,100 @@ class T3Client(
         val id = serial.incrementAndGet().toString()
         val result = CompletableDeferred<JsonElement>()
         onSettled?.let { handler -> result.invokeOnCompletion { cause -> handler(cause) } }
-        pending[id] = result
+        val raw = EffectRpc.request(id, tag, payload).toString()
         val context = currentCoroutineContext()
         var sent = false
         var callSocket: WebSocket? = null
-        try { synchronized(lifecycleLock) {
-            context.ensureActive()
-            if (epoch != generation || !guard()) throw CommandNotSent()
-            callSocket = socket
-            send(EffectRpc.request(id, tag, payload)); sent = true; onSent()
-        }; return withTimeoutOrNull(timeoutMillis) { result.await() } ?: throw RequestTimedOut() }
-        finally {
-            if (pending.remove(id) != null && sent && interruptOnAbandon) {
+        var abandonCause: Throwable? = null
+        try {
+            val ws = synchronized(lifecycleLock) {
+                context.ensureActive()
+                if (epoch != generation || !guard()) throw CommandNotSent()
+                val activeSocket = socket ?: throw IllegalStateException("Connection is unavailable")
+                pending[id] = result
+                chunkAcks.requested(id, tag)
+                callSocket = activeSocket
+                activeSocket
+            }
+            val ok = try {
+                ws.send(raw)
+            } catch (error: Exception) {
                 synchronized(lifecycleLock) {
-                    if (generation == epoch && socket != null && socket === callSocket) {
-                        runCatching { send(EffectRpc.signal("Interrupt", id)) }
-                    }
+                    pending.remove(id)
+                    chunkAcks.ended(id)
                 }
+                result.completeExceptionally(error)
+                throw error
+            }
+            if (!ok) {
+                val unavailable = IllegalStateException("Connection is unavailable")
+                synchronized(lifecycleLock) {
+                    pending.remove(id)
+                    chunkAcks.ended(id)
+                }
+                result.completeExceptionally(unavailable)
+                throw unavailable
+            }
+            synchronized(lifecycleLock) {
+                sent = true
+                onSent()
+                if (epoch == generation && socket === ws) requestSentLocked()
+            }
+            return withTimeoutOrNull(timeoutMillis) { result.await() }
+                ?: run {
+                    val timeout = RequestTimedOut()
+                    abandonCause = timeout
+                    throw timeout
+                }
+        } catch (error: Throwable) {
+            if (abandonCause == null) abandonCause = error
+            throw error
+        } finally {
+            val removed = pending.remove(id)
+            if (removed != null) {
+                removed.completeExceptionally(abandonCause ?: CancellationException("Request abandoned"))
+                if (sent && interruptOnAbandon) {
+                    val interruptSocket = synchronized(lifecycleLock) {
+                        chunkAcks.ended(id)
+                        if (generation == epoch && socket != null && socket === callSocket) socket else null
+                    }
+                    if (interruptSocket != null) {
+                        val interruptRaw = EffectRpc.signal("Interrupt", id).toString()
+                        runCatching { interruptSocket.send(interruptRaw) }
+                    }
+                } else {
+                    synchronized(lifecycleLock) { chunkAcks.ended(id) }
+                }
+            } else if (!result.isCompleted && abandonCause != null) {
+                result.completeExceptionally(abandonCause!!)
             }
         }
     }
     private fun subscribe(tag: String, payload: JsonObject, handler: (JsonObject) -> Unit): String {
-        val id = serial.incrementAndGet().toString(); streams[id] = handler
-        try { send(EffectRpc.request(id, tag, payload)) } catch (error: Exception) { streams.remove(id); throw error }
+        val id = serial.incrementAndGet().toString()
+        val raw = EffectRpc.request(id, tag, payload).toString()
+        val ws = synchronized(lifecycleLock) {
+            streams[id] = handler
+            chunkAcks.requested(id, tag)
+            socket
+        }
+        val ok = try {
+            ws?.send(raw) == true
+        } catch (error: Exception) {
+            synchronized(lifecycleLock) {
+                streams.remove(id)
+                chunkAcks.ended(id)
+            }
+            throw error
+        }
+        if (!ok) {
+            synchronized(lifecycleLock) {
+                streams.remove(id)
+                chunkAcks.ended(id)
+            }
+            throw IllegalStateException("Connection is unavailable")
+        }
+        requestSent()
         return id
     }
     private fun receive(frame: JsonObject) = receive(frame, null, null)
@@ -1891,10 +1966,19 @@ class T3Client(
             id != null && id == inspector.subscription -> inspector.tooLarge()
             id != null && commandOutputStreamEnders.containsKey(id) -> {
                 streams.remove(id)
+                chunkAcks.ended(id)
                 commandOutputStreamEnders.remove(id)?.invoke()
                 runCatching { send(EffectRpc.signal("Interrupt", id)) }
             }
-            id != null && pending.containsKey(id) && !streams.containsKey(id) -> pending[id]?.completeExceptionally(error)
+            id != null && requestStreams.containsKey(id) -> {
+                chunkAcks.ended(id)
+                requestStreams.remove(id)?.onEnd?.invoke(null)
+                runCatching { send(EffectRpc.signal("Interrupt", id)) }
+            }
+            id != null && pending.containsKey(id) && !streams.containsKey(id) -> {
+                chunkAcks.ended(id)
+                pending.remove(id)?.completeExceptionally(error)
+            }
             else -> fail(epoch, "The server sent more data than this app can load; reconnect to retry")
         }
     }
@@ -2175,6 +2259,9 @@ class T3Client(
         if (plan.needDisk && plan.canSelectImmediately && plan.envId != null) {
             // Decouple disk seeding from WS subscribeThread: switch and subscribe immediately at t=0ms while disk loads in parallel.
             val diskRead = startDiskRead(plan.envId, threadId, plan.projectIdHint)
+            if (synchronized(lifecycleLock) { optimisticThreadId == null && presenter.pending }) {
+                flushFramesAsync()
+            }
             val selected = synchronized(lifecycleLock) {
                 if (superseded(plan.token)) false else { selectThreadNow(threadId); true }
             }
@@ -2183,10 +2270,16 @@ class T3Client(
             return
         }
         if (plan.needDisk) seedFromDisk(threadId)
+        if (synchronized(lifecycleLock) { optimisticThreadId == null && presenter.pending }) {
+            flushFramesAsync()
+        }
         synchronized(lifecycleLock) { if (!superseded(plan.token)) selectThreadNow(threadId) }
     }
     override suspend fun selectThreadIn(environmentId: String, threadId: String): Boolean {
         val token = selectionToken()
+        if (synchronized(lifecycleLock) { optimisticThreadId == null && presenter.pending }) {
+            flushFramesAsync()
+        }
         val diskRead = synchronized(lifecycleLock) {
             val current = state.value
             if (threadDiskCache != null && current.environment?.id == environmentId && threadProjections[environmentId to threadId] == null) {
@@ -2384,7 +2477,30 @@ class T3Client(
                         if (epoch != generation || selection != threadGeneration || state.value.selectedThreadId != threadId) return@launch
                         live.beginFetch(); revision
                     }
-                    val window = boundedWindow(threadId, epoch)
+                    val window = try {
+                        boundedWindow(threadId, epoch)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: FrameTooLarge) {
+                        throw error
+                    } catch (error: Exception) {
+                        val wsHealthy = synchronized(lifecycleLock) {
+                            epoch == generation && selection == threadGeneration && socket != null && state.value.connection == ConnectionStatus.Connected
+                        }
+                        if (wsHealthy && isTransientBoundedError(error)) {
+                            delay(BOUNDED_TRANSIENT_RETRY_MS)
+                            val stillSelected = synchronized(lifecycleLock) {
+                                epoch == generation && selection == threadGeneration && state.value.selectedThreadId == threadId
+                            }
+                            if (!stillSelected) {
+                                synchronized(lifecycleLock) { live.abandonFetch() }
+                                return@launch
+                            }
+                            boundedWindow(threadId, epoch)
+                        } else {
+                            throw error
+                        }
+                    }
                     // Pre-compute heavy presentation outside lifecycleLock when the window is likely applied as-is.
                     val precomputedPresentation = runCatching { threadPresentation(window.projection) }.getOrNull()
                     val precomputedLists = if (precomputedPresentation != null) {
@@ -3736,6 +3852,14 @@ class T3Client(
     }
     /** Shows what the presenter still owes before the selected thread's state is cached, dropped or checked. */
     private fun flushFrames() = synchronized(lifecycleLock) { presenter.flush() }
+    /** Suspend-friendly flush off [lifecycleLock] for suspend paths like [awaitFreshThread] and [selectThread]. */
+    private suspend fun flushFramesAsync() = presenter.flushAsync()
+    private fun isTransientBoundedError(error: Exception): Boolean = when (error) {
+        is HttpFailure -> error.status == 502 || error.status == 503 || error.status == 504 || error.status == 429
+        is java.io.IOException -> true
+        is RequestTimedOut -> true
+        else -> false
+    }
     private fun publishFrame(frame: Frame, rows: FrameRows) {
         frameOpen = false
         if (frame.epoch != generation || frame.selection != threadGeneration || state.value.selectedThreadId != frame.threadId) { presented = null; return }
@@ -3991,51 +4115,8 @@ class T3Client(
         canCoalesce: Boolean,
         knownSequence: Long?,
     ): Pair<JsonObject, Int> {
-        val first = items[startIndex]
-        if (!canCoalesce || startIndex + 1 >= items.size || first.string("kind") != "text-delta" || first.flagTrue("done")) {
-            return first to (startIndex + 1)
-        }
-        val firstSeq = first.longField("sequence") ?: return first to (startIndex + 1)
-        if (knownSequence != null && firstSeq <= knownSequence) return first to (startIndex + 1)
-        val target = first.string("target").ifEmpty { return first to (startIndex + 1) }
-        val id = first.string("id").ifEmpty { return first to (startIndex + 1) }
-        val mirror = first.string("mirrorItemId")
-        val firstOffset = first.longField("offset") ?: return first to (startIndex + 1)
-        val firstChunk = (first["chunk"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return first to (startIndex + 1)
-        if (first["occurredAt"] == null) return first to (startIndex + 1)
-
-        var expectedOffset = firstOffset + firstChunk.length.toLong()
-        var lastSeq = firstSeq
-        var lastItem = first
-        var sb: StringBuilder? = null
-        var nextIndex = startIndex + 1
-        while (nextIndex < items.size) {
-            val candidate = items[nextIndex]
-            if (candidate.string("kind") != "text-delta") break
-            if (candidate.string("target") != target || candidate.string("id") != id || candidate.string("mirrorItemId") != mirror) break
-            val candSeq = candidate.longField("sequence") ?: break
-            if (candSeq <= lastSeq) break
-            val candOffset = candidate.longField("offset") ?: break
-            if (candOffset != expectedOffset) break
-            val candChunk = (candidate["chunk"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: break
-            if (candidate["occurredAt"] == null) break
-            val builder = sb ?: StringBuilder(firstChunk.length + candChunk.length + 64).also {
-                it.append(firstChunk)
-                sb = it
-            }
-            builder.append(candChunk)
-            expectedOffset += candChunk.length.toLong()
-            lastSeq = candSeq
-            lastItem = candidate
-            nextIndex++
-            if (candidate.flagTrue("done")) break
-        }
-        val mergedBuilder = sb ?: return first to (startIndex + 1)
-        val mergedMap = LinkedHashMap<String, JsonElement>(lastItem.size + 2)
-        mergedMap.putAll(lastItem)
-        mergedMap["offset"] = first.getValue("offset")
-        mergedMap["chunk"] = JsonPrimitive(mergedBuilder.toString())
-        return JsonObject(mergedMap) to nextIndex
+        if (!canCoalesce) return items[startIndex] to (startIndex + 1)
+        return ThreadEventApply.coalesceTextDeltaRun(items, startIndex, knownSequence)
     }
     /** T3 `thread.modelSelection {instanceId, model}`; prefers the server catalog entry for its label. */
     private fun selectedModel(selection: JsonObject?, models: List<ModelOption>): ModelOption? {
@@ -4627,7 +4708,7 @@ class T3Client(
      * session or another thread; [requireWrite] still decides.
      */
     private suspend fun awaitFreshThread() {
-        flushFrames()
+        flushFramesAsync()
         if (state.value.canWrite) return
         val (epoch, selection) = synchronized(lifecycleLock) { generation to threadGeneration }
         withTimeoutOrNull(FRESH_THREAD_WAIT_MS) { state.first { it.canWrite || it.connection != ConnectionStatus.Connected } }
@@ -4892,24 +4973,14 @@ class T3Client(
             is SecretRequestAnswer.SaveValues -> if (answer.values.isEmpty() || answer.values.values.any { it.trim().isEmpty() }) throw SecretRequestRefused("Fill in all required fields.")
             SecretRequestAnswer.Decline -> Unit
         }
-        val epoch = synchronized(lifecycleLock) {
-            if (!threadWritable() || !state.value.canWriteThreads) throw SecretRequestRefused("Reconnect to answer this request.")
-            generation
-        }
-        val payload = secretRequestAnswerPayload(threadId, turnItemId, answer)
-        try {
-            rpc("secrets.answerRequest", payload, epoch, guard = ::threadWritable, timeoutMillis = requestTimeoutMillis)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: ServerRejected) {
-            val tag = error.error?.string("_tag")
-            val safeMessage = if (tag == "SecretRequestError" || tag == "EnvironmentAuthorizationError") {
-                error.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
-            } else null
-            throw SecretRequestRefused(safeMessage ?: "Could not answer the request. Try again.")
-        } catch (_: Exception) {
-            throw SecretRequestRefused("Could not answer the request. Try again.")
-        }
+        val environmentId = synchronized(lifecycleLock) { state.value.environment?.id }
+            ?: throw CommandNotSent("Reconnect to answer this request.")
+        refusableMutation(
+            environmentId, "secret answer", "secrets.answerRequest",
+            secretRequestAnswerPayload(threadId, turnItemId, answer),
+            SECRET_ERROR_TAGS, SECRET_ANSWER_FAILED, ::SecretRequestRefused, ::secretFailure,
+        )
+        Unit
     }
     /** Answers a pending `link_request` card (`peerLinks.answerRequest`); pairing codes are never logged or surfaced. */
     override suspend fun answerLinkRequest(threadId: String, turnItemId: String, answer: LinkRequestAnswer): Unit = mutating {
@@ -4917,24 +4988,14 @@ class T3Client(
             if (answer.urls.none { it.isNotBlank() }) throw LinkRequestRefused("Enter a machine address first.")
             if (answer.pairingCode.isBlank()) throw LinkRequestRefused("Enter a pairing code first.")
         }
-        val epoch = synchronized(lifecycleLock) {
-            if (!threadWritable() || !state.value.canWriteThreads) throw LinkRequestRefused("Reconnect to answer this link request.")
-            generation
-        }
-        val payload = linkRequestAnswerPayload(threadId, turnItemId, answer)
-        try {
-            rpc("peerLinks.answerRequest", payload, epoch, guard = ::threadWritable, timeoutMillis = requestTimeoutMillis)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: ServerRejected) {
-            val tag = error.error?.string("_tag")
-            val safeMessage = if (tag == "PeerLinkRequestError" || tag == "EnvironmentAuthorizationError") {
-                error.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
-            } else null
-            throw LinkRequestRefused(safeMessage ?: "Could not answer the link request. Try again.")
-        } catch (_: Exception) {
-            throw LinkRequestRefused("Could not answer the link request. Try again.")
-        }
+        val environmentId = synchronized(lifecycleLock) { state.value.environment?.id }
+            ?: throw CommandNotSent("Reconnect to answer this link request.")
+        refusableMutation(
+            environmentId, "link answer", "peerLinks.answerRequest",
+            linkRequestAnswerPayload(threadId, turnItemId, answer),
+            LINK_ERROR_TAGS, "Could not answer the link request. Try again.", ::LinkRequestRefused,
+        )
+        Unit
     }
     /** Lists linked environments configured on this host (`peerLinks.list`); requires `access:read`. */
     override suspend fun listPeerLinks(): List<PeerLinkSummary> {
@@ -5085,24 +5146,14 @@ class T3Client(
     }
     /** Answers a pending `feedback_request` card (`agentFeedback.answerRequest`). */
     override suspend fun answerFeedbackRequest(threadId: String, turnItemId: String, send: Boolean, includeConversation: Boolean): Unit = mutating {
-        val epoch = synchronized(lifecycleLock) {
-            if (!threadWritable() || !state.value.canWriteThreads) throw FeedbackRequestRefused("Reconnect to answer this feedback request.")
-            generation
-        }
-        val payload = feedbackRequestAnswerPayload(threadId, turnItemId, send, includeConversation)
-        try {
-            rpc("agentFeedback.answerRequest", payload, epoch, guard = ::threadWritable, timeoutMillis = requestTimeoutMillis)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: ServerRejected) {
-            val tag = error.error?.string("_tag")
-            val safeMessage = if (tag == "AgentFeedbackRequestError" || tag == "EnvironmentAuthorizationError") {
-                error.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
-            } else null
-            throw FeedbackRequestRefused(safeMessage ?: "Could not answer the feedback request. Try again.")
-        } catch (_: Exception) {
-            throw FeedbackRequestRefused("Could not answer the feedback request. Try again.")
-        }
+        val environmentId = synchronized(lifecycleLock) { state.value.environment?.id }
+            ?: throw CommandNotSent("Reconnect to answer this feedback request.")
+        refusableMutation(
+            environmentId, "feedback answer", "agentFeedback.answerRequest",
+            feedbackRequestAnswerPayload(threadId, turnItemId, send, includeConversation),
+            FEEDBACK_ERROR_TAGS, FEEDBACK_ANSWER_FAILED, ::FeedbackRequestRefused, ::feedbackFailure,
+        )
+        Unit
     }
     override suspend fun adoptHandoff(environmentId: String, threadId: String) {
         refusableMutation(environmentId, "take-over", "threadHandoff.adopt", threadHandoffAdoptPayload(threadId), HANDOFF_ADOPT_ERROR_TAGS,
@@ -6930,7 +6981,7 @@ class T3Client(
     /** Force-stops an unresponsive thread (`orchestration.forceStopThread`) and returns the server outcome string. */
     override suspend fun forceStopThread(threadId: String, runId: String?): String = mutating {
         val epoch = synchronized(lifecycleLock) {
-            check(threadWritable() && state.value.canWriteThreads) { "Reconnect to force stop this thread." }
+            if (!threadWritable() || !state.value.canWriteThreads) throw CommandNotSent("Reconnect to force stop this thread.")
             generation
         }
         val payload = buildJsonObject {
@@ -6938,18 +6989,13 @@ class T3Client(
             runId?.takeIf { it.isNotBlank() }?.let { put("runId", it) }
         }
         val reply = try {
-            rpc("orchestration.forceStopThread", payload, epoch, guard = ::threadWritable, timeoutMillis = requestTimeoutMillis)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: ServerRejected) {
-            val safeMessage = error.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
-            throw IllegalStateException(safeMessage ?: "T3 rejected the force stop request. Check the thread status and try again.", error)
-        } catch (_: CommandNotSent) {
-            throw IllegalStateException("Reconnect to force stop this thread.")
-        } catch (_: RequestTimedOut) {
-            throw UncertainOutcomeException("Force stop timed out. Check the thread status before trying again.")
-        } catch (_: Exception) {
-            throw UncertainOutcomeException("Force stop outcome is uncertain. Check the thread status before trying again.")
+            mutation(epoch, "force stop") {
+                rpc("orchestration.forceStopThread", payload, epoch, guard = ::threadWritable, timeoutMillis = requestTimeoutMillis)
+            }
+        } catch (error: IllegalStateException) {
+            val rejected = error.cause as? ServerRejected ?: throw error
+            val safeMessage = rejected.error?.string("message")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
+            throw IllegalStateException(safeMessage ?: "T3 rejected the force stop request. Check the thread status and try again.", rejected)
         }
         ((reply as? JsonObject)?.get("outcome") as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() } ?: "killed"
     }
@@ -8015,6 +8061,24 @@ private fun JsonObject.nonBlankWireText(key: String): String? =
 private fun JsonObject?.ownWireMessage(): String? = this?.nonBlankWireText("message")?.trim()?.take(300)
 
 private val SECRET_ERROR_TAGS = setOf("SecretRequestError", "EnvironmentAuthorizationError")
+private val LINK_ERROR_TAGS = setOf("PeerLinkRequestError", "EnvironmentAuthorizationError")
+
+/**
+ * A definite rejection from the server: [error] is the first typed `Fail` error as sent (PR failures map it),
+ * [reason] the same error reduced to content-free fields (null for a `Die`).
+ */
+class ServerRejected internal constructor(
+    val error: JsonObject? = null,
+    internal val reason: RpcFailReason? = null,
+) : IllegalStateException("Server rejected request; refresh before trying again") {
+    val serverMessage: String?
+        get() = error?.ownWireMessage()
+}
+
+/** A local check stopped the command before anything was transmitted: nothing changed, so the session stays usable. */
+class CommandNotSent(
+    message: String = "The thread changed or went stale; the command was not sent",
+) : IllegalStateException(message)
 private const val SECRET_ANSWER_FAILED = "Could not answer the request. Try again."
 private const val PASTED_SECRET_FAILED = "Could not save the secret. Try again."
 

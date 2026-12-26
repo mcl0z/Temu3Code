@@ -31,7 +31,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,7 +39,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -115,12 +114,11 @@ internal fun MachineScopePickerMenu(
     }
     val allSelected = orderedMachines.size > 1 && orderedMachines.all { it.id in effectiveScopeIds }
 
-    DropdownMenu(
+    TfDropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
         modifier = Modifier
             .widthIn(min = 264.dp, max = 330.dp)
-            .background(c.sheet)
             .testTag("machine-scope-picker-menu"),
     ) {
         Row(
@@ -156,7 +154,7 @@ internal fun MachineScopePickerMenu(
                         }
                     },
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                    modifier = Modifier.height(28.dp),
+                    modifier = Modifier.heightIn(min = 28.dp),
                 ) {
                     Text(
                         if (allSelected) tr("Current only", "仅当前") else tr("Select all", "全选"),
@@ -374,9 +372,8 @@ internal fun Modifier.drawSyncPillSweep(
         val slant = size.height * 0.45f
         val sweepWidth = bandHalf * 2f + slant
         val sweepSize = Size(sweepWidth, size.height)
-        val pillPath = Path().apply {
-            addRoundRect(RoundRect(Rect(Offset.Zero, size), corner))
-        }
+        val pillPath = Path()
+        val roundRect = RoundRect(Rect(Offset.Zero, size), corner)
         val sweepBrush = Brush.linearGradient(
             colorStops = arrayOf(
                 0f to Color.Transparent,
@@ -397,6 +394,8 @@ internal fun Modifier.drawSyncPillSweep(
             // Diagonal flowing sheen sweep across the pill (skipped cleanly when reduced motion is enabled)
             if (progress != null && size.width > 0f && size.height > 0f) {
                 val centerX = size.width * progress
+                pillPath.reset()
+                pillPath.addRoundRect(roundRect)
                 clipPath(pillPath) {
                     translate(left = centerX - bandHalf) {
                         drawRect(brush = sweepBrush, size = sweepSize)
@@ -430,6 +429,9 @@ internal fun MultiMachineScopeStrip(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val scroll = rememberScrollState()
+    val anyRefreshing = remember(machines) { machines.any { it.syncState == InboxMachineSyncState.Refreshing } }
+    val sharedSweep = rememberSyncPillSweepState(active = anyRefreshing, animationsOff = animationsOff)
+    val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(active = anyRefreshing)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -451,7 +453,7 @@ internal fun MultiMachineScopeStrip(
             } else {
                 tr("Syncing", "同步中")
             }
-            val sweep = rememberSyncPillSweepState(active = refreshing, animationsOff = animationsOff)
+            val sweep = if (refreshing) sharedSweep else null
             val syncStateDesc = when (machine.syncState) {
                 InboxMachineSyncState.Refreshing -> tr("Syncing", "正在同步")
                 InboxMachineSyncState.Error -> tr("Sync error", "同步失败")
@@ -503,6 +505,7 @@ internal fun MultiMachineScopeStrip(
                             Md3MorphingLoadingIndicator(
                                 size = 12.dp,
                                 color = c.accent,
+                                sharedPhase = sharedSpinnerAngle,
                                 modifier = Modifier.testTag("machine-chip-syncing-${machine.environmentId}"),
                             )
                         } else {
@@ -594,6 +597,8 @@ internal fun DesktopSyncingMachinesStrip(
         label = "desktop-syncing-machines-strip",
     ) {
         val scroll = rememberScrollState()
+        val sharedSweep = rememberSyncPillSweepState(active = true, animationsOff = animationsOff)
+        val sharedSpinnerAngle = rememberSharedWorkingSpinnerAngle(active = true)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -604,7 +609,6 @@ internal fun DesktopSyncingMachinesStrip(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             syncingMachines.forEach { machine ->
-                val sweep = rememberSyncPillSweepState(active = true, animationsOff = animationsOff)
                 Surface(
                     onClick = { onRefreshMachine(machine.environmentId) },
                     shape = RoundedCornerShape(999.dp),
@@ -617,7 +621,7 @@ internal fun DesktopSyncingMachinesStrip(
                     Row(
                         Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .drawSyncPillSweep(sweep = sweep, accent = c.accent, cornerRadius = 999.dp)
+                            .drawSyncPillSweep(sweep = sharedSweep, accent = c.accent, cornerRadius = 999.dp)
                             .padding(horizontal = 8.dp, vertical = 3.5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -625,6 +629,7 @@ internal fun DesktopSyncingMachinesStrip(
                         Md3MorphingLoadingIndicator(
                             size = 11.dp,
                             color = c.accent,
+                            sharedPhase = sharedSpinnerAngle,
                             modifier = Modifier.testTag("machine-chip-syncing-${machine.environmentId}"),
                         )
                         Icon(
@@ -664,7 +669,7 @@ internal fun ThreadRowMachineBadge(
         shape = RoundedCornerShape(6.dp),
         color = c.s2.copy(alpha = 0.78f),
         border = BorderStroke(0.75.dp, c.line.copy(alpha = 0.75f)),
-        modifier = modifier,
+        modifier = modifier.widthIn(max = 96.dp),
     ) {
         Row(
             Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp),

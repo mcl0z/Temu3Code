@@ -36,6 +36,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -532,14 +533,15 @@ private fun BoxScope.WatchBottomBarHost(
         enter = bottomBarEnter,
         exit = bottomBarExit,
     ) {
+        val bottomSidePad = if (env.isRound) watchRoundHorizontalInset(LocalWatchScreenMetrics.current.widthDp, 18.dp) else 8.dp
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(bottomGradient)
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                 .padding(
-                    start = if (env.isRound) 16.dp else 8.dp,
-                    end = if (env.isRound) 16.dp else 8.dp,
+                    start = bottomSidePad,
+                    end = bottomSidePad,
                     top = 8.dp,
                     bottom = if (env.isRound) 10.dp else 6.dp,
                 ),
@@ -736,7 +738,13 @@ private fun WatchWorkTimerLabel(
         while (isActive) {
             val sec = ((System.currentTimeMillis() - startedAt).coerceAtLeast(0L) / 1_000L).toInt()
             elapsedSec = sec
-            delay(if (maxUnitOnly && sec >= 60) 5_000L else 1_000L)
+            delay(
+                if (maxUnitOnly && sec >= 60) {
+                    ((60 - (sec % 60)).coerceAtLeast(1)) * 1_000L
+                } else {
+                    1_000L
+                },
+            )
         }
     }
     val text = remember(elapsedSec, maxUnitOnly) {
@@ -1474,7 +1482,7 @@ private fun WatchTopStatusArcBar(
     val env = LocalWatchEnv.current
     val animationsOff = rememberAnimationsOff()
     val screenW = LocalWatchScreenMetrics.current.widthDp
-    val hPad = if (env.isRound) maxOf(28.dp, screenW * 0.16f) else 8.dp
+    val hPad = if (env.isRound) watchRoundHorizontalInset(screenW, 20.dp) else 8.dp
     val topGradient = remember(c.bg) {
         Brush.verticalGradient(
             colors = listOf(c.bg.copy(alpha = 0.94f), c.bg.copy(alpha = 0.72f), Color.Transparent),
@@ -1483,7 +1491,7 @@ private fun WatchTopStatusArcBar(
     val colorSpec = remember(animationsOff) {
         if (animationsOff) snap<Color>() else tween<Color>(180, easing = EmphasizedDecelerate)
     }
-    val animatedDotColor by animateColorAsState(dotColor, animationSpec = colorSpec, label = "watchArcDotColor")
+    val animatedDotColor = animateColorAsState(dotColor, animationSpec = colorSpec, label = "watchArcDotColor")
     val baseMeta = TrefoilType.meta
     val statusStyle = remember(baseMeta) { baseMeta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold) }
     val sepStyle = remember(baseMeta) { baseMeta.copy(fontSize = 11.sp) }
@@ -1510,14 +1518,14 @@ private fun WatchTopStatusArcBar(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             when {
-                syncing -> Md3MorphingLoadingIndicator(size = 13.dp, color = animatedDotColor)
+                syncing -> Md3MorphingLoadingIndicator(size = 13.dp, color = animatedDotColor.value)
                 working -> WorkingSpinner(size = 10.dp, animated = !animationsOff)
-                else -> Box(Modifier.size(6.dp).background(animatedDotColor, CircleShape))
+                else -> Box(Modifier.size(6.dp).clip(CircleShape).drawBehind { drawRect(animatedDotColor.value) })
             }
             Text(
                 text = statusText,
                 style = statusStyle,
-                color = animatedDotColor,
+                color = animatedDotColor.value,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -2194,7 +2202,7 @@ internal fun WatchCompactChatHeader(
     val c = Tf.colors
     val env = LocalWatchEnv.current
     val screenW = LocalWatchScreenMetrics.current.widthDp
-    val sidePad = if (env.isRound) maxOf(24.dp, screenW * 0.13f) else 8.dp
+    val sidePad = if (env.isRound) watchRoundHorizontalInset(screenW, 28.dp) else 8.dp
     val topPad = if (env.isRound) 22.dp else 4.dp
     Box(
         Modifier
@@ -2212,14 +2220,14 @@ internal fun WatchCompactChatHeader(
             ) {
                 Box(
                     Modifier
-                        .size(26.dp)
+                        .size(32.dp)
                         .tactileSpringPress(pressedScale = 0.90f)
                         .clip(CircleShape)
                         .background(c.s2)
                         .clickable(onClick = onBack),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(TfIcons.Back, tr("Back", "返回"), Modifier.size(14.dp), tint = c.text)
+                    Icon(TfIcons.Back, tr("Back", "返回"), Modifier.size(15.dp), tint = c.text)
                 }
                 Text(
                     text = if (working && !startingLabel.isNullOrBlank()) "$title · $startingLabel" else title,
@@ -2232,19 +2240,19 @@ internal fun WatchCompactChatHeader(
                 if (canWrite) {
                     Box(
                         Modifier
-                            .size(26.dp)
+                            .size(32.dp)
                             .tactileSpringPress(pressedScale = 0.90f)
                             .clip(CircleShape)
                             .background(c.accent.copy(alpha = 0.20f))
                             .clickable(onClick = onOpenReply),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(13.dp), tint = c.accent)
+                        Icon(TfIcons.Edit, tr("Reply", "回复"), Modifier.size(14.dp), tint = c.accent)
                     }
                 }
                 Box(
                     Modifier
-                        .size(26.dp)
+                        .size(32.dp)
                         .tactileSpringPress(pressedScale = 0.90f)
                         .clip(CircleShape)
                         .background(c.s2)

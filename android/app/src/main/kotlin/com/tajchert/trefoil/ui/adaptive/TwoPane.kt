@@ -37,8 +37,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -65,6 +68,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.rememberAnimationsOff
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
+import com.tajchert.trefoil.ui.tr
 
 /** Width and collapsed flag of a [TfTwoPane] start pane; saved across configuration changes by [rememberTwoPaneState]. */
 @Stable
@@ -103,10 +108,12 @@ internal fun TfTwoPane(
     state: TwoPaneState, defaultStartWidth: Dp, start: @Composable () -> Unit, end: @Composable () -> Unit, modifier: Modifier = Modifier,
     minStartWidth: Dp = AdaptiveSpec.ListDragMin.dp, maxStartWidth: Dp = AdaptiveSpec.ListDragMax.dp,
     collapseBelow: Dp? = AdaptiveSpec.ListCollapseBelow.dp, locked: Boolean = false, hingeWidth: Dp = 0.dp, showDivider: Boolean = true,
-    dividerLabel: String = "Resize panes", onCollapsedChange: (Boolean) -> Unit = {},
+    dividerLabel: String = "", onCollapsedChange: (Boolean) -> Unit = {},
     minEndWidth: Dp = AdaptiveSpec.TwoPaneEndMinWidth.dp, dividerTraversalIndex: Float? = null,
+    onWidthCommitted: ((Dp) -> Unit)? = null,
 ) = BoxWithConstraints(modifier) {
     require(constraints.hasBoundedWidth) { "TfTwoPane needs a bounded width; do not place it in a horizontally scrolling parent" }
+    val resolvedDividerLabel = dividerLabel.ifBlank { tr("Resize panes", "调整分栏宽度") }
     val hingeGap = hingeWidth.coerceAtLeast(0.dp)
     val fitsStart = maxWidth - hingeGap - minEndWidth.coerceAtLeast(0.dp)
     val autoCollapsed = fitsStart < minStartWidth
@@ -114,27 +121,33 @@ internal fun TfTwoPane(
     val hidden = state.collapsed || autoCollapsed
     val targetShown = if (hidden) 0.dp else state.startWidth.coerceIn(minStartWidth, maxStart)
     val animationsOff = rememberAnimationsOff()
-    val animatedShown by animateDpAsState(
+    val animatedShownState = animateDpAsState(
         targetValue = targetShown,
         animationSpec = if (animationsOff || state.isDragging) snap() else tween(durationMillis = 200, easing = FastOutSlowInEasing),
         label = "twoPaneStartWidth",
     )
-    val shown = if (animationsOff || state.isDragging) targetShown else animatedShown
-    val isAnimatingWidth = !animationsOff && !state.isDragging && shown != targetShown
     val lastNonZeroWidth = remember { object { var value = defaultStartWidth } }
     if (targetShown > 0.dp) lastNonZeroWidth.value = targetShown
-    val stableContentWidth = maxOf(shown, lastNonZeroWidth.value)
-    val hinge = if (shown > 0.dp) hingeGap else 0.dp
-    val divider = showDivider && shown > 0.dp && hinge == 0.dp
+    var restoreDragging by remember { mutableStateOf(false) }
+    val stillCollapsing = remember(hidden, animationsOff, state.isDragging, animatedShownState) {
+        androidx.compose.runtime.derivedStateOf {
+            !hidden || (!animationsOff && !state.isDragging && animatedShownState.value > 0.5.dp)
+        }
+    }
+    val showRestoreHandle = (state.collapsed || restoreDragging) && !autoCollapsed && !locked && showDivider && hingeGap == 0.dp && !stillCollapsing.value
+    val canHaveDivider = showDivider && hingeGap == 0.dp && !autoCollapsed && stillCollapsing.value
     val focusManager = LocalFocusManager.current
     var startHasFocus by remember { mutableStateOf(false) }
     LaunchedEffect(hidden) { if (hidden && startHasFocus) focusManager.clearFocus(force = true) }
     val startModifier = Modifier.onFocusChanged { startHasFocus = it.hasFocus }.then(
         if (hidden) Modifier.clearAndSetSemantics {}.focusProperties { onEnter = { cancelFocusChange() } }.focusGroup() else Modifier,
-    ).then(if (isAnimatingWidth) Modifier.clipToBounds() else Modifier)
+    ).clipToBounds()
     val contentModifier = Modifier
         .fillMaxHeight()
         .layout { measurable, constraints ->
+            val currentShown = if (animationsOff || state.isDragging) targetShown else animatedShownState.value
+            val isAnimatingWidth = !animationsOff && !state.isDragging && currentShown != targetShown
+            val stableContentWidth = maxOf(currentShown, lastNonZeroWidth.value)
             val fixedWidth = if (isAnimatingWidth) stableContentWidth.roundToPx().coerceAtLeast(0) else null
             val childConstraints = if (fixedWidth != null) {
                 constraints.copy(minWidth = fixedWidth, maxWidth = fixedWidth)
@@ -156,35 +169,164 @@ internal fun TfTwoPane(
             Box(contentModifier) { start() }
         }
         Box { end() }
-        if (divider) PaneDivider(state, defaultStartWidth, minStartWidth, maxStart, collapseBelow, locked, dividerLabel, onCollapsedChange, dividerTraversalIndex)
+        if (canHaveDivider) {
+            PaneDivider(
+                state = state,
+                default = defaultStartWidth,
+                min = minStartWidth,
+                max = maxStart,
+                collapseBelow = collapseBelow,
+                locked = locked,
+                label = resolvedDividerLabel,
+                onCollapsedChange = onCollapsedChange,
+                order = dividerTraversalIndex,
+                onWidthCommitted = onWidthCommitted,
+            )
+        }
+        if (showRestoreHandle) {
+            SidebarRestoreHandle(
+                state = state,
+                min = minStartWidth,
+                max = maxStart,
+                collapseBelow = collapseBelow,
+                onCollapsedChange = onCollapsedChange,
+                onWidthCommitted = onWidthCommitted,
+                onDraggingChange = { restoreDragging = it },
+            )
+        }
     }) { measurables, constraints ->
         val total = constraints.maxWidth
-        val hingePx = hinge.roundToPx().coerceIn(0, total)
-        val startPx = shown.roundToPx().coerceIn(0, total - hingePx)
+        val currentShown = if (animationsOff || state.isDragging) targetShown else animatedShownState.value
+        val hingePx = if (currentShown > 0.dp) hingeGap.roundToPx().coerceIn(0, total) else 0
+        val startPx = currentShown.roundToPx().coerceIn(0, total - hingePx)
         val endPx = total - startPx - hingePx
         fun fixed(width: Int) = Constraints(width, width, constraints.minHeight, constraints.maxHeight)
         val startPlaceable = if (startPx > 0) measurables[0].measure(fixed(startPx)) else null
         val endPlaceable = measurables[1].measure(fixed(endPx))
         val height = if (constraints.hasBoundedHeight) constraints.maxHeight else maxOf(startPlaceable?.height ?: 0, endPlaceable.height)
-        val dividerPlaceable = measurables.getOrNull(2)?.measure(Constraints(0, total, height, height))
+        val dividerIndex = if (canHaveDivider) 2 else -1
+        val restoreIndex = if (showRestoreHandle) (if (canHaveDivider) 3 else 2) else -1
+        val dividerPlaceable = if (dividerIndex >= 0 && startPx > 0) {
+            measurables.getOrNull(dividerIndex)?.measure(Constraints(0, total, height, height))
+        } else {
+            null
+        }
+        val restorePlaceable = if (restoreIndex >= 0 && (startPx == 0 || restoreDragging)) {
+            measurables.getOrNull(restoreIndex)?.measure(Constraints(0, total, height, height))
+        } else {
+            null
+        }
         layout(total, height) {
             startPlaceable?.placeRelative(0, 0)
             endPlaceable.placeRelative(startPx + hingePx, 0)
             dividerPlaceable?.placeRelative(startPx - dividerPlaceable.width / 2, 0)
+            restorePlaceable?.placeRelative(0, 0)
         }
     }
+}
+
+@Composable
+private fun SidebarRestoreHandle(
+    state: TwoPaneState,
+    min: Dp,
+    max: Dp,
+    collapseBelow: Dp?,
+    onCollapsedChange: (Boolean) -> Unit,
+    onWidthCommitted: ((Dp) -> Unit)?,
+    onDraggingChange: (Boolean) -> Unit,
+) {
+    val c = Tf.colors
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val dragged by interaction.collectIsDraggedAsState()
+    val density = LocalDensity.current
+    val latestCollapsed by rememberUpdatedState(onCollapsedChange)
+    val latestCommitted by rememberUpdatedState(onWidthCommitted)
+    val latestDraggingChange by rememberUpdatedState(onDraggingChange)
+    DisposableEffect(state) {
+        onDispose {
+            latestDraggingChange(false)
+            state.isDragging = false
+        }
+    }
+    var dragWidth by remember { mutableStateOf(0.dp) }
+    var expandedByDrag by remember { mutableStateOf(false) }
+    val dragState = rememberDraggableState { deltaPx ->
+        dragWidth += with(density) { deltaPx.toDp() }
+        if (!expandedByDrag && dragWidth >= 10.dp) {
+            expandedByDrag = true
+            state.collapsed = false
+        }
+        if (expandedByDrag) {
+            state.startWidth = dragWidth.coerceIn(min, max)
+        }
+    }
+    val restoreLabel = tr("Show sidebar", "展开侧边栏")
+    Box(
+        Modifier
+            .width(6.dp)
+            .fillMaxHeight()
+            .semantics { contentDescription = restoreLabel }
+            .horizontalResizePointer()
+            .hoverable(interaction)
+            .pointerInput(state) {
+                detectTapGestures(
+                    onTap = {
+                        state.collapsed = false
+                        latestCollapsed(false)
+                    },
+                )
+            }
+            .draggable(
+                state = dragState,
+                orientation = Orientation.Horizontal,
+                interactionSource = interaction,
+                reverseDirection = rtl,
+                onDragStarted = {
+                    latestDraggingChange(true)
+                    state.isDragging = true
+                    dragWidth = 0.dp
+                    expandedByDrag = false
+                },
+                onDragStopped = {
+                    state.isDragging = false
+                    if (expandedByDrag) {
+                        if (collapseBelow != null && dragWidth < collapseBelow) {
+                            state.collapsed = true
+                        } else {
+                            latestCollapsed(false)
+                            latestCommitted?.invoke(state.startWidth)
+                        }
+                    }
+                    expandedByDrag = false
+                    latestDraggingChange(false)
+                },
+            )
+            .drawBehind {
+                if (hovered || dragged) {
+                    drawRect(
+                        color = c.accent,
+                        topLeft = Offset.Zero,
+                        size = Size(2.dp.toPx(), size.height),
+                    )
+                }
+            },
+    )
 }
 
 @Composable
 private fun PaneDivider(
     state: TwoPaneState, default: Dp, min: Dp, max: Dp, collapseBelow: Dp?, locked: Boolean, label: String, onCollapsedChange: (Boolean) -> Unit,
     order: Float? = null,
+    onWidthCommitted: ((Dp) -> Unit)? = null,
 ) {
     val c = Tf.colors
     if (locked) {
         Box(Modifier.width(1.dp).fillMaxHeight().background(c.line))
         return
     }
+    val isDesktop = LocalDesktopWindowChrome.current != null
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
@@ -192,10 +334,17 @@ private fun PaneDivider(
     val dragged by interaction.collectIsDraggedAsState()
     DisposableEffect(state) { onDispose { state.isDragging = false } }
     val latestCollapsed by rememberUpdatedState(onCollapsedChange)
+    val latestCommitted by rememberUpdatedState(onWidthCommitted)
+    val resetWidthLabel = tr("Reset width", "重置宽度")
+    val hidePaneLabel = tr("Hide pane", "隐藏侧栏")
     // Unclamped width during a drag: below the collapse threshold the pane stays at its minimum until release.
     var dragWidth by remember { mutableStateOf(0.dp) }
     var widthBeforeDrag by remember { mutableStateOf(0.dp) }
-    fun setWidth(width: Dp) { state.startWidth = width.coerceIn(min, max) }
+    fun setWidth(width: Dp, commit: Boolean = false) {
+        val clamped = width.coerceIn(min, max)
+        state.startWidth = clamped
+        if (commit) latestCommitted?.invoke(clamped)
+    }
     fun collapse() {
         if (collapseBelow == null || state.collapsed) return
         state.collapsed = true; latestCollapsed(true)
@@ -203,16 +352,16 @@ private fun PaneDivider(
     val density = LocalDensity.current
     val drag = rememberDraggableState { deltaPx -> dragWidth += with(density) { deltaPx.toDp() }; setWidth(dragWidth) }
     Box(
-        Modifier.width(AdaptiveSpec.DividerTouchWidth.dp).fillMaxHeight()
+        Modifier.width(if (isDesktop) 10.dp else AdaptiveSpec.DividerTouchWidth.dp).fillMaxHeight()
             .semantics {
                 contentDescription = label
                 // Read between the panes it separates when the caller orders its panes with traversal indices.
                 if (order != null) traversalIndex = order
                 progressBarRangeInfo = ProgressBarRangeInfo(state.startWidth.coerceIn(min, max).value, min.value..max.value)
-                setProgress { target -> setWidth(target.dp); true }
+                setProgress { target -> setWidth(target.dp, commit = true); true }
                 customActions = listOfNotNull(
-                    CustomAccessibilityAction("Reset width") { setWidth(default); true },
-                    collapseBelow?.let { CustomAccessibilityAction("Hide pane") { collapse(); true } },
+                    CustomAccessibilityAction(resetWidthLabel) { setWidth(default, commit = true); true },
+                    collapseBelow?.let { CustomAccessibilityAction(hidePaneLabel) { collapse(); true } },
                 )
             }
             .horizontalResizePointer()
@@ -221,26 +370,44 @@ private fun PaneDivider(
                 if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
                 val step = AdaptiveSpec.DividerKeyStep.dp * if (rtl) -1f else 1f
                 when (event.key) {
-                    Key.DirectionLeft -> { setWidth(state.startWidth.coerceIn(min, max) - step); true }
-                    Key.DirectionRight -> { setWidth(state.startWidth.coerceIn(min, max) + step); true }
+                    Key.DirectionLeft -> { setWidth(state.startWidth.coerceIn(min, max) - step, commit = true); true }
+                    Key.DirectionRight -> { setWidth(state.startWidth.coerceIn(min, max) + step, commit = true); true }
                     Key.Enter, Key.NumPadEnter, Key.Spacebar -> { collapse(); collapseBelow != null }
                     else -> false
                 }
             }
             .focusable(interactionSource = interaction)
-            .pointerInput(default, min, max) { detectTapGestures(onDoubleTap = { setWidth(default) }) }
+            .pointerInput(default, min, max) { detectTapGestures(onDoubleTap = { setWidth(default, commit = true) }) }
             .draggable(drag, Orientation.Horizontal, interactionSource = interaction, reverseDirection = rtl,
                 onDragStarted = { state.isDragging = true; widthBeforeDrag = state.startWidth.coerceIn(min, max); dragWidth = widthBeforeDrag },
-                onDragStopped = { state.isDragging = false; if (collapseBelow != null && dragWidth < collapseBelow) { state.startWidth = widthBeforeDrag; collapse() } }),
+                onDragStopped = {
+                    state.isDragging = false
+                    if (collapseBelow != null && dragWidth < collapseBelow) {
+                        state.startWidth = widthBeforeDrag
+                        collapse()
+                    } else {
+                        latestCommitted?.invoke(state.startWidth)
+                    }
+                }),
         contentAlignment = Alignment.Center,
     ) {
-        // At rest a hairline and a quiet handle show the pane can be resized; hover darkens and lengthens the handle, keyboard focus
-        // rings it in the accent, and a drag turns the whole line into the accent so the moving edge is easy to follow.
-        Box(Modifier.width(if (dragged) 2.dp else 1.dp).fillMaxHeight().background(if (dragged) c.accent else c.line))
-        if (focused && !dragged) Box(Modifier.size(12.dp, 56.dp).background(c.bg, RoundedCornerShape(6.dp)).border(2.dp, c.accent, RoundedCornerShape(6.dp)))
-        Box(
-            Modifier.size(4.dp, when { dragged -> 56.dp; hovered || focused -> 44.dp; else -> 40.dp })
-                .background(when { dragged || focused -> c.accent; hovered -> c.muted; else -> c.s3 }, RoundedCornerShape(2.dp)),
-        )
+        if (isDesktop) {
+            val active = dragged || focused || hovered
+            val lineColor = when {
+                dragged || focused -> c.accent
+                hovered -> c.muted.copy(alpha = 0.72f)
+                else -> c.line
+            }
+            Box(Modifier.width(if (active) 2.dp else 1.dp).fillMaxHeight().background(lineColor))
+        } else {
+            // At rest a hairline and a quiet handle show the pane can be resized; hover darkens and lengthens the handle, keyboard focus
+            // rings it in the accent, and a drag turns the whole line into the accent so the moving edge is easy to follow.
+            Box(Modifier.width(if (dragged) 2.dp else 1.dp).fillMaxHeight().background(if (dragged) c.accent else c.line))
+            if (focused && !dragged) Box(Modifier.size(12.dp, 56.dp).background(c.bg, RoundedCornerShape(6.dp)).border(2.dp, c.accent, RoundedCornerShape(6.dp)))
+            Box(
+                Modifier.size(4.dp, when { dragged -> 56.dp; hovered || focused -> 44.dp; else -> 40.dp })
+                    .background(when { dragged || focused -> c.accent; hovered -> c.muted; else -> c.s3 }, RoundedCornerShape(2.dp)),
+            )
+        }
     }
 }

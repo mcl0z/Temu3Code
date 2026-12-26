@@ -3,7 +3,9 @@ package com.tajchert.trefoil.ui.shell
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -18,15 +20,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -39,10 +48,23 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ChildPendingApproval
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ProviderInstance
@@ -53,6 +75,7 @@ import com.tajchert.trefoil.ui.EmphasizedDecelerate
 import com.tajchert.trefoil.ui.LocalFixedClock
 import com.tajchert.trefoil.ui.SubagentRoster
 import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.TfDropdownMenu
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.ThreadAgentsSheetContent
 import com.tajchert.trefoil.ui.TrefoilType
@@ -167,35 +190,84 @@ internal fun sidePanelPresentation(destination: ShellDestination, tab: SidePanel
 }
 
 private val SidePanelTabPillShape = RoundedCornerShape(16.dp)
+private val SubagentChipShape = RoundedCornerShape(999.dp)
+
+/** Compact subagent / side-chat pill entry displayed inside the SidePanel Thread tab when multiple threads are open. */
+@Immutable
+internal data class SidePanelThreadTab(
+    val threadId: String,
+    val title: String,
+    val isSideChat: Boolean = false,
+    val working: Boolean = false,
+    val needsYou: Boolean = false,
+)
+
+private val SidePanelRestoreIcon: ImageVector by lazy {
+    ImageVector.Builder("sidePanelRestore", 24.dp, 24.dp, 24f, 24f).apply {
+        val nodes = PathParser().parsePathString(
+            "M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7",
+        ).toNodes()
+        addPath(
+            pathData = nodes,
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.75f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        )
+    }.build()
+}
 
 /**
- * Panel chrome: a 64dp header (the conversation header's height) with one pill per tab, the selected tab's [actions] (at most
- * [SidePanelHost.MAX_ACTIONS], left to right) and Close, then the selected tab's content filling the rest. [threadLabel] names the Thread tab.
+ * Panel chrome: a flexible header (at least 48dp, growing with large font scales) with one pill per tab, the selected tab's [actions]
+ * (at most [SidePanelHost.MAX_ACTIONS], left to right), optional maximize/restore toggle, and Close, then the selected tab's content
+ * filling the rest. [threadLabel] names the Thread tab.
  */
 @Composable
 internal fun SidePanel(
     tabs: List<SidePanelTab>, selected: SidePanelTab, disabled: Set<SidePanelTab>, onSelect: (SidePanelTab) -> Unit, onClose: () -> Unit,
     tabsFocus: FocusRequester, modifier: Modifier = Modifier, actions: List<PanelAction> = emptyList(), threadLabel: String = SidePanelTab.Thread.label,
+    isMaximized: Boolean = false,
+    onToggleMaximize: (() -> Unit)? = null,
+    inspectedThreadTabs: List<SidePanelThreadTab> = emptyList(),
+    activeInspectedThreadId: String? = null,
+    onSelectInspectedThread: ((String) -> Unit)? = null,
+    onCloseInspectedThread: ((String) -> Unit)? = null,
+    onOpenInspectedThreadInMain: ((String) -> Unit)? = null,
     content: @Composable (SidePanelTab) -> Unit,
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
-    val headerHeight = if (LocalCompactHeight.current) 48.dp else 64.dp
+    val headerMinHeight = if (LocalCompactHeight.current) 48.dp else 52.dp
     val indicatorState = rememberSlidingPillIndicatorState<SidePanelTab>()
     val visibleActions = remember(actions) { actions.take(SidePanelHost.MAX_ACTIONS) }
+    val density = LocalDensity.current
+    var tabRowHeightPx by remember { mutableIntStateOf(0) }
+    val dynamicPillHeight = remember(tabRowHeightPx, density) {
+        if (tabRowHeightPx <= 0) 28.dp
+        else with(density) { (tabRowHeightPx.toFloat() - 8.dp.toPx()).coerceAtLeast(28.dp.toPx()).toDp() }
+    }
     fun labelOf(tab: SidePanelTab) = if (tab == SidePanelTab.Thread) threadLabel else tab.label
     val selectedLabel = labelOf(selected)
     Column(modifier.fillMaxSize().background(c.screenBg).paneGroup(tr("$selectedLabel side panel", "${selectedLabel}侧边栏"), PaneOrder.SidePanel)) {
-        Row(Modifier.fillMaxWidth().height(headerHeight).background(c.s1).padding(start = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = headerMinHeight)
+                .background(c.s1)
+                .padding(start = 8.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
                 Modifier
                     .weight(1f)
                     .horizontalScroll(rememberScrollState())
+                    .onSizeChanged { tabRowHeightPx = it.height }
                     .slidingPillIndicator(
                         state = indicatorState,
                         selectedKey = selected,
                         color = c.s3,
-                        pillHeight = 28.dp,
+                        pillHeight = dynamicPillHeight,
                     )
                     .focusRequester(tabsFocus)
                     .selectableGroup(),
@@ -214,12 +286,35 @@ internal fun SidePanel(
                 }
             }
             visibleActions.forEach { action ->
-                TfIconButton(action.icon, action.description, action.onClick, Modifier.size(48.dp), enabled = action.enabled, iconSize = 22.dp, tint = if (action.enabled) c.text else c.muted)
-                Spacer(Modifier.width(4.dp))
+                TfIconButton(action.icon, action.description, action.onClick, Modifier.size(44.dp), enabled = action.enabled, iconSize = 20.dp, tint = if (action.enabled) c.text else c.muted)
+                Spacer(Modifier.width(2.dp))
             }
-            TfIconButton(TfIcons.Close, tr("Close side panel", "关闭侧边栏"), onClose, Modifier.size(48.dp), iconSize = 22.dp)
+            if (onToggleMaximize != null) {
+                val maxLabel = if (isMaximized) tr("Restore panel size", "还原面板大小") else tr("Maximize side panel", "最大化右侧面板")
+                TfIconButton(
+                    icon = if (isMaximized) SidePanelRestoreIcon else TfIcons.Expand,
+                    label = maxLabel,
+                    onClick = onToggleMaximize,
+                    modifier = Modifier.size(44.dp),
+                    iconSize = 18.dp,
+                    tint = if (isMaximized) c.accent else c.muted,
+                    tooltip = maxLabel,
+                )
+                Spacer(Modifier.width(2.dp))
+            }
+            TfIconButton(TfIcons.Close, tr("Close side panel", "关闭侧边栏"), onClose, Modifier.size(44.dp), iconSize = 20.dp)
         }
         HorizontalDivider(color = c.line)
+        if (selected == SidePanelTab.Thread && inspectedThreadTabs.size > 1 && onSelectInspectedThread != null) {
+            InspectedThreadTabsStrip(
+                tabs = inspectedThreadTabs,
+                activeId = activeInspectedThreadId,
+                onSelect = onSelectInspectedThread,
+                onClose = onCloseInspectedThread,
+                onOpenInMain = onOpenInspectedThreadInMain,
+            )
+            HorizontalDivider(color = c.line.copy(alpha = 0.7f))
+        }
         AnimatedContent(
             targetState = selected,
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -227,6 +322,117 @@ internal fun SidePanel(
             label = "sidePanelTabTransition",
         ) { tab ->
             Box(Modifier.fillMaxSize()) { content(tab) }
+        }
+    }
+}
+
+@Composable
+private fun InspectedThreadTabsStrip(
+    tabs: List<SidePanelThreadTab>,
+    activeId: String?,
+    onSelect: (String) -> Unit,
+    onClose: ((String) -> Unit)?,
+    onOpenInMain: ((String) -> Unit)?,
+) {
+    val c = Tf.colors
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(c.s1.copy(alpha = 0.7f))
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        tabs.forEach { item ->
+            val selected = item.threadId == activeId
+            var menuOpen by remember(item.threadId) { mutableStateOf(false) }
+            val dotColor = when {
+                item.needsYou -> c.amber
+                item.working -> c.blue
+                else -> null
+            }
+            Box {
+                Surface(
+                    shape = SubagentChipShape,
+                    color = if (selected) c.accentSoft else c.s2,
+                    border = BorderStroke(1.dp, if (selected) c.accent.copy(alpha = 0.55f) else c.line),
+                    modifier = Modifier
+                        .heightIn(min = 28.dp)
+                        .clip(SubagentChipShape)
+                        .handPointer()
+                        .pointerInput(item.threadId, onClose, onOpenInMain) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                                        if (onClose != null || onOpenInMain != null) {
+                                            menuOpen = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .clickable(role = Role.Tab) { onSelect(item.threadId) },
+                ) {
+                    Row(
+                        Modifier.padding(start = 10.dp, end = if (onClose != null) 4.dp else 10.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (dotColor != null) {
+                            Box(Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                        }
+                        Text(
+                            text = item.title.ifBlank { if (item.isSideChat) tr("Side chat", "旁支对话") else tr("Subagent", "子代理") },
+                            style = TrefoilType.meta.copy(
+                                fontSize = 11.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            ),
+                            color = if (selected) c.text else c.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 136.dp),
+                        )
+                        if (onClose != null) {
+                            Box(
+                                Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .handPointer()
+                                    .clickable(role = Role.Button, onClickLabel = tr("Close tab", "关闭标签")) {
+                                        onClose(item.threadId)
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(TfIcons.Close, tr("Close tab", "关闭标签"), Modifier.size(11.dp), tint = c.muted)
+                            }
+                        }
+                    }
+                }
+                TfDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    if (onOpenInMain != null) {
+                        DropdownMenuItem(
+                            text = { Text(tr("Open in main view", "在主视图打开")) },
+                            leadingIcon = { Icon(TfIcons.Expand, null, Modifier.size(16.dp)) },
+                            onClick = {
+                                menuOpen = false
+                                onOpenInMain(item.threadId)
+                            },
+                        )
+                    }
+                    if (onClose != null) {
+                        DropdownMenuItem(
+                            text = { Text(tr("Close tab", "关闭标签")) },
+                            leadingIcon = { Icon(TfIcons.Close, null, Modifier.size(16.dp)) },
+                            onClick = {
+                                menuOpen = false
+                                onClose(item.threadId)
+                            },
+                        )
+                    }
+                }
+            }
         }
     }
 }

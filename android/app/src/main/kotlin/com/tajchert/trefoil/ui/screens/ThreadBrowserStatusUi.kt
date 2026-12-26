@@ -21,8 +21,9 @@ import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
-import com.tajchert.trefoil.ui.TrefoilColors
+import com.tajchert.trefoil.ui.TfDropdownMenu
 import com.tajchert.trefoil.ui.TfIcons
+import com.tajchert.trefoil.ui.TrefoilColors
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
@@ -220,7 +221,7 @@ internal fun ThreadBrowserHeaderAction(
             }
         }
 
-        DropdownMenu(
+        TfDropdownMenu(
             expanded = menuOpen,
             onDismissRequest = { menuOpen = false },
             modifier = Modifier.widthIn(min = 240.dp, max = 320.dp),

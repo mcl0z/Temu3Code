@@ -8,9 +8,11 @@ import kotlinx.serialization.json.*
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.DefaultConfig
 import net.schmizz.keepalive.KeepAliveProvider
+import net.schmizz.keepalive.KeepAliveRunner
 import net.schmizz.sshj.common.Buffer
 import net.schmizz.sshj.common.KeyType
 import net.schmizz.sshj.connection.channel.direct.Parameters
+import net.schmizz.sshj.transport.DisconnectListener
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.password.PasswordUtils
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -170,6 +172,7 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
             if (input.authMethod == SshAuthMethod.PrivateKey) keyLoad = keyPool.submit(Callable { keyLoader.load(client, input) })
             client.connect(input.host, input.port)
             client.connection.keepAlive.keepAliveInterval = if (lowPower) 20 else 15
+            (client.connection.keepAlive as? KeepAliveRunner)?.maxAliveCount = 2
             val keys = keyLoad?.let { awaitKeys(it, cancelled) }
             // Nothing is sent to the server once the caller gave up.
             if (cancelled()) throw kotlinx.coroutines.CancellationException("SSH connect cancelled")
@@ -227,24 +230,24 @@ class SshTunnel internal constructor(
     private companion object {
         /** Bounded daemon pool for outer async SSH commands, separated from stream drainers to avoid nested starvation. */
         val commandPool: ExecutorService = ThreadPoolExecutor(
-            0,
-            32,
+            4,
+            16,
             60L,
             TimeUnit.SECONDS,
-            SynchronousQueue(),
+            LinkedBlockingQueue(128),
             ThreadFactory { task -> Thread(task, "trefoil-ssh-cmd").apply { isDaemon = true } },
             ThreadPoolExecutor.AbortPolicy(),
-        )
-        /** Elastic daemon pool for draining SSH exec stdout/stderr; never runs on caller thread so stdout/stderr cannot deadlock. */
+        ).apply { allowCoreThreadTimeOut(true) }
+        /** Elastic daemon pool for draining SSH exec stdout/stderr; core covers concurrent stdout+stderr pairs so queuing never deadlocks. */
         val outputPool: ExecutorService = ThreadPoolExecutor(
-            0,
+            32,
             64,
             60L,
             TimeUnit.SECONDS,
-            SynchronousQueue(),
+            LinkedBlockingQueue(256),
             ThreadFactory { task -> Thread(task, "trefoil-ssh-output").apply { isDaemon = true } },
             ThreadPoolExecutor.AbortPolicy(),
-        )
+        ).apply { allowCoreThreadTimeOut(true) }
     }
 
     /** Reads the runtime file and checks its pid is alive in one exec; a missing or unverifiable verdict gets a separate `kill -0`. */
@@ -338,8 +341,19 @@ class SshTunnel internal constructor(
             check(!closed.get()) { "SSH tunnel closed during discovery" }
             mutableActive.value = true
         }
-        val pollIntervalMs = if (lowPower) 1_000L else 500L
-        scope.launch { while (isActive) { delay(pollIntervalMs); if (!client.isConnected) { close(); break } } }
+        // Zero-polling transport disconnect notification: avoids periodic wakeups while reacting immediately to drops.
+        val previousListener = client.transport.disconnectListener
+        client.transport.setDisconnectListener(DisconnectListener { reason, message ->
+            runCatching { previousListener?.notifyDisconnect(reason, message) }
+            synchronized(lifecycleLock) {
+                mutableActive.value = false
+            }
+            scope.launch(NonCancellable + Dispatchers.IO) { close() }
+        })
+        if (!client.isConnected) {
+            close()
+            throw SshConnectionException("SSH tunnel disconnected during startup.")
+        }
     }
     private fun validateDescriptor() {
         val connection = URI(baseUrl + ".well-known/t3/environment").toURL().openConnection() as HttpURLConnection

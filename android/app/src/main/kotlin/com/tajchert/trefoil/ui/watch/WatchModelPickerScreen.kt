@@ -534,7 +534,7 @@ private fun LazyListScope.watchFamilyItems(
             val isSelected = selectedMember != null
             val rowBg by animateColorAsState(if (isSelected) c.accent.copy(alpha = 0.20f) else c.s2, colorSpec, label = "wmFamBg")
             val rowBorder by animateColorAsState(if (isSelected) c.accent else Color.Transparent, colorSpec, label = "wmFamBorder")
-            val chevronDeg by animateFloatAsState(
+            val chevronDeg = animateFloatAsState(
                 targetValue = if (expanded) 180f else 0f,
                 animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
                 label = "wmFamChevron",
@@ -593,7 +593,7 @@ private fun LazyListScope.watchFamilyItems(
                                 Icon(
                                     imageVector = TfIcons.ChevronDown,
                                     contentDescription = tr("Versions", "版本"),
-                                    modifier = Modifier.size(13.dp).graphicsLayer { rotationZ = chevronDeg },
+                                    modifier = Modifier.size(13.dp).graphicsLayer { rotationZ = chevronDeg.value },
                                     tint = c.muted,
                                 )
                             }

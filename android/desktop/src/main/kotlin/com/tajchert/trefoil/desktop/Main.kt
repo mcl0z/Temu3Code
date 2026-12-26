@@ -9,13 +9,20 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -32,6 +39,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
 import org.jetbrains.skia.Image as SkiaImage
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -63,11 +73,15 @@ import com.tajchert.trefoil.ui.platform.LocalDesktopBackDispatcher
 import com.tajchert.trefoil.ui.platform.LocalDesktopWindowMetrics
 import com.tajchert.trefoil.ui.platform.desktopSaveFeedbackHandler
 import com.tajchert.trefoil.ui.pr.PullRequestUi
+import com.tajchert.trefoil.ui.settings.AppThemeMode
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.settings.SettingsActions
+import com.tajchert.trefoil.ui.shell.DesktopWindowChrome
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import java.awt.AWTKeyStroke
 import java.awt.CheckboxMenuItem
 import java.awt.Color as AwtColor
+import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.Font as AwtFont
 import java.awt.Frame
@@ -75,6 +89,8 @@ import java.awt.GraphicsEnvironment
 import java.awt.Image
 import java.awt.KeyboardFocusManager
 import java.awt.MenuItem
+import java.awt.MouseInfo
+import java.awt.Point
 import java.awt.PopupMenu
 import java.awt.Rectangle
 import java.awt.RenderingHints
@@ -97,15 +113,22 @@ import java.awt.event.WindowFocusListener
 import java.awt.event.WindowStateListener
 import java.awt.image.BufferedImage
 import java.io.File
+import java.util.Properties
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.imageio.ImageIO
+import javax.swing.RootPaneContainer
 import javax.swing.SwingUtilities
+import kotlin.math.abs
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
 
 private val NoOpBooleanCallback: (Boolean) -> Unit = {}
 private val DropOverlayCardShape = RoundedCornerShape(18.dp)
@@ -114,6 +137,58 @@ private const val DEFAULT_WINDOW_HEIGHT = 840
 private const val MIN_WINDOW_WIDTH = 760
 private const val MIN_WINDOW_HEIGHT = 540
 private const val WINDOW_GEOMETRY_DEBOUNCE_MS = 400L
+private const val DESKTOP_TITLE_BAR_HEIGHT_DP = 38f
+private const val MAC_TRAFFIC_LIGHT_INSET_DP = 76f
+
+private val IS_MAC_OS: Boolean = System.getProperty("os.name").orEmpty().let {
+    it.contains("mac", ignoreCase = true) || it.contains("darwin", ignoreCase = true)
+}
+private val IS_WINDOWS: Boolean = System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)
+
+private fun isJbrCustomTitleBarAvailable(): Boolean = runCatching {
+    val jbrClass = Class.forName("com.jetbrains.JBR")
+    val supported = jbrClass.getMethod("isWindowDecorationsSupported").invoke(null) as? Boolean
+    supported == true
+}.getOrDefault(false)
+
+private fun installJbrCustomTitleBar(window: java.awt.Window, heightDp: Float, isDark: Boolean): Any? = runCatching {
+    val jbrClass = Class.forName("com.jetbrains.JBR")
+    val decorations = jbrClass.getMethod("getWindowDecorations").invoke(null) ?: return@runCatching null
+    val decClass = decorations.javaClass
+    val titleBar = runCatching { decClass.getMethod("createCustomTitleBar").invoke(decorations) }
+        .getOrElse { decClass.getMethod("newCustomTitleBar").invoke(decorations) }
+        ?: return@runCatching null
+    val tbClass = titleBar.javaClass
+    runCatching { tbClass.getMethod("setHeight", Float::class.javaPrimitiveType).invoke(titleBar, heightDp) }
+    runCatching { tbClass.getMethod("putProperty", String::class.java, Any::class.java).invoke(titleBar, "controls.dark", isDark) }
+    val setMethod = decClass.methods.firstOrNull { method ->
+        method.name == "setCustomTitleBar" && method.parameterCount == 2 &&
+            method.parameterTypes[0].isAssignableFrom(window.javaClass)
+    } ?: return@runCatching null
+    setMethod.invoke(decorations, window, titleBar)
+    titleBar
+}.getOrNull()
+
+private fun updateJbrTitleBarDarkMode(titleBar: Any?, isDark: Boolean) {
+    if (titleBar == null) return
+    runCatching {
+        titleBar.javaClass.getMethod("putProperty", String::class.java, Any::class.java)
+            .invoke(titleBar, "controls.dark", isDark)
+    }
+}
+
+private fun detectMacFullscreen(window: java.awt.Window, placement: WindowPlacement): Boolean {
+    if (placement == WindowPlacement.Fullscreen) return true
+    if (!IS_MAC_OS || !window.isShowing) return false
+    val gc = window.graphicsConfiguration ?: return false
+    val screen = gc.bounds
+    val bounds = window.bounds
+    return bounds.width >= screen.width &&
+        bounds.height >= screen.height &&
+        abs(bounds.x - screen.x) <= 2 &&
+        abs(bounds.y - screen.y) <= 2 &&
+        window.insets.top == 0
+}
 
 private data class ResolvedWindowGeometry(
     val width: Int,
@@ -233,10 +308,68 @@ private fun formatFolderPathForComposer(dir: File): String {
     return if (path.any(Char::isWhitespace)) "\"$path\"" else path
 }
 
+private class DesktopAppUpdatePrefsStore(
+    private val file: File = File(defaultDesktopDataDir(), "app-updates.properties"),
+) : AppUpdatePrefsStore {
+    private val lock = Any()
+
+    private fun loadPropsLocked(): Properties {
+        val props = Properties()
+        if (file.isFile) {
+            runCatching { file.inputStream().use(props::load) }
+        }
+        return props
+    }
+
+    private fun savePropsLocked(props: Properties) {
+        runCatching {
+            file.parentFile?.mkdirs()
+            file.outputStream().use { out -> props.store(out, "Temu3Code app update preferences") }
+        }
+    }
+
+    override fun readSkippedTag(): String? = synchronized(lock) {
+        loadPropsLocked().getProperty("skipped_release_tag")?.takeIf { it.isNotBlank() }
+    }
+
+    override fun writeSkippedTag(tag: String?) = synchronized(lock) {
+        val props = loadPropsLocked()
+        if (tag.isNullOrBlank()) props.remove("skipped_release_tag")
+        else props.setProperty("skipped_release_tag", tag)
+        savePropsLocked(props)
+    }
+
+    override fun readLastSeenWhatsNewTag(): String? = synchronized(lock) {
+        loadPropsLocked().getProperty("last_seen_whats_new_tag")?.takeIf { it.isNotBlank() }
+    }
+
+    override fun writeLastSeenWhatsNewTag(tag: String) = synchronized(lock) {
+        val props = loadPropsLocked()
+        props.setProperty("last_seen_whats_new_tag", tag)
+        savePropsLocked(props)
+    }
+}
+
 fun main() {
     System.setProperty("awt.useSystemAAFontSettings", "on")
     System.setProperty("swing.aatext", "true")
     val model = DesktopAppModel()
+    val appUpdateScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val appUpdateHttp = OkHttpClient()
+    val appUpdatePlatform = when {
+        IS_WINDOWS -> AppUpdatePlatform.Windows
+        IS_MAC_OS -> AppUpdatePlatform.MacOs
+        else -> AppUpdatePlatform.Linux
+    }
+    val appUpdateController = AppUpdateController(
+        scope = appUpdateScope,
+        baseHttp = appUpdateHttp,
+        prefs = DesktopAppUpdatePrefsStore(),
+        platform = appUpdatePlatform,
+    )
+    val paneLayoutStore = DesktopPaneLayoutStore()
+    val useJbrTitleBar = IS_WINDOWS && isJbrCustomTitleBarAvailable()
+    val useUndecoratedWindows = IS_WINDOWS && !useJbrTitleBar
     val initialGeometry = resolveInitialWindowGeometry(model.loadWindowGeometry())
     application {
         val windowState = rememberWindowState(
@@ -246,6 +379,11 @@ fun main() {
         )
         var appIcon by remember { mutableStateOf<Painter?>(null) }
         var isWindowVisible by remember { mutableStateOf(true) }
+        var isWindowIconified by remember { mutableStateOf(false) }
+        var isWindowFullscreen by remember { mutableStateOf(false) }
+        var isWindowMaximized by remember { mutableStateOf(initialGeometry.maximized) }
+        var persistedLeftSidebarWidthDp by remember { mutableStateOf(paneLayoutStore.loadLeftSidebarWidthDp()) }
+        var persistedRightPanelWidthDp by remember { mutableStateOf(paneLayoutStore.loadRightPanelWidthDp()) }
         var trayIcon by remember { mutableStateOf<TrayIcon?>(null) }
         val isWindowVisibleRef = remember { AtomicBoolean(true) }
         val trayAvailableRef = remember { AtomicBoolean(false) }
@@ -304,11 +442,13 @@ fun main() {
                 runCatching { SystemTray.getSystemTray().remove(icon) }
             }
             desktopSaveFeedbackHandler = null
+            appUpdateScope.cancel()
             model.close()
             exitApplication()
         }
 
         LaunchedEffect(Unit) {
+            appUpdateController.checkOnLaunch()
             appIcon = withContext(Dispatchers.IO) {
                 runCatching {
                     Thread.currentThread().contextClassLoader
@@ -426,34 +566,75 @@ fun main() {
             }
         }
 
+        fun requestCloseWindow() {
+            if (model.minimizeToTrayOnClose.value && trayAvailableRef.get()) {
+                persistGeometryNow()
+                isWindowVisibleRef.set(false)
+                isWindowVisible = false
+                model.foreground = false
+            } else {
+                quitApplication()
+            }
+        }
+
         Window(
-            onCloseRequest = {
-                if (model.minimizeToTrayOnClose.value && trayAvailableRef.get()) {
-                    persistGeometryNow()
-                    isWindowVisibleRef.set(false)
-                    isWindowVisible = false
-                    model.foreground = false
-                } else {
-                    quitApplication()
-                }
-            },
+            onCloseRequest = ::requestCloseWindow,
             visible = isWindowVisible,
             state = windowState,
             title = "Temu3Code",
             icon = appIcon,
+            undecorated = useUndecoratedWindows,
         ) {
             val draggingFilesState = remember { mutableStateOf(false) }
             val threadVisibleOnScreenRef = remember { AtomicBoolean(false) }
+            val jbrTitleBarRef = remember { AtomicReference<Any?>(null) }
             val scope = rememberCoroutineScope()
 
-            // Track window focus/state for real-time foreground awareness, enforce minimum size, and persist geometry.
+            fun toggleMaximizeWindow() {
+                if ((window.extendedState and Frame.MAXIMIZED_BOTH) != 0) {
+                    window.extendedState = window.extendedState and Frame.MAXIMIZED_BOTH.inv()
+                    isWindowMaximized = false
+                } else {
+                    window.extendedState = window.extendedState or Frame.MAXIMIZED_BOTH
+                    isWindowMaximized = true
+                }
+            }
+
+            fun minimizeWindow() {
+                window.extendedState = window.extendedState or Frame.ICONIFIED
+                isWindowIconified = true
+                syncForeground()
+            }
+
+            // Track window focus/state for real-time foreground awareness, native titlebar integration,
+            // animation pausing when iconified/hidden, minimum size, and geometry persistence.
             DisposableEffect(window, model, scope) {
                 awtWindowRef.set(window)
                 window.minimumSize = Dimension(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
                 desktopSaveFeedbackHandler = { message -> model.showNotice(message) }
+                if (IS_MAC_OS) {
+                    (window as? RootPaneContainer)?.rootPane?.let { rootPane ->
+                        rootPane.putClientProperty("apple.awt.fullWindowContent", true)
+                        rootPane.putClientProperty("apple.awt.transparentTitleBar", true)
+                        rootPane.putClientProperty("apple.awt.windowTitleVisible", false)
+                    }
+                } else if (useJbrTitleBar) {
+                    val dark = model.appearance.value.themeMode != AppThemeMode.Light
+                    jbrTitleBarRef.set(installJbrCustomTitleBar(window, DESKTOP_TITLE_BAR_HEIGHT_DP, dark))
+                }
                 var saveGeometryJob: Job? = null
 
+                fun syncWindowChromeState() {
+                    val maximized = (window.extendedState and Frame.MAXIMIZED_BOTH) != 0
+                    val iconified = (window.extendedState and Frame.ICONIFIED) != 0
+                    val fullscreen = detectMacFullscreen(window, windowState.placement)
+                    if (isWindowMaximized != maximized) isWindowMaximized = maximized
+                    if (isWindowIconified != iconified) isWindowIconified = iconified
+                    if (isWindowFullscreen != fullscreen) isWindowFullscreen = fullscreen
+                }
+
                 fun scheduleGeometrySave() {
+                    syncWindowChromeState()
                     val isMaximized = (window.extendedState and Frame.MAXIMIZED_BOTH) != 0
                     val isIconified = (window.extendedState and Frame.ICONIFIED) != 0
                     val prev = geometryRef.get()
@@ -481,19 +662,30 @@ fun main() {
                     override fun windowLostFocus(e: WindowEvent) = syncForeground()
                 }
                 val stateListener = WindowStateListener {
+                    syncWindowChromeState()
                     syncForeground()
                     scheduleGeometrySave()
                 }
                 val windowListener = object : WindowAdapter() {
                     override fun windowActivated(e: WindowEvent) = syncForeground()
                     override fun windowDeactivated(e: WindowEvent) = syncForeground()
-                    override fun windowIconified(e: WindowEvent) = syncForeground()
-                    override fun windowDeiconified(e: WindowEvent) = syncForeground()
+                    override fun windowIconified(e: WindowEvent) {
+                        isWindowIconified = true
+                        syncForeground()
+                    }
+                    override fun windowDeiconified(e: WindowEvent) {
+                        isWindowIconified = false
+                        syncWindowChromeState()
+                        syncForeground()
+                    }
                 }
                 val componentListener = object : ComponentAdapter() {
                     override fun componentMoved(e: ComponentEvent) = scheduleGeometrySave()
                     override fun componentResized(e: ComponentEvent) = scheduleGeometrySave()
-                    override fun componentShown(e: ComponentEvent) = syncForeground()
+                    override fun componentShown(e: ComponentEvent) {
+                        syncWindowChromeState()
+                        syncForeground()
+                    }
                     override fun componentHidden(e: ComponentEvent) = syncForeground()
                 }
 
@@ -501,12 +693,14 @@ fun main() {
                 window.addWindowStateListener(stateListener)
                 window.addWindowListener(windowListener)
                 window.addComponentListener(componentListener)
+                syncWindowChromeState()
                 syncForeground()
 
                 onDispose {
                     saveGeometryJob?.cancel()
                     persistGeometryNow()
                     desktopSaveFeedbackHandler = null
+                    jbrTitleBarRef.set(null)
                     window.removeWindowFocusListener(focusListener)
                     window.removeWindowStateListener(stateListener)
                     window.removeWindowListener(windowListener)
@@ -664,16 +858,118 @@ fun main() {
                 val onThreadVisibleChanged = remember(threadVisibleOnScreenRef) {
                     { visible: Boolean -> threadVisibleOnScreenRef.set(visible) }
                 }
+                val titleBarDragModifier: (Modifier) -> Modifier = remember(window) {
+                    { base ->
+                        base
+                            .pointerInput(window) {
+                                detectTapGestures(
+                                    onDoubleTap = { toggleMaximizeWindow() },
+                                )
+                            }
+                            .pointerInput(window) {
+                                var dragStartPointer: Point? = null
+                                var dragStartWindowPos: Point? = null
+                                detectDragGestures(
+                                    onDragStart = {
+                                        val pointer = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull()
+                                        if (pointer != null) {
+                                            if ((window.extendedState and Frame.MAXIMIZED_BOTH) != 0) {
+                                                val maxW = window.width.coerceAtLeast(1)
+                                                val relX = ((pointer.x - window.x).toFloat() / maxW.toFloat()).coerceIn(0.1f, 0.9f)
+                                                window.extendedState = window.extendedState and Frame.MAXIMIZED_BOTH.inv()
+                                                isWindowMaximized = false
+                                                val restoredW = window.width.coerceAtLeast(MIN_WINDOW_WIDTH)
+                                                val targetX = (pointer.x - (restoredW * relX).toInt())
+                                                val targetY = (pointer.y - 18)
+                                                window.setLocation(targetX, targetY)
+                                            }
+                                            dragStartPointer = Point(pointer)
+                                            dragStartWindowPos = Point(window.x, window.y)
+                                        }
+                                    },
+                                    onDragEnd = {
+                                        dragStartPointer = null
+                                        dragStartWindowPos = null
+                                    },
+                                    onDragCancel = {
+                                        dragStartPointer = null
+                                        dragStartWindowPos = null
+                                    },
+                                    onDrag = { change, _ ->
+                                        change.consume()
+                                        val startPtr = dragStartPointer ?: return@detectDragGestures
+                                        val startWin = dragStartWindowPos ?: return@detectDragGestures
+                                        val nowPtr = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull() ?: return@detectDragGestures
+                                        window.setLocation(
+                                            startWin.x + (nowPtr.x - startPtr.x),
+                                            startWin.y + (nowPtr.y - startPtr.y),
+                                        )
+                                    },
+                                )
+                            }
+                    }
+                }
+                val onPersistLeftWidth = remember(paneLayoutStore) {
+                    { width: Float ->
+                        persistedLeftSidebarWidthDp = width
+                        paneLayoutStore.saveLeftSidebarWidthDp(width)
+                    }
+                }
+                val onPersistRightWidth = remember(paneLayoutStore) {
+                    { width: Float ->
+                        persistedRightPanelWidthDp = width
+                        paneLayoutStore.saveRightPanelWidthDp(width)
+                    }
+                }
+                val trafficLightInsetDp = if (IS_MAC_OS && !isWindowFullscreen) MAC_TRAFFIC_LIGHT_INSET_DP else 0f
+                val desktopChrome = remember(
+                    isWindowFullscreen,
+                    isWindowMaximized,
+                    trafficLightInsetDp,
+                    titleBarDragModifier,
+                    persistedLeftSidebarWidthDp,
+                    persistedRightPanelWidthDp,
+                ) {
+                    DesktopWindowChrome(
+                        isMacOs = IS_MAC_OS,
+                        isWindows = IS_WINDOWS,
+                        isFullscreen = isWindowFullscreen,
+                        isMaximized = isWindowMaximized,
+                        trafficLightInsetDp = trafficLightInsetDp,
+                        titleBarHeightDp = DESKTOP_TITLE_BAR_HEIGHT_DP,
+                        unifiedSingleSidebar = true,
+                        onMinimizeWindow = if (useUndecoratedWindows) ::minimizeWindow else null,
+                        onToggleMaximizeWindow = if (useUndecoratedWindows) ::toggleMaximizeWindow else null,
+                        onCloseWindow = if (useUndecoratedWindows) ::requestCloseWindow else null,
+                        titleBarDragModifier = titleBarDragModifier,
+                        persistedLeftSidebarWidthDp = persistedLeftSidebarWidthDp,
+                        onPersistLeftSidebarWidthDp = onPersistLeftWidth,
+                        persistedRightPanelWidthDp = persistedRightPanelWidthDp,
+                        onPersistRightPanelWidthDp = onPersistRightWidth,
+                    )
+                }
+                val hostAnimationsPaused = !isWindowVisible || isWindowIconified
                 CompositionLocalProvider(
                     LocalDesktopWindowMetrics provides metrics,
                     LocalDesktopBackDispatcher provides backDispatcher,
+                    LocalHostAnimationsPaused provides hostAnimationsPaused,
+                    LocalDesktopWindowChrome provides desktopChrome,
                 ) {
                     TrefoilTheme(appearance = appearance) {
+                        val isDarkTheme = Tf.colors.isDark
+                        LaunchedEffect(isDarkTheme) {
+                            if (useJbrTitleBar) {
+                                updateJbrTitleBarDarkMode(jbrTitleBarRef.get(), isDarkTheme)
+                            }
+                        }
                         Box(Modifier.fillMaxSize()) {
-                            ProvideDesktopLocals(model) {
+                            ProvideDesktopLocals(model, appUpdateController) {
                                 DesktopAppContent(model, appearance, onThreadVisibleChanged)
                             }
                             DesktopDropFilesHost(draggingFilesState)
+                            if (useUndecoratedWindows && !isWindowMaximized && !isWindowFullscreen) {
+                                WindowsUndecoratedResizeEdges(window)
+                            }
                         }
                     }
                 }
@@ -715,6 +1011,7 @@ private fun DesktopDropFilesHost(
 @Composable
 private fun ProvideDesktopLocals(
     model: DesktopAppModel,
+    appUpdateController: AppUpdateController,
     content: @Composable () -> Unit,
 ) {
     val promptTemplates by model.promptTemplates.collectAsState()
@@ -774,13 +1071,14 @@ private fun ProvideDesktopLocals(
         LocalPromptTemplates provides promptTemplatesUi,
         LocalThreadEnvModeUi provides threadEnvModeUi,
     ) {
-        ProvideDynamicDesktopLocals(model, content)
+        ProvideDynamicDesktopLocals(model, appUpdateController, content)
     }
 }
 
 @Composable
 private fun ProvideDynamicDesktopLocals(
     model: DesktopAppModel,
+    appUpdateController: AppUpdateController,
     content: @Composable () -> Unit,
 ) {
     val inboxAggregation by model.inbox.collectAsState()
@@ -891,6 +1189,17 @@ private fun ProvideDynamicDesktopLocals(
             pendingIds = answersPending,
         )
     }
+    val appUpdateState by appUpdateController.state.collectAsState()
+    val appUpdateUi = remember(appUpdateState, appUpdateController) {
+        AppUpdateUi(
+            state = appUpdateState,
+            onCheckNow = appUpdateController::checkNow,
+            onOpenModal = appUpdateController::openUpdateOrAnnouncementModal,
+            onOpenHistory = appUpdateController::openReleaseHistory,
+            onDismissModal = appUpdateController::dismissModal,
+            onSkipVersion = appUpdateController::skipVersion,
+        )
+    }
     CompositionLocalProvider(
         com.tajchert.trefoil.ui.inbox.LocalInboxUi provides inboxUi,
         LocalMachineExtras provides machineExtrasUi,
@@ -900,6 +1209,7 @@ private fun ProvideDynamicDesktopLocals(
         LocalPendingAnswerUi provides pendingAnswerUi,
         com.tajchert.trefoil.ui.screens.LocalThreadBrowserUi provides threadBrowserUi,
         com.tajchert.trefoil.ui.LocalThreadReadUi provides threadReadUi,
+        LocalAppUpdateUi provides appUpdateUi,
         content = content,
     )
 }
@@ -1109,10 +1419,7 @@ private fun DesktopAppContent(
             onClearPeerLinksBanner = model.peerLinks::clearBanner,
             providerActionBusy = providerActionBusy,
             settingsNotice = settingsNotice,
-            appVersionLabel = System.getProperty("jpackage.app-version")
-                ?.takeIf { it.isNotBlank() }
-                ?.let { if (it.startsWith("v")) it else "v$it" }
-                ?: "v0.42.5",
+            appVersionLabel = CURRENT_APP_RELEASE_TAG,
         )
     }
 
@@ -1449,4 +1756,94 @@ private fun DesktopDropFilesOverlay() {
             }
         }
     }
+}
+
+private enum class ResizeEdge(
+    val left: Boolean = false,
+    val right: Boolean = false,
+    val top: Boolean = false,
+    val bottom: Boolean = false,
+    val awtCursor: Int,
+) {
+    Left(left = true, awtCursor = Cursor.W_RESIZE_CURSOR),
+    Right(right = true, awtCursor = Cursor.E_RESIZE_CURSOR),
+    Top(top = true, awtCursor = Cursor.N_RESIZE_CURSOR),
+    Bottom(bottom = true, awtCursor = Cursor.S_RESIZE_CURSOR),
+    TopLeft(left = true, top = true, awtCursor = Cursor.NW_RESIZE_CURSOR),
+    TopRight(right = true, top = true, awtCursor = Cursor.NE_RESIZE_CURSOR),
+    BottomLeft(left = true, bottom = true, awtCursor = Cursor.SW_RESIZE_CURSOR),
+    BottomRight(right = true, bottom = true, awtCursor = Cursor.SE_RESIZE_CURSOR),
+}
+
+@Composable
+private fun BoxScope.WindowsUndecoratedResizeEdges(window: java.awt.Window) {
+    val edgeThickness = 5.dp
+    val cornerSize = 10.dp
+
+    @Composable
+    fun EdgeHandle(edge: ResizeEdge, modifier: Modifier) {
+        val pointerIcon = remember(edge) { PointerIcon(Cursor.getPredefinedCursor(edge.awtCursor)) }
+        Box(
+            modifier
+                .pointerHoverIcon(pointerIcon)
+                .pointerInput(window, edge) {
+                    var startPtr: Point? = null
+                    var startBounds: Rectangle? = null
+                    detectDragGestures(
+                        onDragStart = {
+                            startPtr = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull()?.let(::Point)
+                            startBounds = Rectangle(window.bounds)
+                        },
+                        onDragEnd = {
+                            startPtr = null
+                            startBounds = null
+                        },
+                        onDragCancel = {
+                            startPtr = null
+                            startBounds = null
+                        },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            val ptr0 = startPtr ?: return@detectDragGestures
+                            val b0 = startBounds ?: return@detectDragGestures
+                            val ptr = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull() ?: return@detectDragGestures
+                            val dx = ptr.x - ptr0.x
+                            val dy = ptr.y - ptr0.y
+                            var x = b0.x
+                            var y = b0.y
+                            var w = b0.width
+                            var h = b0.height
+                            if (edge.left) {
+                                val nextW = (b0.width - dx).coerceAtLeast(MIN_WINDOW_WIDTH)
+                                x = b0.x + (b0.width - nextW)
+                                w = nextW
+                            }
+                            if (edge.right) {
+                                w = (b0.width + dx).coerceAtLeast(MIN_WINDOW_WIDTH)
+                            }
+                            if (edge.top) {
+                                val nextH = (b0.height - dy).coerceAtLeast(MIN_WINDOW_HEIGHT)
+                                y = b0.y + (b0.height - nextH)
+                                h = nextH
+                            }
+                            if (edge.bottom) {
+                                h = (b0.height + dy).coerceAtLeast(MIN_WINDOW_HEIGHT)
+                            }
+                            window.setBounds(x, y, w, h)
+                        },
+                    )
+                },
+        )
+    }
+
+    // 4 straight edges (leaving corner areas for corner handles)
+    EdgeHandle(ResizeEdge.Left, Modifier.align(Alignment.CenterStart).width(edgeThickness).fillMaxHeight().padding(vertical = cornerSize))
+    EdgeHandle(ResizeEdge.Right, Modifier.align(Alignment.CenterEnd).width(edgeThickness).fillMaxHeight().padding(vertical = cornerSize))
+    EdgeHandle(ResizeEdge.Top, Modifier.align(Alignment.TopCenter).fillMaxWidth().height(edgeThickness).padding(horizontal = cornerSize))
+    EdgeHandle(ResizeEdge.Bottom, Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(edgeThickness).padding(horizontal = cornerSize))
+    // 4 corners
+    EdgeHandle(ResizeEdge.TopLeft, Modifier.align(Alignment.TopStart).size(cornerSize))
+    EdgeHandle(ResizeEdge.TopRight, Modifier.align(Alignment.TopEnd).size(cornerSize))
+    EdgeHandle(ResizeEdge.BottomLeft, Modifier.align(Alignment.BottomStart).size(cornerSize))
+    EdgeHandle(ResizeEdge.BottomRight, Modifier.align(Alignment.BottomEnd).size(cornerSize))
 }

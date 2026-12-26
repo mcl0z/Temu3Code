@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -193,6 +194,7 @@ internal class FramePresenter<S : Any, D>(
     private var job: Job? = null
     private var dirty = false
     private var paused = false
+    private var publishEpoch = 0L
 
     /** A derivation is due (requested and not yet published, or under way). */
     val pending: Boolean get() = dirty || job != null
@@ -203,6 +205,7 @@ internal class FramePresenter<S : Any, D>(
     }
 
     fun cancel() {
+        publishEpoch++
         dirty = false
         job?.cancel(); job = null
     }
@@ -222,10 +225,58 @@ internal class FramePresenter<S : Any, D>(
      */
     fun flush() {
         if (!pending) return
+        publishEpoch++
         job?.cancel(); job = null; dirty = false
         val source = capture() ?: return
         // A disconnect flushes too: a failure is reported, never thrown into it.
         try { publish(source, derive(source)) } catch (error: CancellationException) { throw error } catch (error: Exception) { failed(source, error) }
+    }
+
+    /**
+     * Suspend-friendly flush that derives off [lock] on [context] so large projections never stall the WebSocket
+     * reader thread or other [lock] callers. Captures under [lock], derives off-lock, and publishes under [lock]
+     * only while no newer flush, cancel, or frame superseded this capture.
+     */
+    suspend fun flushAsync() {
+        while (true) {
+            val captured = synchronized(lock) {
+                if (!pending) return
+                job?.cancel(); job = null; dirty = false
+                val source = capture() ?: return
+                val epoch = ++publishEpoch
+                epoch to source
+            }
+            val (epoch, source) = captured
+            val derived = try {
+                withContext(context) { derive(source) }
+            } catch (error: CancellationException) {
+                synchronized(lock) {
+                    if (publishEpoch == epoch) {
+                        dirty = true
+                        if (!paused && job == null) start(0)
+                    }
+                }
+                throw error
+            } catch (error: Exception) {
+                synchronized(lock) {
+                    if (publishEpoch == epoch) failed(source, error)
+                }
+                return
+            }
+            val moreDue = synchronized(lock) {
+                if (publishEpoch != epoch) return
+                try {
+                    publish(source, derived)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    failed(source, error)
+                    return
+                }
+                dirty
+            }
+            if (!moreDue) return
+        }
     }
 
     private fun start(wait: Long) {
@@ -264,6 +315,7 @@ internal class FramePresenter<S : Any, D>(
                 }
                 synchronized(lock) {
                     if (job !== self) return
+                    publishEpoch++
                     // A throwing publish must not escape into the client's scope (it would cancel it); it is a failed frame.
                     try {
                         publish(source, derived)

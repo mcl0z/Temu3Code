@@ -5,6 +5,12 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -183,7 +189,12 @@ internal fun EnhancedApprovalCard(
                             tint = c.amber,
                         )
                     }
-                    AnimatedVisibility(visible = overrideExpanded) {
+                    val animationsOff = rememberAnimationsOff()
+                    AnimatedVisibility(
+                        visible = overrideExpanded,
+                        enter = if (animationsOff) EnterTransition.None else fadeIn() + expandVertically(),
+                        exit = if (animationsOff) ExitTransition.None else fadeOut() + shrinkVertically(),
+                    ) {
                         Text(note, style = MaterialTheme.typography.bodySmall, color = c.text)
                     }
                 }
@@ -259,7 +270,10 @@ internal fun EnhancedApprovalCard(
                                     cursorColor = c.accent,
                                 ),
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 TfButton(
                                     label = tr("Decline & send note", "拒绝并发送说明"),
                                     onClick = { onRespond(declineDecision, feedbackText.trim().takeIf { it.isNotEmpty() }) },
@@ -390,7 +404,12 @@ internal fun AnsweredUserInputRow(
                 tint = c.muted.copy(alpha = 0.7f),
             )
         }
-        AnimatedVisibility(visible = expanded) {
+        val animationsOff = rememberAnimationsOff()
+        AnimatedVisibility(
+            visible = expanded,
+            enter = if (animationsOff) EnterTransition.None else fadeIn() + expandVertically(),
+            exit = if (animationsOff) ExitTransition.None else fadeOut() + shrinkVertically(),
+        ) {
             Surface(
                 modifier = Modifier.fillMaxWidth().padding(start = 18.dp, top = 4.dp, bottom = 4.dp),
                 shape = RoundedCornerShape(12.dp),

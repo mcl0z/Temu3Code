@@ -6,6 +6,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -19,8 +23,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -51,12 +59,15 @@ import com.tajchert.trefoil.ui.RollingNumberText
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.ShellActions
 import com.tajchert.trefoil.ui.ShellMenuItems
+import com.tajchert.trefoil.ui.SidebarUpdateIndicatorButton
 import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.TfDropdownMenu
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TfMotion
 import com.tajchert.trefoil.ui.TrefoilMark
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.UpdateDot
+import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 import com.tajchert.trefoil.ui.adaptive.AdaptiveSpec
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
@@ -224,7 +235,7 @@ internal fun ShellNavigationRail(model: ShellNavModel, modifier: Modifier = Modi
             // machine switcher below stay pinned, and the section takes whatever room is left.
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                val inboxCount = model.actions.inboxNeedsYou
+                val inboxCount = LocalInboxUi.current.aggregation.totalNeedsYou.takeIf { it > 0 } ?: model.actions.inboxNeedsYou
                 val inboxNeedState = if (inboxCount > 0) tr("$inboxCount need you across machines", "跨主机 $inboxCount 个需要处理") else null
                 if (entries.inbox) {
                     val inboxSelected = model.selected(ShellDestination.Inbox)
@@ -274,6 +285,11 @@ internal fun ShellNavigationRail(model: ShellNavModel, modifier: Modifier = Modi
                 }
             }
             HorizontalDivider(Modifier.width(32.dp).padding(bottom = 4.dp), color = c.line)
+            SidebarUpdateIndicatorButton(
+                clientState = model.state,
+                compactIconOnly = true,
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
             MachineSwitcher(model)
             AppMenuButton(model)
         }
@@ -383,7 +399,7 @@ private fun MachineSwitcher(model: ShellNavModel) {
                     fontSize = 11.sp, lineHeight = 13.sp, color = c.text, textAlign = TextAlign.Center, maxLines = if (fontScale >= 1.5f) 1 else 2, overflow = TextOverflow.Ellipsis)
             }
         }
-        DropdownMenu(open, { open = false }, Modifier.width(280.dp), offset = DpOffset(76.dp, 0.dp)) {
+        TfDropdownMenu(open, { open = false }, Modifier.width(280.dp), offset = DpOffset(76.dp, 0.dp)) {
             MachineMenuItems(model, onUpdates = { showUpdates = true }) { open = false }
         }
         if (showUpdates) CurrentMachineUpdateDialog(model.state) { showUpdates = false }
@@ -458,7 +474,7 @@ private fun AppMenuButton(model: ShellNavModel) {
     var open by remember { mutableStateOf(false) }
     Box(Modifier.padding(top = 4.dp)) {
         TfIconButton(TfIcons.More, tr("More", "更多"), { open = true }, iconSize = 22.dp, tint = Tf.colors.muted)
-        DropdownMenu(open, { open = false }) {
+        TfDropdownMenu(open, { open = false }) {
             ShellMenuItems(model.state, model.actions) { open = false }
             model.onShortcuts?.let { show ->
                 DropdownMenuItem(text = { Text(tr("Keyboard shortcuts", "键盘快捷键")) }, trailingIcon = { shortcutHint(ShortcutId.ShowShortcuts)?.let { Text(it, style = TrefoilType.meta, color = Tf.colors.muted) } },
@@ -487,7 +503,7 @@ internal fun ShellDrawerSheet(model: ShellNavModel, drawerState: DrawerState, cl
                 selectedBadgeColor = c.text, unselectedBadgeColor = c.muted,
             )
             fun go(action: (() -> Unit)?): () -> Unit = { close(); action?.invoke() }
-            val inboxCount = model.actions.inboxNeedsYou
+            val inboxCount = LocalInboxUi.current.aggregation.totalNeedsYou.takeIf { it > 0 } ?: model.actions.inboxNeedsYou
             val inboxNeedState = inboxCount.takeIf { it > 0 }?.let { tr("$it need you across machines", "跨主机 $it 个需要处理") }
             val needsYouState = model.needsYou.takeIf { it > 0 }?.let { tr("$it need you", "$it 个需要处理") }
             val forwardsState = model.forwards.takeIf { it > 0 }?.let { tr("$it forwarded", "已转发 $it 个") }
@@ -629,4 +645,584 @@ internal fun FullScreenButton(onClick: () -> Unit) {
     val label = tr(FullScreenLabel, "全屏")
     TfIconButton(TfIcons.Expand, label, onClick, Modifier.size(48.dp).tactileSpringPress(pressedScale = 0.93f), iconSize = 22.dp,
         tooltip = tooltipWithShortcut(label, ShortcutId.ToggleThreadList))
+}
+
+// ---- Desktop single-sidebar integrated chrome (macOS traffic-light safe bar, Windows custom controls, compact footer) ----
+
+private val DesktopCompactButtonShape = RoundedCornerShape(8.dp)
+
+private val ShortcutHelpIcon: ImageVector by lazy {
+    ImageVector.Builder("shortcutHelp", 24.dp, 24.dp, 24f, 24f).apply {
+        val nodes = PathParser().parsePathString(
+            "M12 21a9 9 0 1 0 0-18a9 9 0 0 0 0 18zM9.2 9.4a2.8 2.8 0 0 1 5.4 1c0 1.9-2.6 2.1-2.6 3.8M12 17.2h.01",
+        ).toNodes()
+        addPath(
+            pathData = nodes,
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.75f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        )
+    }.build()
+}
+
+private val WinMinimizeIcon: ImageVector by lazy {
+    ImageVector.Builder("winMinimize", 16.dp, 16.dp, 16f, 16f).apply {
+        addPath(
+            pathData = PathParser().parsePathString("M3.5 8.5h9").toNodes(),
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.25f,
+            strokeLineCap = StrokeCap.Round,
+        )
+    }.build()
+}
+
+private val WinMaximizeIcon: ImageVector by lazy {
+    ImageVector.Builder("winMaximize", 16.dp, 16.dp, 16f, 16f).apply {
+        addPath(
+            pathData = PathParser().parsePathString("M3.5 3.5h9v9h-9z").toNodes(),
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.25f,
+            strokeLineJoin = StrokeJoin.Round,
+        )
+    }.build()
+}
+
+private val WinRestoreIcon: ImageVector by lazy {
+    ImageVector.Builder("winRestore", 16.dp, 16.dp, 16f, 16f).apply {
+        addPath(
+            pathData = PathParser().parsePathString("M3.5 5.5h7v7h-7zM5.5 5.5v-2h7v7h-2").toNodes(),
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.25f,
+            strokeLineJoin = StrokeJoin.Round,
+        )
+    }.build()
+}
+
+private val WinCloseIcon: ImageVector by lazy {
+    ImageVector.Builder("winClose", 16.dp, 16.dp, 16f, 16f).apply {
+        addPath(
+            pathData = PathParser().parsePathString("M4 4l8 8M12 4l-8 8").toNodes(),
+            fill = null,
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.35f,
+            strokeLineCap = StrokeCap.Round,
+        )
+    }.build()
+}
+
+/**
+ * Integrated top titlebar strip sitting above the left sidebar on macOS/Linux (hiddenInset style):
+ * reserves traffic-light safe space, provides back/forward navigation, window drag region,
+ * quick new-thread button, and sidebar collapse button.
+ */
+@Composable
+internal fun DesktopSidebarHeaderChrome(
+    chrome: DesktopWindowChrome,
+    model: ShellNavModel,
+    onCollapseSidebar: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    Row(
+        modifier = chrome.titleBarDragModifier(
+            modifier
+                .fillMaxWidth()
+                .height(chrome.titleBarHeightDp.dp)
+                .background(if (c.hasBackdrop) c.s1.copy(alpha = 0.52f) else c.bg)
+                .padding(start = 8.dp, end = 6.dp),
+        ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        if (chrome.trafficLightInsetDp > 0f) {
+            Spacer(Modifier.width(chrome.trafficLightInsetDp.dp))
+        }
+        DesktopChromeMiniButton(
+            icon = TfIcons.ChevronLeft,
+            label = tr("Back", "后退"),
+            enabled = chrome.canGoBack && chrome.onGoBack != null,
+            onClick = { chrome.onGoBack?.invoke() },
+        )
+        DesktopChromeMiniButton(
+            icon = TfIcons.ChevronRight,
+            label = tr("Forward", "前进"),
+            enabled = chrome.canGoForward && chrome.onGoForward != null,
+            onClick = { chrome.onGoForward?.invoke() },
+        )
+        Spacer(Modifier.weight(1f))
+        DesktopChromeMiniButton(
+            icon = TfIcons.SquarePen,
+            label = tooltipWithShortcut(tr("New thread", "新建对话"), ShortcutId.NewThread),
+            enabled = model.entries.newThreadEnabled,
+            onClick = model.onNewThread,
+        )
+        if (onCollapseSidebar != null) {
+            DesktopChromeMiniButton(
+                icon = TfIcons.PanelLeft,
+                label = tooltipWithShortcut(tr("Hide sidebar", "隐藏侧边栏"), ShortcutId.ToggleThreadList),
+                enabled = true,
+                onClick = onCollapseSidebar,
+            )
+        }
+    }
+}
+
+/**
+ * Integrated full-width or collapsed-sidebar top strip for Desktop:
+ * - On macOS when sidebar is collapsed or on a full-window secondary route, protects the 76dp traffic-light
+ *   safe zone and exposes expand-sidebar, back-to-threads, and history back/forward controls.
+ * - On Windows renders the unified 38dp draggable titlebar with Windows 11 minimize/maximize/close controls
+ *   (or reserves 138dp trailing space when JBR native CustomTitleBar renders the OS controls).
+ */
+@Composable
+internal fun DesktopWindowTopStrip(
+    chrome: DesktopWindowChrome,
+    showExpandSidebar: Boolean,
+    showCollapseSidebar: Boolean,
+    showBackToThreads: Boolean,
+    needsYou: Int,
+    title: String?,
+    onExpandSidebar: () -> Unit,
+    onCollapseSidebar: () -> Unit,
+    onBackToThreads: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    Column(modifier.fillMaxWidth()) {
+        Row(
+            modifier = chrome.titleBarDragModifier(
+                Modifier
+                    .fillMaxWidth()
+                    .height(chrome.titleBarHeightDp.dp)
+                    .background(if (c.hasBackdrop) c.s1.copy(alpha = 0.72f) else c.s1),
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                Modifier.padding(start = 8.dp, end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (chrome.trafficLightInsetDp > 0f) {
+                    Spacer(Modifier.width(chrome.trafficLightInsetDp.dp))
+                }
+                if (chrome.isWindows && !showExpandSidebar && !showCollapseSidebar) {
+                    TrefoilMark(Modifier.padding(end = 6.dp).size(18.dp), color = c.accent)
+                }
+                if (showExpandSidebar) {
+                    DesktopChromeMiniButton(
+                        icon = TfIcons.PanelLeft,
+                        label = tooltipWithShortcut(tr("Show sidebar", "展开侧边栏"), ShortcutId.ToggleThreadList),
+                        enabled = true,
+                        badgeCount = needsYou,
+                        badgeColor = c.amber,
+                        onClick = onExpandSidebar,
+                    )
+                } else if (showCollapseSidebar) {
+                    DesktopChromeMiniButton(
+                        icon = TfIcons.PanelLeft,
+                        label = tooltipWithShortcut(tr("Hide sidebar", "隐藏侧边栏"), ShortcutId.ToggleThreadList),
+                        enabled = true,
+                        onClick = onCollapseSidebar,
+                    )
+                }
+                if (showBackToThreads) {
+                    TfTooltip(tr("Back to threads", "返回会话列表")) {
+                        Row(
+                            Modifier
+                                .height(28.dp)
+                                .clip(DesktopCompactButtonShape)
+                                .background(c.s2.copy(alpha = 0.7f))
+                                .handPointer()
+                                .focusRing(DesktopCompactButtonShape)
+                                .clickable(role = Role.Button, onClick = onBackToThreads)
+                                .padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(TfIcons.Threads, null, Modifier.size(14.dp), tint = c.text)
+                            Text(
+                                tr("Threads", "会话"),
+                                style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                color = c.text,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(2.dp))
+                }
+                DesktopChromeMiniButton(
+                    icon = TfIcons.ChevronLeft,
+                    label = tr("Back", "后退"),
+                    enabled = chrome.canGoBack && chrome.onGoBack != null,
+                    onClick = { chrome.onGoBack?.invoke() },
+                )
+                DesktopChromeMiniButton(
+                    icon = TfIcons.ChevronRight,
+                    label = tr("Forward", "前进"),
+                    enabled = chrome.canGoForward && chrome.onGoForward != null,
+                    onClick = { chrome.onGoForward?.invoke() },
+                )
+            }
+            Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                if (!title.isNullOrBlank()) {
+                    Text(
+                        text = title,
+                        style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                        color = c.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+            }
+            if (chrome.isWindows) {
+                if (chrome.onCloseWindow != null) {
+                    WindowsCaptionControls(
+                        isMaximized = chrome.isMaximized,
+                        onMinimize = { chrome.onMinimizeWindow?.invoke() },
+                        onToggleMaximize = { chrome.onToggleMaximizeWindow?.invoke() },
+                        onClose = { chrome.onCloseWindow.invoke() },
+                    )
+                } else {
+                    // Reserve trailing space for JBR native CustomTitleBar caption buttons.
+                    Spacer(Modifier.width(138.dp))
+                }
+            }
+        }
+        HorizontalDivider(thickness = 0.75.dp, color = c.line.copy(alpha = 0.7f))
+    }
+}
+
+@Composable
+private fun WindowsCaptionControls(
+    isMaximized: Boolean,
+    onMinimize: () -> Unit,
+    onToggleMaximize: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val c = Tf.colors
+    val closeHoverBg = Color(0xFFE81123)
+    Row(Modifier.fillMaxHeight(), verticalAlignment = Alignment.CenterVertically) {
+        WindowsCaptionButton(
+            icon = WinMinimizeIcon,
+            label = tr("Minimize", "最小化"),
+            hoverBg = c.s2,
+            hoverTint = c.text,
+            onClick = onMinimize,
+        )
+        WindowsCaptionButton(
+            icon = if (isMaximized) WinRestoreIcon else WinMaximizeIcon,
+            label = if (isMaximized) tr("Restore", "还原") else tr("Maximize", "最大化"),
+            hoverBg = c.s2,
+            hoverTint = c.text,
+            onClick = onToggleMaximize,
+        )
+        WindowsCaptionButton(
+            icon = WinCloseIcon,
+            label = tr("Close", "关闭"),
+            hoverBg = closeHoverBg,
+            hoverTint = Color.White,
+            onClick = onClose,
+        )
+    }
+}
+
+@Composable
+private fun WindowsCaptionButton(
+    icon: ImageVector,
+    label: String,
+    hoverBg: Color,
+    hoverTint: Color,
+    onClick: () -> Unit,
+) {
+    val c = Tf.colors
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Box(
+        Modifier
+            .width(46.dp)
+            .fillMaxHeight()
+            .background(if (hovered) hoverBg else Color.Transparent)
+            .hoverable(interaction)
+            .handPointer()
+            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, null, Modifier.size(14.dp), tint = if (hovered) hoverTint else c.muted)
+    }
+}
+
+/**
+ * Official T3 Code `SidebarChromeFooter`-inspired compact 40dp bottom toolbar pinned to the foot of the
+ * single desktop sidebar: machine switcher, Inbox (with needs-you badge), Dev Servers, Issues, Pull Requests,
+ * Screens, Usage, keyboard shortcuts `?`, and Settings.
+ */
+@Composable
+internal fun DesktopSidebarFooter(
+    model: ShellNavModel,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val entries = model.entries
+    val inboxCount = LocalInboxUi.current.aggregation.totalNeedsYou.takeIf { it > 0 } ?: model.actions.inboxNeedsYou
+    val environment = model.state.environment
+    var machineMenuOpen by remember { mutableStateOf(false) }
+    var showUpdates by remember { mutableStateOf(false) }
+    val updates = currentMachineUpdateCount(model.state)
+    if (environment != null) {
+        RegisterShortcut(ShortcutId.MachineSwitcher, enabled = !machineMenuOpen) { machineMenuOpen = true }
+    }
+    Column(modifier.fillMaxWidth().background(if (c.hasBackdrop) c.s1.copy(alpha = 0.78f) else c.s1)) {
+        HorizontalDivider(thickness = 0.75.dp, color = c.line)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            // Machine status / switcher button
+            if (environment != null) {
+                val status = machineStatus(model.state)
+                val active = model.destination == ShellDestination.Machines
+                Box {
+                    val machineTooltip = tooltipWithShortcut(
+                        "${environment.name} · ${status.label}",
+                        ShortcutId.MachineSwitcher,
+                    )
+                    TfTooltip(machineTooltip) {
+                        Box(
+                            Modifier
+                                .size(30.dp)
+                                .tactileSpringPress(pressedScale = 0.92f)
+                                .clip(DesktopCompactButtonShape)
+                                .background(if (active) c.accentSoft else Color.Transparent)
+                                .focusRing(DesktopCompactButtonShape)
+                                .handPointer()
+                                .clickable(role = Role.Button, onClickLabel = tr("Switch machine", "切换设备")) {
+                                    machineMenuOpen = true
+                                }
+                                .semantics { contentDescription = environment.name },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                if (environment.ssh != null) TfIcons.Server else TfIcons.Desktop,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = if (active) c.accent else c.text,
+                            )
+                            Box(
+                                Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(2.dp)
+                                    .size(9.dp)
+                                    .background(c.s1, CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                MachineStatusIndicator(status, size = 6.dp)
+                            }
+                            if (updates > 0) {
+                                UpdateDot(c.s1, Modifier.align(Alignment.TopEnd).clearAndSetSemantics {})
+                            }
+                        }
+                    }
+                    TfDropdownMenu(
+                        expanded = machineMenuOpen,
+                        onDismissRequest = { machineMenuOpen = false },
+                        modifier = Modifier.width(280.dp),
+                        offset = DpOffset(0.dp, (-4).dp),
+                    ) {
+                        MachineMenuItems(model, onUpdates = { showUpdates = true }) { machineMenuOpen = false }
+                    }
+                    if (showUpdates) CurrentMachineUpdateDialog(model.state) { showUpdates = false }
+                }
+                Box(Modifier.padding(horizontal = 2.dp).width(1.dp).height(16.dp).background(c.line.copy(alpha = 0.8f)))
+            }
+
+            // Middle compact destination icons (horizontally scrollable if sidebar is dragged very narrow)
+            Row(
+                Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (entries.inbox) {
+                    DesktopChromeMiniButton(
+                        icon = TfIcons.Inbox,
+                        label = tr("Inbox", "收件箱"),
+                        selected = model.selected(ShellDestination.Inbox),
+                        badgeCount = inboxCount,
+                        badgeColor = c.amber,
+                        onClick = { model.actions.onInbox?.invoke() },
+                    )
+                }
+                if (entries.servers) {
+                    DesktopChromeMiniButton(
+                        icon = TfIcons.Globe,
+                        label = tooltipWithShortcut(tr("Dev servers", "开发服务"), ShortcutId.GoServers),
+                        selected = model.selected(ShellDestination.Servers),
+                        enabled = entries.serversEnabled,
+                        badgeCount = model.forwards,
+                        badgeColor = c.accent,
+                        onClick = { model.actions.onDevServers?.invoke() },
+                    )
+                }
+                if (entries.issues) {
+                    DesktopChromeMiniButton(
+                        icon = TfIcons.Issues,
+                        label = tr("Issues", "议题"),
+                        selected = model.selected(ShellDestination.Issues),
+                        enabled = entries.issuesEnabled,
+                        onClick = { model.actions.onIssues?.invoke() },
+                    )
+                }
+                if (model.actions.onPullRequests != null) {
+                    DesktopChromeMiniButton(
+                        icon = TfIcons.PullRequest,
+                        label = tr("Pull requests", "拉取请求"),
+                        enabled = !model.state.busy,
+                        onClick = { model.actions.onPullRequests.invoke() },
+                    )
+                }
+                if (entries.screens) {
+                    DesktopChromeMiniButton(
+                        icon = TfIcons.Screens,
+                        label = tooltipWithShortcut(tr("Screens", "屏幕"), ShortcutId.GoScreens),
+                        selected = model.selected(ShellDestination.Screens),
+                        enabled = entries.screensEnabled,
+                        onClick = { model.actions.onScreens?.invoke() },
+                    )
+                }
+                if (entries.usage) {
+                    val arcs = rememberLimitArcs(model.state.providers, model.actions.limitOrder)
+                    val shownArcs = remember(arcs) { shownLimitArcs(arcs) }
+                    val usageSelected = model.selected(ShellDestination.Usage)
+                    val usageTooltip = tooltipWithShortcut(tr("Limits & usage", "额度与用量"), ShortcutId.GoUsage)
+                    TfTooltip(usageTooltip) {
+                        Box(
+                            Modifier
+                                .size(28.dp)
+                                .tactileSpringPress(pressedScale = 0.92f)
+                                .clip(DesktopCompactButtonShape)
+                                .background(if (usageSelected) c.accentSoft else Color.Transparent)
+                                .focusRing(DesktopCompactButtonShape)
+                                .handPointer()
+                                .clickable(role = Role.Button, onClickLabel = usageTooltip) {
+                                    model.actions.onUsage?.invoke()
+                                }
+                                .semantics {
+                                    contentDescription = usageTooltip
+                                    stateDescription = limitArcsDescription(arcs)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (shownArcs.isEmpty()) {
+                                Icon(TfIcons.Gauge, null, Modifier.size(16.dp), tint = if (usageSelected) c.accent else c.muted)
+                            } else {
+                                Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                                    LimitRings(shownArcs)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Trailing utility icons: update indicator (when available), shortcuts cheat-sheet `?`, and Settings
+            SidebarUpdateIndicatorButton(
+                clientState = model.state,
+                compactIconOnly = true,
+            )
+            model.onShortcuts?.let { showShortcuts ->
+                DesktopChromeMiniButton(
+                    icon = ShortcutHelpIcon,
+                    label = tooltipWithShortcut(tr("Keyboard shortcuts", "键盘快捷键"), ShortcutId.ShowShortcuts),
+                    onClick = showShortcuts,
+                )
+            }
+            if (model.actions.onSettings != null) {
+                DesktopChromeMiniButton(
+                    icon = TfIcons.Settings,
+                    label = tooltipWithShortcut(tr("Settings", "设置"), ShortcutId.OpenSettings),
+                    selected = model.selected(ShellDestination.Settings),
+                    onClick = { model.actions.onSettings.invoke() },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DesktopChromeMiniButton(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    badgeCount: Int = 0,
+    badgeColor: Color = Tf.colors.amber,
+    onClick: () -> Unit,
+) {
+    val c = Tf.colors
+    val interaction = remember { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    val bg = when {
+        selected -> c.accentSoft
+        hovered && enabled -> c.s2.copy(alpha = 0.85f)
+        else -> Color.Transparent
+    }
+    val tint = when {
+        !enabled -> c.muted.copy(alpha = 0.36f)
+        selected -> c.accent
+        hovered -> c.text
+        else -> c.muted
+    }
+    TfTooltip(label) {
+        Box(
+            Modifier
+                .size(28.dp)
+                .tactileSpringPress(enabled = enabled, pressedScale = 0.92f)
+                .clip(DesktopCompactButtonShape)
+                .background(bg)
+                .hoverable(interaction, enabled = enabled)
+                .focusRing(DesktopCompactButtonShape)
+                .handPointer(enabled)
+                .clickable(enabled = enabled, role = Role.Button, onClickLabel = label, onClick = onClick)
+                .semantics {
+                    contentDescription = label
+                    if (!enabled) disabled()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, null, Modifier.size(16.dp), tint = tint)
+            if (badgeCount > 0) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 2.dp, end = 2.dp)
+                        .heightIn(min = 12.dp)
+                        .widthIn(min = 12.dp)
+                        .clip(CircleShape)
+                        .background(badgeColor)
+                        .padding(horizontal = 3.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (badgeCount > 9) "9+" else badgeCount.toString(),
+                        style = TrefoilType.meta.copy(fontSize = 8.5.sp, lineHeight = 10.sp, fontWeight = FontWeight.Bold),
+                        color = c.onAccent,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
 }

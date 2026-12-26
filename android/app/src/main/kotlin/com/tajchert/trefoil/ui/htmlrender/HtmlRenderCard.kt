@@ -233,8 +233,8 @@ internal fun HtmlRenderCardContent(
                     HtmlRenderState.Loading -> Box(Modifier.fillMaxWidth().height(fallback.dp), contentAlignment = Alignment.Center) {
                         Md3MorphingLoadingIndicator(size = 20.dp)
                     }
-                    HtmlRenderState.Offline -> StateMessage("Reconnect to load “${reference.title}”") {
-                        if (canRetry) TextButton(onClick = onRetry) { Text("Retry", style = TrefoilType.meta) }
+                    HtmlRenderState.Offline -> StateMessage(tr("Reconnect to load “${reference.title}”", "重新连接以加载“${reference.title}”")) {
+                        if (canRetry) TextButton(onClick = onRetry) { Text(tr("Retry", "重试"), style = TrefoilType.meta) }
                     }
                     HtmlRenderState.TooLarge -> StateMessage(tr("“${reference.title}” is too large to preview", "“${reference.title}” 体积过大，默认未预览")) {
                         if (canRetry && onForceLoad != null) {
@@ -242,8 +242,8 @@ internal fun HtmlRenderCardContent(
                         }
                     }
                     HtmlRenderState.TooLargeUnforceable -> StateMessage(tr("“${reference.title}” exceeds the 50 MB preview limit", "“${reference.title}” 超过 50 MB 预览上限，无法加载"))
-                    HtmlRenderState.Failed -> StateMessage("Unable to load “${reference.title}”") {
-                        if (canRetry) TextButton(onClick = onRetry) { Text("Retry", style = TrefoilType.meta) }
+                    HtmlRenderState.Failed -> StateMessage(tr("Unable to load “${reference.title}”", "无法加载“${reference.title}”")) {
+                        if (canRetry) TextButton(onClick = onRetry) { Text(tr("Retry", "重试"), style = TrefoilType.meta) }
                     }
                 }
             }

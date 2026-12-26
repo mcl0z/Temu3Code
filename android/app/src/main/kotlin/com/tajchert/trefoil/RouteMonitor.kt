@@ -3,6 +3,9 @@ package com.tajchert.trefoil
 import com.tajchert.trefoil.core.model.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.selects.select
 
 internal const val BETTER_ROUTE_CHECK_INTERVAL_MS = 60_000L
 internal const val SILENT_ROUTE_BACKOFF_MAX_MS = 600_000L
@@ -76,6 +79,7 @@ internal class RouteMonitor(
     private val triggers = Channel<Unit>(Channel.CONFLATED)
     private val silent = mutableMapOf<String, Silent>()
     private val cooldowns = mutableMapOf<String, Long>()
+    private val networkGeneration = MutableStateFlow(0L)
 
     private fun key(environmentId: String, route: EnvironmentRoute) = environmentId + "|" + (normalizedRouteBase(route.baseUrl) ?: route.baseUrl)
 
@@ -102,7 +106,10 @@ internal class RouteMonitor(
 
     /** Checks soon. A network change ([networkChanged]) also forgets silent-route backoff: those routes may answer now. */
     fun requestCheck(networkChanged: Boolean) {
-        if (networkChanged) silent.clear()
+        if (networkChanged) {
+            networkGeneration.value = networkGeneration.value + 1L
+            silent.clear()
+        }
         if (job?.isActive == true) triggers.trySend(Unit)
     }
 
@@ -113,6 +120,7 @@ internal class RouteMonitor(
 
     private suspend fun check() {
         val target = current ?: return
+        val startGen = networkGeneration.value
         val start = now()
         cooldowns.values.removeAll { it <= start }
         val due = betterRoutes(target.plan, target.active).filter { route ->
@@ -120,26 +128,75 @@ internal class RouteMonitor(
             (silent[key]?.until ?: 0) <= start && (cooldowns[key] ?: 0) <= start
         }
         if (due.isEmpty()) return
-        val answered = coroutineScope {
-            due.map { route ->
-                async {
+        val outcomes = arrayOfNulls<Boolean>(due.size)
+        var winningIndex = -1
+        var superseded = false
+        coroutineScope {
+            val results = Channel<IndexedValue<Boolean>>(Channel.UNLIMITED)
+            val probeJobs = due.mapIndexed { index, route ->
+                launch {
                     val timeout = preflightTimeoutMillis(route.kind)
-                    try { withTimeoutOrNull(timeout + 1_000) { preflight(target.environmentId, route, target.allowInsecureHttp, timeout) } == true }
-                    catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { false }
+                    val ok = try {
+                        withTimeoutOrNull(timeout + 1_000) {
+                            preflight(target.environmentId, route, target.allowInsecureHttp, timeout)
+                        } == true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    results.trySend(IndexedValue(index, ok))
                 }
-            }.awaitAll()
+            }
+            val genWatch = launch { networkGeneration.first { it != startGen } }
+            var completed = 0
+            try {
+                while (completed < due.size) {
+                    if (networkGeneration.value != startGen) {
+                        superseded = true
+                        break
+                    }
+                    val arrived = select<IndexedValue<Boolean>?> {
+                        results.onReceive { it }
+                        genWatch.onJoin { null }
+                    }
+                    if (arrived == null || networkGeneration.value != startGen) {
+                        superseded = true
+                        break
+                    }
+                    outcomes[arrived.index] = arrived.value
+                    completed++
+                    // Settle early as soon as a higher-ranked route answers and every route above it has already failed.
+                    var best = -1
+                    for (i in due.indices) {
+                        when (outcomes[i]) {
+                            true -> { best = i; break }
+                            null -> break
+                            false -> continue
+                        }
+                    }
+                    if (best >= 0) {
+                        winningIndex = best
+                        break
+                    }
+                }
+            } finally {
+                genWatch.cancel()
+                probeJobs.forEach { it.cancel() }
+            }
         }
+        if (superseded || networkGeneration.value != startGen) return
         val finished = now()
         due.forEachIndexed { index, route ->
+            val ok = outcomes[index] ?: return@forEachIndexed
             val key = key(target.environmentId, route)
-            if (answered[index]) silent.remove(key)
+            if (ok) silent.remove(key)
             else {
                 val failures = (silent[key]?.failures ?: 0) + 1
                 silent[key] = Silent(failures, finished + silentRouteBackoffMillis(failures))
             }
         }
-        val best = due.indices.firstOrNull { answered[it] }?.let(due::get) ?: return
+        val best = if (winningIndex >= 0) due[winningIndex] else due.indices.firstOrNull { outcomes[it] == true }?.let(due::get) ?: return
         // The connection may have changed during the preflight; a later tick re-evaluates.
         val live = current ?: return
         if (live.environmentId != target.environmentId || !sameRoute(live.active, target.active) || live.plan.none { sameRoute(it, best) }) return

@@ -90,6 +90,52 @@ private fun collectInlineSubagentIds(entries: List<ConversationEntry>, out: Muta
     }
 }
 
+private fun isInlineSubagentStructureUnchangedOnTailUpdate(
+    prev: List<ConversationEntry>,
+    next: List<ConversationEntry>,
+): Boolean {
+    if (prev === next) return true
+    if (!isSameListPrefixByThreePointSample(prev, next)) return false
+    val prevLast = prev.last()
+    val nextLast = next.last()
+    if (prevLast === nextLast) return true
+    return when {
+        prevLast is ConversationEntry.Message && nextLast is ConversationEntry.Message ->
+            prevLast.message.id == nextLast.message.id && prevLast.message.role == nextLast.message.role
+        prevLast is ConversationEntry.Activities && nextLast is ConversationEntry.Activities ->
+            !prevLast.isSubagentGroup && !nextLast.isSubagentGroup
+        else -> false
+    }
+}
+
+/**
+ * O(1) streaming cache for inline subagent IDs collected across the timeline (including nested [ConversationEntry.Work]):
+ * when only the trailing assistant message or non-subagent tool activity text refreshes, reuses the previously scanned
+ * inline subagent ID set instead of recursively traversing all historical [ConversationEntry.Work] groups every frame.
+ */
+private object OrphanSubagentsInlineIdsCache {
+    private val lock = Any()
+    private var lastEntries: List<ConversationEntry>? = null
+    private var lastInlineIds: Set<String> = emptySet()
+
+    fun resolveInlineIds(entries: List<ConversationEntry>): Set<String> {
+        synchronized(lock) {
+            val prev = lastEntries
+            if (prev != null && isInlineSubagentStructureUnchangedOnTailUpdate(prev, entries)) {
+                lastEntries = entries
+                return lastInlineIds
+            }
+        }
+        val inline = HashSet<String>()
+        collectInlineSubagentIds(entries, inline)
+        synchronized(lock) {
+            lastEntries = entries
+            lastInlineIds = inline
+        }
+        return inline
+    }
+}
+
 /**
  * Roster agents of the active turn that have no inline item anywhere in the timeline (including folded [ConversationEntry.Work] groups).
  * Never drags agents from earlier turns or when [activeRunId] is null below newer replies, and stops appending once the
@@ -122,8 +168,7 @@ internal fun orphanSubagents(
     ) {
         return emptyList()
     }
-    val inline = HashSet<String>()
-    collectInlineSubagentIds(entries, inline)
+    val inline = OrphanSubagentsInlineIdsCache.resolveInlineIds(entries)
     return roster.subagents.filter { it.id !in inline && it.runId == activeRunId && it.isActive }
 }
 

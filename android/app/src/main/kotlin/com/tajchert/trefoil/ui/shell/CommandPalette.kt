@@ -6,6 +6,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -38,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -724,11 +728,12 @@ internal fun CommandPaletteOverlay(
             ),
         contentAlignment = Alignment.TopCenter,
     ) {
-        val topPadding = (maxHeight * 0.12f).coerceIn(20.dp, 88.dp)
-        val maxCardHeight = minOf(460.dp, (maxHeight - topPadding - 24.dp).coerceAtLeast(220.dp))
+        val topPadding = (maxHeight * 0.10f).coerceIn(12.dp, 88.dp)
+        val maxCardHeight = minOf(460.dp, (maxHeight - topPadding - 16.dp).coerceAtLeast(140.dp))
 
         Surface(
             modifier = Modifier
+                .imePadding()
                 .padding(top = topPadding, start = 16.dp, end = 16.dp, bottom = 16.dp)
                 .widthIn(min = 280.dp, max = 580.dp)
                 .fillMaxWidth()
@@ -811,7 +816,8 @@ internal fun CommandPaletteOverlay(
                     if (sideChatMode || query.isNotEmpty()) {
                         Box(
                             modifier = Modifier
-                                .size(26.dp)
+                                .minimumInteractiveComponentSize()
+                                .size(32.dp)
                                 .clip(CircleShape)
                                 .clickable {
                                     if (sideChatMode) {
@@ -917,6 +923,7 @@ internal fun CommandPaletteOverlay(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .background(c.s1.copy(alpha = if (c.isDark) 0.45f else 0.55f))
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -988,7 +995,7 @@ private fun CommandPaletteRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (item.projectTileKey != null) {
-            ProjectTile(title = item.projectTileKey, size = 24.dp, key = item.projectTileKey)
+            ProjectTile(title = item.projectTileKey, size = 24.dp, key = item.projectTileKey, capFontScale = true)
         } else {
             Box(
                 modifier = Modifier

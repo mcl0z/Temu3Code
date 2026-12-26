@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -723,7 +724,7 @@ internal data class ThreadListStateSlice(
         threadActionsConfigured = threadActionsConfigured,
         providers = rowProviders,
         sidebarThreadGroupTint = sidebarThreadGroupTint,
-        hostPressure = hostPressure,
+        hostPressure = null,
     )
 
     companion object {
@@ -1022,7 +1023,7 @@ internal class ThreadListDerivedCache {
     private var lastSnoozeDeadlines: List<Long> = emptyList()
 
     fun snoozeDeadlines(filtered: List<ThreadSummary>, compute: () -> List<Long>): List<Long> {
-        if (lastSnoozeFiltered == filtered) return lastSnoozeDeadlines
+        if (lastSnoozeFiltered === filtered || lastSnoozeFiltered == filtered) return lastSnoozeDeadlines
         val next = compute()
         lastSnoozeFiltered = filtered
         lastSnoozeDeadlines = next
@@ -1045,7 +1046,7 @@ internal class ThreadListDerivedCache {
         compute: () -> List<ThreadShelf>,
     ): List<ThreadShelf> {
         val snoozeExpired = lastShelvesNextSnoozeExpiryMillis > 0L && nowMillis >= lastShelvesNextSnoozeExpiryMillis
-        if (lastShelvesFiltered == filtered &&
+        if ((lastShelvesFiltered === filtered || lastShelvesFiltered == filtered) &&
             lastShelvesFixedClock == fixedClock &&
             lastShelvesSnoozeTick == snoozeTick &&
             lastShelvesIsChinese == isChinese &&
@@ -1076,7 +1077,7 @@ internal class ThreadListDerivedCache {
     private var lastFloorMillis: Long = 0L
 
     fun singleRecentFloorMillis(recentSection: ThreadSection?): Long {
-        if (recentSection == lastFloorSection && recentSection != null) return lastFloorMillis
+        if ((recentSection === lastFloorSection || recentSection == lastFloorSection) && recentSection != null) return lastFloorMillis
         val threads = recentSection?.threads ?: return 0L.also { lastFloorSection = null; lastFloorMillis = 0L }
         var maxTs = 0L
         for (i in threads.indices) {
@@ -1104,10 +1105,10 @@ internal class ThreadListDerivedCache {
         isChinese: Boolean,
         compute: () -> List<ThreadSection>,
     ): List<ThreadSection> {
-        if (lastDisplaySectionsIn == sections &&
-            lastDisplayUnreadIds == recentUnreadIds &&
+        if ((lastDisplaySectionsIn === sections || lastDisplaySectionsIn == sections) &&
+            (lastDisplayUnreadIds === recentUnreadIds || lastDisplayUnreadIds == recentUnreadIds) &&
             lastDisplayEnvId == envId &&
-            lastDisplayPromotions == recentPromotions &&
+            (lastDisplayPromotions === recentPromotions || lastDisplayPromotions == recentPromotions) &&
             lastDisplayIsChinese == isChinese
         ) {
             return lastDisplaySections
@@ -1129,7 +1130,7 @@ internal class ThreadListDerivedCache {
         displaySections: List<ThreadSection>,
         compute: () -> Map<String, Map<ThreadSummary, ThreadGroupRow>>,
     ): Map<String, Map<ThreadSummary, ThreadGroupRow>> {
-        if (lastOutlinesIn == displaySections) return lastSectionOutlines
+        if (lastOutlinesIn === displaySections || lastOutlinesIn == displaySections) return lastSectionOutlines
         val next = compute()
         lastOutlinesIn = displaySections
         lastSectionOutlines = next
@@ -1143,7 +1144,7 @@ internal class ThreadListDerivedCache {
         displaySections: List<ThreadSection>,
         compute: () -> Map<String, Map<String, List<ThreadSummary>>>,
     ): Map<String, Map<String, List<ThreadSummary>>> {
-        if (lastGroupMembersIn == displaySections) return lastGroupMembers
+        if (lastGroupMembersIn === displaySections || lastGroupMembersIn == displaySections) return lastGroupMembers
         val next = compute()
         lastGroupMembersIn = displaySections
         lastGroupMembers = next
@@ -1163,9 +1164,9 @@ internal class ThreadListDerivedCache {
         isChinese: Boolean,
         compute: () -> List<ScopedThreadSection>,
     ): List<ScopedThreadSection> {
-        if (lastMultiDisplayIn == sections &&
-            lastMultiDisplayUnreadKeys == unreadKeys &&
-            lastMultiDisplayPromotions == recentPromotions &&
+        if ((lastMultiDisplayIn === sections || lastMultiDisplayIn == sections) &&
+            (lastMultiDisplayUnreadKeys === unreadKeys || lastMultiDisplayUnreadKeys == unreadKeys) &&
+            (lastMultiDisplayPromotions === recentPromotions || lastMultiDisplayPromotions == recentPromotions) &&
             lastMultiDisplayIsChinese == isChinese
         ) {
             return lastMultiDisplaySections
@@ -1186,10 +1187,117 @@ internal class ThreadListDerivedCache {
         multiDisplaySections: List<ScopedThreadSection>,
         compute: () -> Map<String, java.util.IdentityHashMap<ScopedThreadEntry, ThreadGroupRow>>,
     ): Map<String, java.util.IdentityHashMap<ScopedThreadEntry, ThreadGroupRow>> {
-        if (lastMultiOutlinesIn == multiDisplaySections) return lastMultiOutlines
+        if (lastMultiOutlinesIn === multiDisplaySections || lastMultiOutlinesIn == multiDisplaySections) return lastMultiOutlines
         val next = compute()
         lastMultiOutlinesIn = multiDisplaySections
         lastMultiOutlines = next
+        return next
+    }
+
+    private var lastMultiEnvId: String? = null
+    private var lastMultiEnvName: String? = null
+    private var lastMultiEnvSsh: Any? = null
+    private var lastMultiConnection: ConnectionStatus? = null
+    private var lastMultiShellLive: Boolean = false
+    private var lastMultiShellLoaded: Boolean = false
+    private var lastMultiProjectsIn: List<Project>? = null
+    private var lastMultiThreadsIn: List<ThreadSummary>? = null
+    private var lastMultiRowProvidersIn: List<ProviderInstance>? = null
+    private var lastMultiScopeIds: Set<String>? = null
+    private var lastMultiSavedEnvs: List<SavedEnvironment>? = null
+    private var lastMultiAggregation: InboxAggregationResult? = null
+    private var lastMultiSelectedProjectKey: String? = null
+    private var lastMultiQuery: String? = null
+    private var lastMultiFilter: ThreadFilter? = null
+    private var lastMultiFixedClock: Long? = Long.MIN_VALUE
+    private var lastMultiSnoozeTick: Int = -1
+    private var lastMultiRefreshing: Boolean = false
+    private var lastMultiSyncing: Boolean = false
+    private var lastMultiIsChinese: Boolean = false
+    private var lastMultiNextSnoozeExpiryMillis: Long = 0L
+    private var lastMultiMerged: MultiMachineMergedList? = null
+
+    fun multiMerge(
+        currentEnvironment: SavedEnvironment?,
+        currentConnection: ConnectionStatus,
+        currentShellLive: Boolean,
+        currentShellLoaded: Boolean,
+        currentProjects: List<Project>,
+        currentThreads: List<ThreadSummary>,
+        currentRowProviders: List<ProviderInstance>,
+        effectiveScopeIds: Set<String>,
+        savedEnvironments: List<SavedEnvironment>,
+        aggregation: InboxAggregationResult,
+        selectedProjectKey: String?,
+        query: String,
+        filter: ThreadFilter,
+        fixedClock: Long?,
+        snoozeTick: Int,
+        currentRefreshing: Boolean,
+        currentSyncing: Boolean,
+        isChinese: Boolean,
+        nowMillis: Long,
+        compute: () -> MultiMachineMergedList,
+    ): MultiMachineMergedList {
+        val snoozeExpired = lastMultiNextSnoozeExpiryMillis > 0L && nowMillis >= lastMultiNextSnoozeExpiryMillis
+        val cached = lastMultiMerged
+        if (cached != null &&
+            !snoozeExpired &&
+            lastMultiEnvId == currentEnvironment?.id &&
+            lastMultiEnvName == currentEnvironment?.name &&
+            lastMultiEnvSsh == currentEnvironment?.ssh &&
+            lastMultiConnection == currentConnection &&
+            lastMultiShellLive == currentShellLive &&
+            lastMultiShellLoaded == currentShellLoaded &&
+            (lastMultiProjectsIn === currentProjects || lastMultiProjectsIn == currentProjects) &&
+            (lastMultiThreadsIn === currentThreads || lastMultiThreadsIn == currentThreads) &&
+            (lastMultiRowProvidersIn === currentRowProviders || lastMultiRowProvidersIn == currentRowProviders) &&
+            (lastMultiScopeIds === effectiveScopeIds || lastMultiScopeIds == effectiveScopeIds) &&
+            (lastMultiSavedEnvs === savedEnvironments || lastMultiSavedEnvs == savedEnvironments) &&
+            (lastMultiAggregation === aggregation || lastMultiAggregation == aggregation) &&
+            lastMultiSelectedProjectKey == selectedProjectKey &&
+            lastMultiQuery == query &&
+            lastMultiFilter == filter &&
+            lastMultiFixedClock == fixedClock &&
+            lastMultiSnoozeTick == snoozeTick &&
+            lastMultiRefreshing == currentRefreshing &&
+            lastMultiSyncing == currentSyncing &&
+            lastMultiIsChinese == isChinese
+        ) {
+            return cached
+        }
+        val next = compute()
+        var earliestExpiry = Long.MAX_VALUE
+        for (sec in next.sections) {
+            for (entry in sec.entries) {
+                val raw = entry.thread.snoozedUntil ?: continue
+                if (isIndefiniteSnooze(raw)) continue
+                val ts = parseEpoch(raw) ?: continue
+                if (ts > nowMillis && ts < earliestExpiry) earliestExpiry = ts
+            }
+        }
+        lastMultiEnvId = currentEnvironment?.id
+        lastMultiEnvName = currentEnvironment?.name
+        lastMultiEnvSsh = currentEnvironment?.ssh
+        lastMultiConnection = currentConnection
+        lastMultiShellLive = currentShellLive
+        lastMultiShellLoaded = currentShellLoaded
+        lastMultiProjectsIn = currentProjects
+        lastMultiThreadsIn = currentThreads
+        lastMultiRowProvidersIn = currentRowProviders
+        lastMultiScopeIds = effectiveScopeIds
+        lastMultiSavedEnvs = savedEnvironments
+        lastMultiAggregation = aggregation
+        lastMultiSelectedProjectKey = selectedProjectKey
+        lastMultiQuery = query
+        lastMultiFilter = filter
+        lastMultiFixedClock = fixedClock
+        lastMultiSnoozeTick = snoozeTick
+        lastMultiRefreshing = currentRefreshing
+        lastMultiSyncing = currentSyncing
+        lastMultiIsChinese = isChinese
+        lastMultiNextSnoozeExpiryMillis = if (earliestExpiry == Long.MAX_VALUE) 0L else earliestExpiry
+        lastMultiMerged = next
         return next
     }
 
@@ -1213,9 +1321,9 @@ internal class ThreadListDerivedCache {
         nowMillis: Long,
         compute: () -> Long,
     ): Long {
-        if (lastDeadlineVisible == visibleThreads &&
-            lastDeadlineMulti == multiDisplaySections &&
-            lastDeadlineExpanded == expanded &&
+        if ((lastDeadlineVisible === visibleThreads || lastDeadlineVisible == visibleThreads) &&
+            (lastDeadlineMulti === multiDisplaySections || lastDeadlineMulti == multiDisplaySections) &&
+            (lastDeadlineExpanded === expanded || lastDeadlineExpanded == expanded) &&
             lastDeadlineForceExpanded == forceExpanded &&
             lastDeadlineConnection == connection &&
             lastDeadlineFixedClock == fixedClock &&
@@ -1305,13 +1413,23 @@ internal fun ThreadList(
     }
     var projectId by rememberSaveable(envId) { mutableStateOf<String?>(null) }
     var filter by rememberSaveable(envId) { mutableStateOf(ThreadFilter.All) }
+    var groupByProjectFolder by rememberSaveable(envId) { mutableStateOf(false) }
+    var collapsedProjectKeys by rememberSaveable(envId) { mutableStateOf(emptyList<String>()) }
     val projects = remember(slice.projects, derivedCache) { derivedCache.projectsById(slice.projects) }
     LaunchedEffect(projects, projectId) { if (projectId != null && projectId !in projects) projectId = null }
-    val listed = remember(slice.threads, envId, derivedCache) {
-        derivedCache.listedRows(slice.threads, envId) { threadListRows(slice.threads, envId) }
+    val listed = if (multiMachineMode) {
+        emptyList()
+    } else {
+        remember(slice.threads, envId, derivedCache) {
+            derivedCache.listedRows(slice.threads, envId) { threadListRows(slice.threads, envId) }
+        }
     }
-    val inProject = remember(listed, projectId) {
-        if (projectId == null) listed else listed.filter { it.projectId == projectId }
+    val inProject = if (multiMachineMode) {
+        emptyList()
+    } else {
+        remember(listed, projectId) {
+            if (projectId == null) listed else listed.filter { it.projectId == projectId }
+        }
     }
     var effectiveQuery by remember(envId) { mutableStateOf(query.trim()) }
     LaunchedEffect(query) {
@@ -1324,13 +1442,17 @@ internal fun ThreadList(
         }
     }
     val trimmedQuery = effectiveQuery
-    val filtered = remember(trimmedQuery, inProject, projects) {
-        if (trimmedQuery.isEmpty()) inProject
-        else inProject.filter { thread ->
-            thread.title.contains(trimmedQuery, ignoreCase = true) ||
-                thread.latestMessage.contains(trimmedQuery, ignoreCase = true) ||
-                projects[thread.projectId]?.title?.contains(trimmedQuery, ignoreCase = true) == true ||
-                thread.branch?.contains(trimmedQuery, ignoreCase = true) == true
+    val filtered = if (multiMachineMode) {
+        emptyList()
+    } else {
+        remember(trimmedQuery, inProject, projects) {
+            if (trimmedQuery.isEmpty()) inProject
+            else inProject.filter { thread ->
+                thread.title.contains(trimmedQuery, ignoreCase = true) ||
+                    thread.latestMessage.contains(trimmedQuery, ignoreCase = true) ||
+                    projects[thread.projectId]?.title?.contains(trimmedQuery, ignoreCase = true) == true ||
+                    thread.branch?.contains(trimmedQuery, ignoreCase = true) == true
+            }
         }
     }
     var expanded by rememberSaveable(envId) { mutableStateOf(defaultExpanded) }
@@ -1348,11 +1470,15 @@ internal fun ThreadList(
         }
     }
     var snoozeTick by remember { mutableIntStateOf(0) }
-    val snoozeDeadlines = remember(filtered, derivedCache) {
-        derivedCache.snoozeDeadlines(filtered) {
-            filtered.mapNotNull { thread ->
-                thread.snoozedUntil?.takeUnless(::isIndefiniteSnooze)?.let(derivedCache::parseEpoch)
-            }.sorted()
+    val snoozeDeadlines = if (multiMachineMode) {
+        emptyList()
+    } else {
+        remember(filtered, derivedCache) {
+            derivedCache.snoozeDeadlines(filtered) {
+                filtered.mapNotNull { thread ->
+                    thread.snoozedUntil?.takeUnless(::isIndefiniteSnooze)?.let(derivedCache::parseEpoch)
+                }.sorted()
+            }
         }
     }
     var lastSnoozeCheckedAt by remember(filtered, fixedClock) {
@@ -1373,44 +1499,46 @@ internal fun ThreadList(
             snoozeTick++
         }
     }
-    val nextSnoozeExpiryMillis = remember(snoozeDeadlines, fixedClock, snoozeTick) {
-        if (fixedClock != null || snoozeDeadlines.isEmpty()) 0L
-        else {
-            val now = System.currentTimeMillis()
-            snoozeDeadlines.firstOrNull { it > now } ?: 0L
-        }
-    }
-    LaunchedEffect(nextSnoozeExpiryMillis, fixedClock) {
-        if (fixedClock != null || nextSnoozeExpiryMillis <= 0L) return@LaunchedEffect
-        val waitMs = (nextSnoozeExpiryMillis - System.currentTimeMillis()).coerceAtLeast(1L)
-        delay(waitMs)
-        lastSnoozeCheckedAt = System.currentTimeMillis()
-        snoozeTick++
-    }
-    val shelves = remember(filtered, fixedClock, snoozeTick, isChinese, derivedCache) {
-        val now = fixedClock ?: System.currentTimeMillis()
-        derivedCache.shelves(filtered, fixedClock, snoozeTick, isChinese, now) {
-            threadShelves(
-                filtered,
-                now,
-                alreadyNormalized = true,
-                parseEpoch = derivedCache::parseEpoch,
-            )
+    val shelves = if (multiMachineMode) {
+        emptyList()
+    } else {
+        remember(filtered, fixedClock, snoozeTick, isChinese, derivedCache) {
+            val now = fixedClock ?: System.currentTimeMillis()
+            derivedCache.shelves(filtered, fixedClock, snoozeTick, isChinese, now) {
+                threadShelves(
+                    filtered,
+                    now,
+                    alreadyNormalized = true,
+                    parseEpoch = derivedCache::parseEpoch,
+                )
+            }
         }
     }
     val older = slice.olderSettled
-    val rawSections = remember(shelves, filter) { threadSections(shelves, filter) }
-    val sections = remember(rawSections, older, projectId, slice.threads, filter, trimmedQuery) {
-        olderSettledSections(rawSections, older, projectId, slice.threads, filter, trimmedQuery)
+    val rawSections = if (multiMachineMode) {
+        emptyList()
+    } else {
+        remember(shelves, filter) { threadSections(shelves, filter) }
     }
-    val olderUnloaded = remember(older, projectId, slice.threads) { older?.unloaded(projectId, slice.threads) ?: 0 }
+    val sections = if (multiMachineMode) {
+        emptyList()
+    } else {
+        remember(rawSections, older, projectId, slice.threads, filter, trimmedQuery) {
+            olderSettledSections(rawSections, older, projectId, slice.threads, filter, trimmedQuery)
+        }
+    }
+    val olderUnloaded = if (multiMachineMode) 0 else remember(older, projectId, slice.threads) { older?.unloaded(projectId, slice.threads) ?: 0 }
     // Held rows below the frontier are not listed yet but belong to the shelf's count (a search lists them).
-    val olderHidden = remember(older, projectId, slice.threads, trimmedQuery) { if (trimmedQuery.isEmpty()) older?.hidden(projectId, slice.threads) ?: 0 else 0 }
+    val olderHidden = if (multiMachineMode) 0 else remember(older, projectId, slice.threads, trimmedQuery) { if (trimmedQuery.isEmpty()) older?.hidden(projectId, slice.threads) ?: 0 else 0 }
     // Drafts belong to "All": the Needs you and Working chips are about threads.
     // Keyed on the new-thread drafts only (equal maps): typing a reply does not rebuild the shelf.
     val newThreadDrafts = remember(composerDrafts.drafts) { composerDrafts.drafts.filterKeys { it is ComposerDraftKey.NewThread } }
-    val draftRows = remember(newThreadDrafts, envId, projects, projectId, trimmedQuery, filter) {
-        if (filter == ThreadFilter.All) threadDraftRows(newThreadDrafts, envId, projects, projectId, trimmedQuery) else emptyList()
+    val draftRows = if (multiMachineMode) {
+        emptyList()
+    } else {
+        remember(newThreadDrafts, envId, projects, projectId, trimmedQuery, filter) {
+            if (filter == ThreadFilter.All) threadDraftRows(newThreadDrafts, envId, projects, projectId, trimmedQuery) else emptyList()
+        }
     }
     val replyDraftsByThreadId: Map<String, ComposerDraft> = remember(composerDrafts.drafts, envId) {
         if (composerDrafts.drafts.isEmpty()) {
@@ -1427,16 +1555,31 @@ internal fun ThreadList(
         }
     }
     // "All" also counts older settled threads still on the server (slim shells); the shelves hold only loaded rows.
-    val counts = remember(shelves, olderUnloaded, trimmedQuery) {
-        threadFilterCounts(shelves).let { if (olderUnloaded > 0 && trimmedQuery.isEmpty()) it + (ThreadFilter.All to it.getValue(ThreadFilter.All) + olderUnloaded) else it }
+    val counts = if (multiMachineMode) {
+        emptyMap()
+    } else {
+        remember(shelves, olderUnloaded, trimmedQuery) {
+            threadFilterCounts(shelves).let { if (olderUnloaded > 0 && trimmedQuery.isEmpty()) it + (ThreadFilter.All to it.getValue(ThreadFilter.All) + olderUnloaded) else it }
+        }
     }
+    val currentEnvName = slice.environment?.name
+    val currentEnvSsh = slice.environment?.ssh
+    val currentSyncing = if (multiMachineMode) threadListSyncing(slice, isRefreshing) else false
     // Isolate background multi-machine Inbox refreshes from single-machine Home so background machine
     // polling/streaming never forces single-machine ThreadList to re-evaluate multiModel keys.
     val multiModel = if (!multiMachineMode) {
         null
     } else {
         remember(
-            slice,
+            envId,
+            currentEnvName,
+            currentEnvSsh,
+            slice.connection,
+            slice.shellLive,
+            slice.shellLoaded,
+            slice.projects,
+            slice.threads,
+            slice.rowProviders,
             effectiveScopeIds,
             inboxUi.savedEnvironments,
             inboxUi.aggregation,
@@ -1446,19 +1589,52 @@ internal fun ThreadList(
             fixedClock,
             snoozeTick,
             isRefreshing,
+            currentSyncing,
+            isChinese,
+            derivedCache,
         ) {
-            mergeMultiMachineThreads(
-                currentSlice = slice,
+            val now = fixedClock ?: System.currentTimeMillis()
+            derivedCache.multiMerge(
+                currentEnvironment = slice.environment,
+                currentConnection = slice.connection,
+                currentShellLive = slice.shellLive,
+                currentShellLoaded = slice.shellLoaded,
+                currentProjects = slice.projects,
+                currentThreads = slice.threads,
+                currentRowProviders = slice.rowProviders,
                 effectiveScopeIds = effectiveScopeIds,
                 savedEnvironments = inboxUi.savedEnvironments,
                 aggregation = inboxUi.aggregation,
                 selectedProjectKey = scopedProjectKey,
                 query = trimmedQuery,
                 filter = filter,
-                nowMillis = fixedClock ?: System.currentTimeMillis(),
+                fixedClock = fixedClock,
+                snoozeTick = snoozeTick,
                 currentRefreshing = isRefreshing,
-                parseEpoch = derivedCache::parseEpoch,
-            )
+                currentSyncing = currentSyncing,
+                isChinese = isChinese,
+                nowMillis = now,
+            ) {
+                mergeMultiMachineThreads(
+                    currentEnvironment = slice.environment,
+                    currentConnection = slice.connection,
+                    currentShellLive = slice.shellLive,
+                    currentShellLoaded = slice.shellLoaded,
+                    currentProjects = slice.projects,
+                    currentThreads = slice.threads,
+                    currentRowProviders = slice.rowProviders,
+                    effectiveScopeIds = effectiveScopeIds,
+                    savedEnvironments = inboxUi.savedEnvironments,
+                    aggregation = inboxUi.aggregation,
+                    selectedProjectKey = scopedProjectKey,
+                    query = trimmedQuery,
+                    filter = filter,
+                    nowMillis = now,
+                    currentRefreshing = isRefreshing,
+                    currentSyncing = currentSyncing,
+                    parseEpoch = derivedCache::parseEpoch,
+                )
+            }
         }
     }
     LaunchedEffect(multiModel?.projects, scopedProjectKey) {
@@ -1468,45 +1644,61 @@ internal fun ThreadList(
         }
     }
     val readUi = LocalThreadReadUi.current
-    val recentSection = remember(sections) { sections.firstOrNull { it.title == "Recent" } }
-    val recentUnreadIds = remember(recentSection, envId, readUi.readWatermarks, fixedClock) {
-        val now = fixedClock ?: System.currentTimeMillis()
-        recentSection?.threads
-            ?.filter { isThreadUnreadInRecent(envId, it, readUi.readWatermarks, now) }
-            ?.mapTo(HashSet()) { it.id }
-            ?: emptySet()
+    val recentSection = if (multiMachineMode) null else remember(sections) { sections.firstOrNull { it.title == "Recent" } }
+    val recentUnreadIds = if (multiMachineMode) {
+        emptySet()
+    } else {
+        remember(recentSection, envId, readUi.readWatermarks, fixedClock) {
+            val now = fixedClock ?: System.currentTimeMillis()
+            recentSection?.threads
+                ?.filter { isThreadUnreadInRecent(envId, it, readUi.readWatermarks, now) }
+                ?.mapTo(HashSet()) { it.id }
+                ?: emptySet()
+        }
     }
     val recentUnreadCount = recentUnreadIds.size
-    val singleRecentFloorMillis = remember(recentSection, derivedCache) {
-        derivedCache.singleRecentFloorMillis(recentSection)
+    val singleRecentFloorMillis = if (multiMachineMode) {
+        0L
+    } else {
+        remember(recentSection, derivedCache) {
+            derivedCache.singleRecentFloorMillis(recentSection)
+        }
     }
-    val displaySections = remember(sections, recentUnreadIds, envId, readUi.recentPromotions, isChinese, derivedCache) {
-        derivedCache.displaySections(sections, recentUnreadIds, envId, readUi.recentPromotions, isChinese) {
-            splitUnreadFromRecentSections(sections, recentUnreadIds, envId, readUi.recentPromotions)
+    val displaySections = if (multiMachineMode) {
+        emptyList()
+    } else {
+        remember(sections, recentUnreadIds, envId, readUi.recentPromotions, isChinese, derivedCache) {
+            derivedCache.displaySections(sections, recentUnreadIds, envId, readUi.recentPromotions, isChinese) {
+                splitUnreadFromRecentSections(sections, recentUnreadIds, envId, readUi.recentPromotions)
+            }
         }
     }
     val displayCounts = multiModel?.counts ?: counts
     val forceExpanded = trimmedQuery.isNotEmpty() || filter != ThreadFilter.All
-    val visibleThreads = remember(displaySections, expanded, forceExpanded) {
-        var singleOpen: List<ThreadSummary>? = null
-        var totalSize = 0
-        var openSections = 0
-        for (i in displaySections.indices) {
-            val section = displaySections[i]
-            if ((forceExpanded || section.title in expanded) && section.threads.isNotEmpty()) {
-                openSections++
-                singleOpen = section.threads
-                totalSize += section.threads.size
+    val visibleThreads = if (multiMachineMode) {
+        emptyList()
+    } else {
+        remember(displaySections, expanded, forceExpanded) {
+            var singleOpen: List<ThreadSummary>? = null
+            var totalSize = 0
+            var openSections = 0
+            for (i in displaySections.indices) {
+                val section = displaySections[i]
+                if ((forceExpanded || section.title in expanded) && section.threads.isNotEmpty()) {
+                    openSections++
+                    singleOpen = section.threads
+                    totalSize += section.threads.size
+                }
             }
-        }
-        when (openSections) {
-            0 -> emptyList()
-            1 -> singleOpen!!
-            else -> ArrayList<ThreadSummary>(totalSize).also { out ->
-                for (i in displaySections.indices) {
-                    val section = displaySections[i]
-                    if ((forceExpanded || section.title in expanded) && section.threads.isNotEmpty()) {
-                        out.addAll(section.threads)
+            when (openSections) {
+                0 -> emptyList()
+                1 -> singleOpen!!
+                else -> ArrayList<ThreadSummary>(totalSize).also { out ->
+                    for (i in displaySections.indices) {
+                        val section = displaySections[i]
+                        if ((forceExpanded || section.title in expanded) && section.threads.isNotEmpty()) {
+                            out.addAll(section.threads)
+                        }
                     }
                 }
             }
@@ -1571,29 +1763,37 @@ internal fun ThreadList(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val compactHeight = LocalCompactHeight.current
-    val sectionOutlines = remember(displaySections, derivedCache) {
-        derivedCache.sectionOutlines(displaySections) {
-            buildMap(displaySections.size) {
-                for (section in displaySections) {
-                    if (section.threads.isNotEmpty()) {
-                        put(section.title, threadGroupRows(section.threads))
+    val sectionOutlines = if (multiMachineMode) {
+        emptyMap()
+    } else {
+        remember(displaySections, derivedCache) {
+            derivedCache.sectionOutlines(displaySections) {
+                buildMap(displaySections.size) {
+                    for (section in displaySections) {
+                        if (section.threads.isNotEmpty()) {
+                            put(section.title, threadGroupRows(section.threads))
+                        }
                     }
                 }
             }
         }
     }
-    val sectionGroupMembersById = remember(displaySections, derivedCache) {
-        derivedCache.sectionGroupMembers(displaySections) {
-            buildMap<String, Map<String, List<ThreadSummary>>>(displaySections.size) {
-                for (section in displaySections) {
-                    if (section.threads.isEmpty()) continue
-                    var grouped: HashMap<String, ArrayList<ThreadSummary>>? = null
-                    for (thread in section.threads) {
-                        val gid = thread.group?.id ?: continue
-                        val map = grouped ?: HashMap<String, ArrayList<ThreadSummary>>().also { grouped = it }
-                        map.getOrPut(gid) { ArrayList() }.add(thread)
+    val sectionGroupMembersById = if (multiMachineMode) {
+        emptyMap()
+    } else {
+        remember(displaySections, derivedCache) {
+            derivedCache.sectionGroupMembers(displaySections) {
+                buildMap<String, Map<String, List<ThreadSummary>>>(displaySections.size) {
+                    for (section in displaySections) {
+                        if (section.threads.isEmpty()) continue
+                        var grouped: HashMap<String, ArrayList<ThreadSummary>>? = null
+                        for (thread in section.threads) {
+                            val gid = thread.group?.id ?: continue
+                            val map = grouped ?: HashMap<String, ArrayList<ThreadSummary>>().also { grouped = it }
+                            map.getOrPut(gid) { ArrayList() }.add(thread)
+                        }
+                        grouped?.let { put(section.title, it) }
                     }
-                    grouped?.let { put(section.title, it) }
                 }
             }
         }
@@ -1891,9 +2091,27 @@ internal fun ThreadList(
         slice.threadActionsConfigured,
         slice.rowProviders,
         slice.sidebarThreadGroupTint,
-        slice.hostPressure,
     ) {
         slice.toThreadRowEnv()
+    }
+    val pressureNoteByThreadId: Map<String, String> = remember(slice.connection, slice.hostPressure) {
+        val pressure = slice.hostPressure
+        if (slice.connection != ConnectionStatus.Connected || pressure == null) {
+            emptyMap()
+        } else if (pressure.memory != HostPressureLevel.Severe && pressure.cpu != HostPressureLevel.Severe) {
+            emptyMap()
+        } else if (pressure.heaviestAgents.isEmpty()) {
+            emptyMap()
+        } else {
+            buildMap(pressure.heaviestAgents.size) {
+                for (agent in pressure.heaviestAgents) {
+                    val tid = agent.threadId ?: continue
+                    if (tid !in this) {
+                        put(tid, hostPressureThreadNote(pressure, agent))
+                    }
+                }
+            }
+        }
     }
     val multiRowEnvs = remember(multiDisplaySections, rowEnv, slice.sidebarThreadGroupTint) {
         if (multiDisplaySections.isEmpty()) emptyMap()
@@ -2165,11 +2383,12 @@ internal fun ThreadList(
     val itemFadeOutSpec = remember(animationsOff) {
         if (animationsOff) null else tween<Float>(durationMillis = 110, easing = ComposerEmphasizedAccelerate)
     }
-    val filterEpochKey = remember(envId, filter, projectId, scopedProjectKey, effectiveScopeIds) { Any() }
+    val filterEpochKey = remember(envId, filter, projectId, scopedProjectKey, effectiveScopeIds, groupByProjectFolder) { Any() }
     var settledFilterEpochKey by remember { mutableStateOf(filterEpochKey) }
     LaunchedEffect(filterEpochKey) {
         if (settledFilterEpochKey !== filterEpochKey) {
-            delay(220L)
+            withFrameNanos { }
+            withFrameNanos { }
             settledFilterEpochKey = filterEpochKey
         }
     }
@@ -2247,6 +2466,10 @@ internal fun ThreadList(
                     }) else null,
                     singleSyncing = singleSyncing,
                     singleSyncShortLabel = singleSyncShortLabel,
+                    canCreate = canCreate,
+                    onCreate = create,
+                    groupByProjectFolder = groupByProjectFolder,
+                    onToggleGroupByProjectFolder = { groupByProjectFolder = !groupByProjectFolder },
                 )
             } else {
                 ThreadListHeader(
@@ -2402,7 +2625,20 @@ internal fun ThreadList(
                 bulkSelection.active -> bottomInset + 16.dp
                 else -> bottomInset + if (railBeside) 24.dp else 96.dp
             }
+            val listBottomPaddingState = if (animationsOff) {
+                rememberUpdatedState(targetListBottomPadding)
+            } else {
+                animateDpAsState(
+                    targetValue = targetListBottomPadding,
+                    animationSpec = tween(180, easing = ComposerEmphasizedDecelerate),
+                    label = "listBottomPadding",
+                )
+            }
+            val projectTreeMode = isTabletChrome && groupByProjectFolder
             val canEditGroups = onUpdateGroup != null
+            val toggleProjectKey: (String) -> Unit = { key ->
+                collapsedProjectKeys = if (key in collapsedProjectKeys) collapsedProjectKeys - key else collapsedProjectKeys + key
+            }
             LazyColumn(Modifier.fillMaxSize()) {
                 if (searching && query.isBlank() && activeRecentQueries.isNotEmpty() && !bulkSelection.active) {
                     item(key = "recent-searches", contentType = "recents") {
@@ -2427,7 +2663,92 @@ internal fun ThreadList(
                             }
                         }
                     }
-                    multiDisplaySections.forEach { section ->
+                    if (projectTreeMode) {
+                        val groupedByProject = buildMap<String, MutableList<ScopedThreadEntry>> {
+                            for (section in multiDisplaySections) {
+                                if (section.title == "Archived" && !forceExpanded) continue
+                                for (entry in section.entries) {
+                                    getOrPut(entry.scopedProjectKey) { ArrayList() }.add(entry)
+                                }
+                            }
+                        }
+                        groupedByProject.forEach { (pKey, entries) ->
+                            val first = entries.first()
+                            val open = forceExpanded || pKey !in collapsedProjectKeys
+                            val dotColor = projectAggregateDotColor(
+                                entries = entries,
+                                currentConnection = slice.connection,
+                                unreadKeys = multiRecentUnreadKeys,
+                                c = c,
+                            )
+                            val folderTitle = first.project?.title?.takeIf { it.isNotBlank() } ?: l10n("Unassigned", "未分组")
+                            item(key = "multi-project:$pKey", contentType = "project-folder") {
+                                ProjectFolderHeader(
+                                    title = folderTitle,
+                                    machineSuffix = first.environmentName,
+                                    count = entries.size,
+                                    open = open,
+                                    dot = dotColor,
+                                    enabled = !forceExpanded,
+                                    onToggle = { toggleProjectKey(pKey) },
+                                    onCreate = if (canCreate) create else null,
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = itemFadeInSpec,
+                                        placementSpec = itemPlacementSpec,
+                                        fadeOutSpec = itemFadeOutSpec,
+                                    ),
+                                )
+                            }
+                            if (open) {
+                                items(entries, key = { "scoped-proj:${it.stableKey}" }, contentType = { "thread" }) { entry ->
+                                    val isCurrent = entry.isCurrentMachine
+                                    val entryEnv = multiRowEnvs[entry.environmentId] ?: rowEnv
+                                    val rowUnread = entry.stableKey in multiRecentUnreadKeys
+                                    val isJustMoved = !animationsOff && movedFromUnreadKey == entry.stableKey
+                                    val isSwitching = !isCurrent &&
+                                        inboxUi.openingEnvironmentId == entry.environmentId &&
+                                        inboxUi.openingThreadId == entry.thread.id
+                                    ThreadRowItem(
+                                        env = entryEnv,
+                                        thread = entry.thread,
+                                        project = entry.project,
+                                        minuteClock = sharedMinuteClock,
+                                        selected = isCurrent && entry.thread.id == selectedId,
+                                        onAction = onRowAction,
+                                        readMenuState = readMenuState,
+                                        replyDraft = if (isCurrent) replyDraftsByThreadId[entry.thread.id] else null,
+                                        tabletChrome = isTabletChrome,
+                                        outline = null,
+                                        selectionMode = false,
+                                        checked = false,
+                                        selectable = false,
+                                        unread = rowUnread,
+                                        inRecentShelf = false,
+                                        justMovedToRecent = isJustMoved,
+                                        canMarkRead = rowUnread,
+                                        onMarkRead = null,
+                                        onMarkReadInEnv = onMultiRowMarkRead,
+                                        canEditGroup = false,
+                                        onEditGroup = null,
+                                        machineBadgeName = entry.environmentName,
+                                        machineBadgeIsSsh = entry.isSsh,
+                                        machineSwitching = isSwitching,
+                                        actionsMenuEnabled = isCurrent,
+                                        pressureNote = if (isCurrent) pressureNoteByThreadId[entry.thread.id] else null,
+                                        modifier = Modifier
+                                            .zIndex(if (isJustMoved) 1f else 0f)
+                                            .animateItem(
+                                                fadeInSpec = itemFadeInSpec,
+                                                placementSpec = itemPlacementSpec,
+                                                fadeOutSpec = itemFadeOutSpec,
+                                            ),
+                                        onSelect = noOpThreadSelect,
+                                        onSelectInEnv = onMultiRowClick,
+                                    )
+                                }
+                            }
+                        }
+                    } else multiDisplaySections.forEach { section ->
                         val open = forceExpanded || section.title in expanded
                         val isUnreadSection = section.title == "Unread"
                         val isRecentSection = section.title == "Recent"
@@ -2501,6 +2822,7 @@ internal fun ThreadList(
                                     machineBadgeIsSsh = entry.isSsh,
                                     machineSwitching = isSwitching,
                                     actionsMenuEnabled = isCurrent,
+                                    pressureNote = if (isCurrent) pressureNoteByThreadId[entry.thread.id] else null,
                                     modifier = Modifier
                                         .zIndex(if (isJustMoved) 1f else 0f)
                                         .animateItem(
@@ -2644,7 +2966,94 @@ internal fun ThreadList(
                         ) { onDiscardDraft(draft) }
                     }
                 }
-                displaySections.forEach { section ->
+                if (projectTreeMode) {
+                    val groupedByProject = buildMap<String, MutableList<ThreadSummary>> {
+                        for (section in displaySections) {
+                            if (section.title == "Archived" && !forceExpanded) continue
+                            for (thread in section.threads) {
+                                getOrPut(thread.projectId) { ArrayList() }.add(thread)
+                            }
+                        }
+                    }
+                    groupedByProject.forEach { (pId, threadsInProject) ->
+                        val open = forceExpanded || pId !in collapsedProjectKeys
+                        val proj = projects[pId]
+                        val folderTitle = proj?.title?.takeIf { it.isNotBlank() } ?: l10n("Unassigned", "未分组")
+                        val dotColor = singleProjectAggregateDotColor(
+                            threads = threadsInProject,
+                            connection = slice.connection,
+                            unreadIds = recentUnreadIds,
+                            c = c,
+                        )
+                        item(key = "project:$pId", contentType = "project-folder") {
+                            ProjectFolderHeader(
+                                title = folderTitle,
+                                machineSuffix = null,
+                                count = threadsInProject.size,
+                                open = open,
+                                dot = dotColor,
+                                enabled = !forceExpanded,
+                                onToggle = { toggleProjectKey(pId) },
+                                onCreate = if (canCreate) create else null,
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = itemFadeInSpec,
+                                    placementSpec = itemPlacementSpec,
+                                    fadeOutSpec = itemFadeOutSpec,
+                                ),
+                            )
+                        }
+                        if (open) {
+                            items(threadsInProject, key = { "proj-thread:${it.id}" }, contentType = { "thread" }) { thread ->
+                                val rowSelectable = thread.id in selectableIdSet
+                                val rowUnread = thread.id in recentUnreadIds
+                                val isJustMoved = !animationsOff && envId != null && movedFromUnreadKey == threadReadKey(envId, thread.id)
+                                val onLongPressSelect: (() -> Unit)? = if (canBulkSelect && rowSelectable && !bulkSelection.active) {
+                                    remember(thread.id) {
+                                        {
+                                            bulkSelection = latestBulkSelection.value.enter().toggle(thread.id, latestSelectableIdSet.value)
+                                        }
+                                    }
+                                } else {
+                                    null
+                                }
+                                ThreadRowItem(
+                                    env = rowEnv,
+                                    thread = thread,
+                                    project = proj,
+                                    minuteClock = sharedMinuteClock,
+                                    selected = thread.id == selectedId,
+                                    onAction = onRowAction,
+                                    readMenuState = readMenuState,
+                                    replyDraft = replyDraftsByThreadId[thread.id],
+                                    tabletChrome = isTabletChrome,
+                                    outline = null,
+                                    selectionMode = bulkSelection.active,
+                                    checked = thread.id in bulkSelection.selectedIds,
+                                    selectable = rowSelectable,
+                                    unread = rowUnread,
+                                    inRecentShelf = false,
+                                    justMovedToRecent = isJustMoved,
+                                    canMarkRead = rowUnread && envId != null,
+                                    onMarkRead = onRowMarkRead,
+                                    canEditGroup = false,
+                                    onEditGroup = null,
+                                    swipes = swipes,
+                                    groupMenu = null,
+                                    onLongPressSelect = onLongPressSelect,
+                                    pressureNote = pressureNoteByThreadId[thread.id],
+                                    modifier = Modifier
+                                        .zIndex(if (isJustMoved) 1f else 0f)
+                                        .animateItem(
+                                            fadeInSpec = itemFadeInSpec,
+                                            placementSpec = itemPlacementSpec,
+                                            fadeOutSpec = itemFadeOutSpec,
+                                        ),
+                                    onSelect = onRowClick,
+                                )
+                            }
+                        }
+                    }
+                } else displaySections.forEach { section ->
                     val open = forceExpanded || section.title in expanded
                     val isUnreadSection = section.title == "Unread"
                     val isRecentSection = section.title == "Recent"
@@ -2766,6 +3175,7 @@ internal fun ThreadList(
                                 swipes = swipes,
                                 groupMenu = groupMenu,
                                 onLongPressSelect = onLongPressSelect,
+                                pressureNote = pressureNoteByThreadId[thread.id],
                                 modifier = Modifier
                                     .zIndex(if (isJustMoved) 1f else 0f)
                                     .animateItem(
@@ -2863,10 +3273,7 @@ internal fun ThreadList(
                 }
                 }
                 item(key = "bottom-spacer", contentType = "spacer") {
-                    ThreadListBottomSpacer(
-                        targetHeight = targetListBottomPadding,
-                        animationsOff = animationsOff,
-                    )
+                    ThreadListBottomSpacer(heightState = listBottomPaddingState)
                 }
             }
             // The FAB sits at the end; the pill leaves room for it and for the system bars.
@@ -2987,20 +3394,57 @@ internal fun ThreadList(
 }
 
 @Composable
-private fun ThreadListBottomSpacer(
-    targetHeight: Dp,
-    animationsOff: Boolean,
-) {
-    val height = if (animationsOff) {
-        targetHeight
-    } else {
-        animateDpAsState(
-            targetValue = targetHeight,
-            animationSpec = tween(180, easing = ComposerEmphasizedDecelerate),
-            label = "listBottomPadding",
-        ).value
+private fun ThreadListBottomSpacer(heightState: State<Dp>) {
+    Box(
+        Modifier.layout { measurable, constraints ->
+            val px = heightState.value.roundToPx().coerceAtLeast(0)
+            val placeable = measurable.measure(constraints.copy(minHeight = px, maxHeight = px))
+            layout(placeable.width, px) { placeable.place(0, 0) }
+        },
+    )
+}
+
+private fun projectAggregateDotColor(
+    entries: List<ScopedThreadEntry>,
+    currentConnection: ConnectionStatus,
+    unreadKeys: Set<String>,
+    c: TrefoilColors,
+): Color? {
+    var hasWorking = false
+    var hasUnread = false
+    for (entry in entries) {
+        val conn = if (entry.isCurrentMachine) currentConnection else ConnectionStatus.Connected
+        val kind = threadIndicator(entry.thread, conn).kind
+        if (kind in NeedsYouIndicatorKinds) return c.amber
+        if (kind == "working" || kind == "waiting") hasWorking = true
+        if (entry.stableKey in unreadKeys || entry.thread.hasUnseenCompletion()) hasUnread = true
     }
-    Spacer(Modifier.height(height))
+    return when {
+        hasWorking -> c.blue
+        hasUnread -> c.accent
+        else -> null
+    }
+}
+
+private fun singleProjectAggregateDotColor(
+    threads: List<ThreadSummary>,
+    connection: ConnectionStatus,
+    unreadIds: Set<String>,
+    c: TrefoilColors,
+): Color? {
+    var hasWorking = false
+    var hasUnread = false
+    for (thread in threads) {
+        val kind = threadIndicator(thread, connection).kind
+        if (kind in NeedsYouIndicatorKinds) return c.amber
+        if (kind == "working" || kind == "waiting") hasWorking = true
+        if (thread.id in unreadIds || thread.hasUnseenCompletion()) hasUnread = true
+    }
+    return when {
+        hasWorking -> c.blue
+        hasUnread -> c.accent
+        else -> null
+    }
 }
 
 @Composable
@@ -3033,6 +3477,7 @@ private fun ThreadRowItem(
     swipes: SwipeActions = SwipeActions(),
     groupMenu: (@Composable () -> Unit)? = null,
     onLongPressSelect: (() -> Unit)? = null,
+    pressureNote: String? = null,
     modifier: Modifier = Modifier,
     onSelect: (ThreadSummary) -> Unit,
     onSelectInEnv: ((environmentId: String?, thread: ThreadSummary) -> Unit)? = null,
@@ -3066,6 +3511,7 @@ private fun ThreadRowItem(
         swipes = swipes,
         groupMenu = groupMenu,
         onLongPressSelect = onLongPressSelect,
+        pressureNote = pressureNote,
         modifier = modifier,
         onSelect = onSelect,
         onSelectInEnv = onSelectInEnv,

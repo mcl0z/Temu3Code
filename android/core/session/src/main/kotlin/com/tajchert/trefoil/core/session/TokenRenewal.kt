@@ -109,8 +109,10 @@ class EnvironmentTokenRenewer(
     private val storeLocks = ConcurrentHashMap<String, Mutex>()
     /** Serial of the newest renewal stored per environment. */
     private val stored = HashMap<String, Long>()
-    /** When a renewal last failed without a definite answer; an unexpired token is not renewed again before [RETRY_AFTER_MS]. */
-    private val failedAt = HashMap<String, Long>()
+    /** When a renewal last failed without a definite answer (and against which base URL / monotonic sequence). */
+    private class FailedAttempt(val atMillis: Long, val base: HttpUrl, val seq: Long)
+    private val failedAt = HashMap<String, FailedAttempt>()
+    private val failureSeqs = AtomicLong()
 
     /** The newest token known for [environment]'s session: a renewal made through any caller, or [environment] itself. */
     fun current(environment: SavedEnvironment): SavedEnvironment = synchronized(stateLock) {
@@ -127,12 +129,15 @@ class EnvironmentTokenRenewer(
     fun isExpired(environment: SavedEnvironment): Boolean = environment.accessTokenExpiresAtMillis?.let { it <= clockMillis() } == true
 
     /** Drops what this renewer knows of [environmentId]'s session (forgotten or paired again). */
-    fun forget(environmentId: String) = synchronized(stateLock) {
-        forgetGenerations[environmentId] = (forgetGenerations[environmentId] ?: 0L) + 1L
-        latest.remove(environmentId)
-        failedAt.remove(environmentId)
-        stored.remove(environmentId)
-        Unit
+    fun forget(environmentId: String) {
+        synchronized(stateLock) {
+            forgetGenerations[environmentId] = (forgetGenerations[environmentId] ?: 0L) + 1L
+            latest.remove(environmentId)
+            failedAt.remove(environmentId)
+            stored.remove(environmentId)
+        }
+        locks[environmentId]?.let { if (!it.isLocked) locks.remove(environmentId, it) }
+        storeLocks[environmentId]?.let { if (!it.isLocked) storeLocks.remove(environmentId, it) }
     }
 
     /**
@@ -143,24 +148,42 @@ class EnvironmentTokenRenewer(
     suspend fun fresh(environment: SavedEnvironment, base: HttpUrl, rejectedToken: String? = null): SavedEnvironment {
         if (environment.tokenType != AccessTokenType.DPoP) return environment
         var adopted: Latest? = null
+        // Snapshot the latest failure seq BEFORE waiting on the per-environment mutex so concurrent callers
+        // queued behind an in-flight timeout share its failure immediately, while subsequent sequential retries
+        // (arriving after the failed call has finished) always make a fresh attempt.
+        val seenFailureSeq = synchronized(stateLock) { failedAt[environment.id]?.seq ?: 0L }
         val result = locks.getOrPut(environment.id) { Mutex() }.withLock {
             val now = clockMillis()
-            val (current, gen, skipDueToCooldown) = synchronized(stateLock) {
+            val (current, gen, decision) = synchronized(stateLock) {
                 val cur = currentLocked(environment)
                 val forgetGen = forgetGenerations[environment.id] ?: 0L
-                val skip = if (cur.accessToken != rejectedToken) {
-                    !renewalDue(cur, now) ||
-                        (!isExpired(cur) && failedAt[environment.id]?.let { now - it in 0 until RETRY_AFTER_MS } == true)
-                } else false
-                Triple(cur, forgetGen, skip)
+                val lastFailure = failedAt[environment.id]
+                val failedWhileQueued = lastFailure != null && lastFailure.seq > seenFailureSeq && lastFailure.base == base
+                val action = if (cur.accessToken != rejectedToken) {
+                    if (!renewalDue(cur, now)) {
+                        1 // return current
+                    } else if (!isExpired(cur) && lastFailure != null && now - lastFailure.atMillis in 0 until RETRY_AFTER_MS) {
+                        1 // return current (unexpired cooldown)
+                    } else if (isExpired(cur) && failedWhileQueued) {
+                        2 // fast-fail concurrent callers that were already queued behind the failed in-flight attempt
+                    } else {
+                        0 // proceed to renew
+                    }
+                } else if (failedWhileQueued) {
+                    2
+                } else {
+                    0
+                }
+                Triple(cur, forgetGen, action)
             }
-            if (skipDueToCooldown) return@withLock current
+            if (decision == 1) return@withLock current
+            if (decision == 2) throw TokenRenewalUnavailable()
             val renewed = try {
                 current.withTokenOf(renew(current, base))
             } catch (error: TokenRenewalUnavailable) {
                 synchronized(stateLock) {
                     if ((forgetGenerations[environment.id] ?: 0L) == gen) {
-                        failedAt[environment.id] = clockMillis()
+                        failedAt[environment.id] = FailedAttempt(clockMillis(), base, failureSeqs.incrementAndGet())
                     }
                 }
                 throw error
@@ -245,11 +268,29 @@ class EnvironmentTokenRenewer(
                         call.execute().use { response ->
                             if (!response.isSuccessful) {
                                 if (authorizer.shouldRetry(response)) return@use response.code to RETRY
-                                // A refusal may say why (`credentialFailureReason`); an unreadable body only loses that detail.
-                                val rejection = if (response.code == 400 || response.code == 401 || response.code == 403) {
-                                    try { EffectRpc.json.parseToJsonElement(response.body?.string().orEmpty()) as? JsonObject } catch (_: kotlinx.serialization.SerializationException) { null }
-                                } else null
-                                return@use response.code to rejection
+                                // A definite refusal must carry a valid JSON error body or an explicit OAuth/DPoP
+                                // WWW-Authenticate header; proxy/CDN HTML error pages are treated as transient unavailable.
+                                if (response.code == 400 || response.code == 401 || response.code == 403) {
+                                    val rawBody = response.body?.string().orEmpty()
+                                    val parsed = try {
+                                        EffectRpc.json.parseToJsonElement(rawBody) as? JsonObject
+                                    } catch (_: kotlinx.serialization.SerializationException) {
+                                        null
+                                    }
+                                    val hasAuthChallenge = response.headers("WWW-Authenticate").any { header ->
+                                        header.contains("DPoP", ignoreCase = true) ||
+                                            header.contains("Bearer", ignoreCase = true) ||
+                                            header.contains("error=", ignoreCase = true)
+                                    }
+                                    val isHtmlGatewayPage = response.header("Content-Type")
+                                        ?.contains("text/html", ignoreCase = true) == true ||
+                                        rawBody.trimStart().startsWith("<")
+                                    if (parsed == null && !hasAuthChallenge && isHtmlGatewayPage) {
+                                        throw TokenRenewalUnavailable()
+                                    }
+                                    return@use response.code to parsed
+                                }
+                                return@use response.code to null
                             }
                             response.code to (EffectRpc.json.parseToJsonElement(response.body?.string().orEmpty()) as? JsonObject)
                         }
@@ -277,6 +318,7 @@ class EnvironmentTokenRenewer(
         /** T3 client runtime `DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS`. */
         const val RENEW_BEFORE_EXPIRY_MS = 60_000L
         private const val RETRY_AFTER_MS = 5_000L
+        private const val EXPIRED_RETRY_AFTER_MS = 2_500L
         private const val MAX_CHAIN = 8
         private const val ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token"
         private val RETRY = JsonObject(emptyMap())

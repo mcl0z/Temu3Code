@@ -1,11 +1,12 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.Animatable
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -38,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -634,6 +636,12 @@ internal fun rememberHighlightedCode(
     return highlighted
 }
 
+private class LockedFirstLineMetaHolder {
+    var rawLanguage: String = ""
+    var lockedFirstLine: String? = null
+    var lockedMeta: CodeFenceMeta? = null
+}
+
 @Composable
 internal fun CodeBlockCard(
     code: String,
@@ -646,11 +654,34 @@ internal fun CodeBlockCard(
 ) {
     val c = Tf.colors
     val clipboard = LocalClipboardManager.current
-    val firstLine = remember(code) {
-        val firstLineEnd = code.indexOf('\n')
-        if (firstLineEnd >= 0) code.substring(0, firstLineEnd) else code
+    val metaHolder = remember { LockedFirstLineMetaHolder() }
+    val meta = remember(rawLanguage, code) {
+        val lockedLine = metaHolder.lockedFirstLine
+        val lockedMeta = metaHolder.lockedMeta
+        if (
+            lockedLine != null &&
+            lockedMeta != null &&
+            metaHolder.rawLanguage == rawLanguage &&
+            code.length > lockedLine.length &&
+            code[lockedLine.length] == '\n' &&
+            code.regionMatches(0, lockedLine, 0, lockedLine.length)
+        ) {
+            lockedMeta
+        } else {
+            val firstLineEnd = code.indexOf('\n')
+            val firstLine = if (firstLineEnd >= 0) code.substring(0, firstLineEnd) else code
+            val parsed = parseCodeFenceMeta(rawLanguage, firstLine)
+            metaHolder.rawLanguage = rawLanguage
+            if (firstLineEnd >= 0) {
+                metaHolder.lockedFirstLine = firstLine
+                metaHolder.lockedMeta = parsed
+            } else {
+                metaHolder.lockedFirstLine = null
+                metaHolder.lockedMeta = null
+            }
+            parsed
+        }
     }
-    val meta = remember(rawLanguage, firstLine) { parseCodeFenceMeta(rawLanguage, firstLine) }
     val plan = rememberCodeCollapsePlan(code, streaming = streaming)
     var expanded by rememberSaveable { mutableStateOf(false) }
     var wrapLines by rememberSaveable { mutableStateOf(false) }
@@ -754,6 +785,29 @@ internal fun CodeBlockCard(
     }
 }
 
+private class CodeActionAnimationLatch(
+    val initialSelected: Boolean,
+    val initialIcon: ImageVector,
+) {
+    var colorAnimated: Boolean = false
+    var iconAnimated: Boolean = false
+}
+
+@Composable
+private fun rememberLazyAnimatedActionColor(
+    target: Color,
+    initial: Color,
+    animate: Boolean,
+): Color {
+    if (!animate) return target
+    val anim = remember { Animatable(initial) }
+    LaunchedEffect(target) {
+        anim.animateTo(target, tween(durationMillis = 160, easing = ComposerEmphasizedDecelerate))
+    }
+    return anim.value
+}
+
+@OptIn(ExperimentalAnimationApi::class)
 @Composable
 internal fun CodeHeaderActionButton(
     icon: ImageVector,
@@ -766,10 +820,33 @@ internal fun CodeHeaderActionButton(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val shape = RoundedCornerShape(7.dp)
-    val colorSpec = tween<Color>(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate)
-    val bg by animateColorAsState(if (selected) c.accentSoft else c.s2, colorSpec, label = "code-action-bg")
-    val borderColor by animateColorAsState(if (selected) c.accent.copy(alpha = 0.55f) else c.line, colorSpec, label = "code-action-border")
-    val fg by animateColorAsState(if (selected) c.accent else c.muted, colorSpec, label = "code-action-fg")
+    val latch = remember { CodeActionAnimationLatch(selected, icon) }
+    val animateColors = !animationsOff && (latch.colorAnimated || selected != latch.initialSelected)
+    val animateIcon = !animationsOff && (latch.iconAnimated || icon != latch.initialIcon)
+    SideEffect {
+        if (selected != latch.initialSelected) latch.colorAnimated = true
+        if (icon != latch.initialIcon) latch.iconAnimated = true
+    }
+
+    val initialBg = if (latch.initialSelected) c.accentSoft else c.s2
+    val initialBorder = if (latch.initialSelected) c.accent.copy(alpha = 0.55f) else c.line
+    val initialFg = if (latch.initialSelected) c.accent else c.muted
+
+    val bg = rememberLazyAnimatedActionColor(
+        target = if (selected) c.accentSoft else c.s2,
+        initial = initialBg,
+        animate = animateColors,
+    )
+    val borderColor = rememberLazyAnimatedActionColor(
+        target = if (selected) c.accent.copy(alpha = 0.55f) else c.line,
+        initial = initialBorder,
+        animate = animateColors,
+    )
+    val fg = rememberLazyAnimatedActionColor(
+        target = if (selected) c.accent else c.muted,
+        initial = initialFg,
+        animate = animateColors,
+    )
     Row(
         modifier = modifier
             .clip(shape)
@@ -781,25 +858,30 @@ internal fun CodeHeaderActionButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        AnimatedContent(
-            targetState = icon,
-            transitionSpec = {
-                if (animationsOff) {
-                    EnterTransition.None togetherWith ExitTransition.None using null
-                } else {
+        if (!animateIcon) {
+            Icon(icon, contentDescription = if (compact) label else null, modifier = Modifier.size(13.dp), tint = fg)
+        } else {
+            val iconTransitionState = remember { MutableTransitionState(latch.initialIcon) }
+            iconTransitionState.targetState = icon
+            val transition = rememberTransition(iconTransitionState, label = "code-action-icon")
+            transition.AnimatedContent(
+                transitionSpec = {
                     (fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
                         scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.72f)) togetherWith
                         (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.72f)) using null
-                }
-            },
-            label = "code-action-icon",
-        ) { targetIcon ->
-            Icon(targetIcon, contentDescription = if (compact) label else null, modifier = Modifier.size(13.dp), tint = fg)
+                },
+            ) { targetIcon ->
+                Icon(targetIcon, contentDescription = if (compact) label else null, modifier = Modifier.size(13.dp), tint = fg)
+            }
         }
         if (!compact) {
             Text(label, style = TrefoilType.meta.copy(fontSize = 11.sp), color = fg, maxLines = 1)
         }
     }
+}
+
+private class CodeExpandToggleLatch(val initialExpanded: Boolean) {
+    var toggled: Boolean = false
 }
 
 @Composable
@@ -844,7 +926,14 @@ internal fun CodeBlockBody(
         highlighted
     }
 
-    val bodyContainerModifier = if (!animationsOff && animateExpand && plan.totalLines <= 30) {
+    val expandLatch = remember { CodeExpandToggleLatch(expanded) }
+    val userToggledExpand = expandLatch.toggled || expanded != expandLatch.initialExpanded
+    SideEffect {
+        if (expanded != expandLatch.initialExpanded) expandLatch.toggled = true
+    }
+    // Only animate container size on explicit user expand/collapse of collapsible blocks so async
+    // syntax-highlight font-weight shifts at stream end never cause a 1-2px spring jiggle.
+    val bodyContainerModifier = if (!animationsOff && animateExpand && plan.collapsible && userToggledExpand && plan.totalLines <= 60) {
         Modifier.fillMaxWidth().animateContentSize(TfMotion.ComposerStageSizeSpring)
     } else {
         Modifier.fillMaxWidth()

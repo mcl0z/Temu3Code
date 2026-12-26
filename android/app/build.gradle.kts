@@ -19,7 +19,7 @@ val hasReleaseSigning = listOf(releaseStoreFile, releaseStorePassword, releaseKe
 android {
     namespace = "com.tajchert.trefoil"
     compileSdk = 37
-    defaultConfig { applicationId = "com.mcl0z.temu3code"; minSdk = 29; targetSdk = 37; versionCode = 179; versionName = "0.42.5"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    defaultConfig { applicationId = "com.mcl0z.temu3code"; minSdk = 29; targetSdk = 37; versionCode = 180; versionName = "0.42.6"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
     buildFeatures { compose = true }
     testOptions {
         unitTests.isIncludeAndroidResources = true
@@ -59,6 +59,14 @@ tasks.withType<Test>().configureEach {
     systemProperty("user.language", "en")
     systemProperty("user.country", "US")
     if (name.contains("ScreenshotTest")) maxHeapSize = "2g"
+}
+// Align BouncyCastle artifacts on unit-test classpaths with :core:ssh (1.84) so Robolectric's security provider init never hits mixed-version NoSuchFieldError.
+configurations.matching { it.name.contains("UnitTest", ignoreCase = true) }.configureEach {
+    resolutionStrategy.force(
+        "org.bouncycastle:bcprov-jdk18on:1.84",
+        "org.bouncycastle:bcpkix-jdk18on:1.84",
+        "org.bouncycastle:bcutil-jdk18on:1.84",
+    )
 }
 composeCompiler {
     stabilityConfigurationFiles.add(layout.projectDirectory.file("compose-stability.conf"))

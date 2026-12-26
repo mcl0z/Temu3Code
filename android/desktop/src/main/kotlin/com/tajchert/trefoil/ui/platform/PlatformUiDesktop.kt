@@ -5,6 +5,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asSkiaBitmap
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.toComposeImageBitmap
@@ -28,6 +29,7 @@ import com.tajchert.trefoil.ui.CUSTOM_BG_IMAGE_MAX_EDGE_PX
 import com.tajchert.trefoil.ui.CUSTOM_FONT_MAX_BYTES
 import com.tajchert.trefoil.ui.ImageAnnotationStroke
 import com.tajchert.trefoil.ui.ImageAnnotationTool
+import com.tajchert.trefoil.ui.LocalHostAnimationsPaused
 import com.tajchert.trefoil.ui.VARIABLE_FONT_WEIGHT_STOPS
 import com.tajchert.trefoil.ui.computeArrowHeadPoints
 import com.tajchert.trefoil.ui.formatImportedBackgroundDisplayName
@@ -61,6 +63,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -68,7 +71,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.skia.EncodedImageFormat
+import org.jetbrains.skia.FilterTileMode
 import org.jetbrains.skia.Image as SkiaImage
+import org.jetbrains.skia.ImageFilter
+import org.jetbrains.skia.Paint as SkiaPaint
 import org.jetbrains.skia.Rect as SkiaRect
 import org.jetbrains.skia.SamplingMode
 import org.jetbrains.skia.Surface as SkiaSurface
@@ -211,48 +217,53 @@ private fun activeDesktopFrame(): Frame? =
     Frame.getFrames().firstOrNull { it.isActive } ?: Frame.getFrames().firstOrNull { it.isDisplayable }
 
 @Composable
-internal fun rememberPlatformSaveMarkdown(): ((text: String, suggestedTitle: String?) -> Boolean)? = remember {
-    { text, suggestedTitle ->
-        if (text.isBlank()) {
-            false
-        } else {
-            val defaultName = sanitizeMarkdownFileName(suggestedTitle)
-            var chosenFile: File? = null
-            val showDialog = Runnable {
-                val owner = activeDesktopFrame()
-                val dialog = FileDialog(owner, l10n("Save Markdown", "保存 Markdown"), FileDialog.SAVE).apply {
-                    file = defaultName
-                    isVisible = true
-                }
-                val dir = dialog.directory
-                val chosen = dialog.file
-                dialog.dispose()
-                if (!dir.isNullOrBlank() && !chosen.isNullOrBlank()) {
-                    val finalName = if (chosen.endsWith(".md", ignoreCase = true)) chosen else "$chosen.md"
-                    chosenFile = File(dir, finalName)
-                }
-            }
-            val dialogOk = runCatching {
-                if (SwingUtilities.isEventDispatchThread()) {
-                    showDialog.run()
-                } else {
-                    SwingUtilities.invokeAndWait(showDialog)
-                }
-                true
-            }.getOrDefault(false)
-            val target = if (dialogOk) chosenFile else null
-            if (target == null) {
+internal fun rememberPlatformSaveMarkdown(): ((text: String, suggestedTitle: String?) -> Boolean)? {
+    val scope = rememberCoroutineScope()
+    return remember(scope) {
+        { text, suggestedTitle ->
+            if (text.isBlank()) {
                 false
             } else {
-                val written = runCatching {
-                    target.writeText(text, Charsets.UTF_8)
+                val defaultName = sanitizeMarkdownFileName(suggestedTitle)
+                var chosenFile: File? = null
+                val showDialog = Runnable {
+                    val owner = activeDesktopFrame()
+                    val dialog = FileDialog(owner, l10n("Save Markdown", "保存 Markdown"), FileDialog.SAVE).apply {
+                        file = defaultName
+                        isVisible = true
+                    }
+                    val dir = dialog.directory
+                    val chosen = dialog.file
+                    dialog.dispose()
+                    if (!dir.isNullOrBlank() && !chosen.isNullOrBlank()) {
+                        val finalName = if (chosen.endsWith(".md", ignoreCase = true)) chosen else "$chosen.md"
+                        chosenFile = File(dir, finalName)
+                    }
+                }
+                val dialogOk = runCatching {
+                    if (SwingUtilities.isEventDispatchThread()) {
+                        showDialog.run()
+                    } else {
+                        SwingUtilities.invokeAndWait(showDialog)
+                    }
                     true
                 }.getOrDefault(false)
-                desktopSaveFeedbackHandler?.invoke(
-                    if (written) l10n("Saved Markdown: ${target.name}", "已保存 Markdown：${target.name}")
-                    else l10n("Could not save Markdown file.", "保存 Markdown 文件失败。"),
-                )
-                written
+                val target = if (dialogOk) chosenFile else null
+                if (target == null) {
+                    false
+                } else {
+                    scope.launch(Dispatchers.IO) {
+                        val written = runCatching {
+                            target.writeText(text, Charsets.UTF_8)
+                            true
+                        }.getOrDefault(false)
+                        desktopSaveFeedbackHandler?.invoke(
+                            if (written) l10n("Saved Markdown: ${target.name}", "已保存 Markdown：${target.name}")
+                            else l10n("Could not save Markdown file.", "保存 Markdown 文件失败。"),
+                        )
+                    }
+                    true
+                }
             }
         }
     }
@@ -275,7 +286,12 @@ internal fun <T> StateFlow<T>.collectAsPlatformState(): State<T> = collectAsStat
 
 @Composable
 internal fun PlatformForegroundEffect(vararg keys: Any?, block: suspend CoroutineScope.() -> Unit) {
-    LaunchedEffect(*keys, block = block)
+    val paused = LocalHostAnimationsPaused.current
+    LaunchedEffect(*keys, paused) {
+        if (!paused) {
+            block()
+        }
+    }
 }
 
 internal val PlatformHorizontalResizePointer: PointerIcon =
@@ -931,14 +947,91 @@ internal fun rememberPlatformEnsureCustomBackgroundLoaded() {
 
 internal fun platformCustomBackgroundImage(): ImageBitmap? = desktopCustomBgImage
 
-internal fun platformSupportsNativeBlur(): Boolean = true
+private const val DESKTOP_BLUR_MAX_SHORT_EDGE_PX = 480
+private const val DESKTOP_BLUR_CACHE_SLOTS = 2
+
+private val desktopBlurredBgCacheLock = Any()
+private val desktopBlurredBgCache = object : LinkedHashMap<Pair<Long, Float>, ImageBitmap>(DESKTOP_BLUR_CACHE_SLOTS + 1, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Long, Float>, ImageBitmap>?): Boolean =
+        size > DESKTOP_BLUR_CACHE_SLOTS
+}
+
+private fun getCachedBlurredBackground(key: Pair<Long, Float>): ImageBitmap? =
+    synchronized(desktopBlurredBgCacheLock) { desktopBlurredBgCache[key] }
+
+private fun putCachedBlurredBackground(key: Pair<Long, Float>, bitmap: ImageBitmap) {
+    synchronized(desktopBlurredBgCacheLock) { desktopBlurredBgCache[key] = bitmap }
+}
+
+private fun renderDesktopBlurredBackground(
+    base: ImageBitmap,
+    blurDp: Float,
+    densityScale: Float,
+): ImageBitmap? = runCatching {
+    val srcBitmap = base.asSkiaBitmap()
+    val srcW = srcBitmap.width
+    val srcH = srcBitmap.height
+    if (srcW <= 0 || srcH <= 0) return@runCatching null
+    val shortEdge = minOf(srcW, srcH)
+    val scale = if (shortEdge > DESKTOP_BLUR_MAX_SHORT_EDGE_PX) {
+        DESKTOP_BLUR_MAX_SHORT_EDGE_PX.toFloat() / shortEdge.toFloat()
+    } else {
+        1f
+    }
+    val targetW = (srcW * scale).roundToInt().coerceAtLeast(1)
+    val targetH = (srcH * scale).roundToInt().coerceAtLeast(1)
+    // Scale blur sigma proportionally to downsampled pixel space so visual softness matches full-res.
+    val sigma = (blurDp * densityScale.coerceAtLeast(1f) * scale * 0.65f).coerceIn(0.5f, 48f)
+    SkiaImage.makeFromBitmap(srcBitmap).use { skiaImg ->
+        SkiaSurface.makeRasterN32Premul(targetW, targetH).use { surface ->
+            ImageFilter.makeBlur(sigma, sigma, FilterTileMode.CLAMP).use { filter ->
+                SkiaPaint().use { paint ->
+                    paint.imageFilter = filter
+                    surface.canvas.drawImageRect(
+                        image = skiaImg,
+                        src = SkiaRect.makeWH(srcW.toFloat(), srcH.toFloat()),
+                        dst = SkiaRect.makeWH(targetW.toFloat(), targetH.toFloat()),
+                        samplingMode = SamplingMode.LINEAR,
+                        paint = paint,
+                        strict = true,
+                    )
+                }
+            }
+            surface.makeImageSnapshot().use { it.toComposeImageBitmap() }
+        }
+    }
+}.getOrNull()
+
+internal fun platformSupportsNativeBlur(): Boolean = false
 
 @Composable
 internal fun rememberPlatformBlurredBackgroundImage(
     base: ImageBitmap?,
     blurDp: Float,
     revision: Long,
-): ImageBitmap? = base
+): ImageBitmap? {
+    if (base == null || blurDp <= 0.25f) return base
+    val density = LocalDensity.current.density
+    val quantizedRadius = (blurDp * 2f).roundToInt() / 2f
+    val cacheKey = revision to quantizedRadius
+    val cached = getCachedBlurredBackground(cacheKey)
+    var rendered by remember(base, revision) { mutableStateOf<ImageBitmap?>(cached) }
+    if (cached != null) return cached
+    LaunchedEffect(base, revision, quantizedRadius, density) {
+        getCachedBlurredBackground(cacheKey)?.let {
+            rendered = it
+            return@LaunchedEffect
+        }
+        val blurred = withContext(Dispatchers.Default) {
+            renderDesktopBlurredBackground(base, quantizedRadius, density)
+        }
+        if (blurred != null) {
+            putCachedBlurredBackground(cacheKey, blurred)
+            rendered = blurred
+        }
+    }
+    return rendered ?: base
+}
 
 @Composable
 internal fun rememberPlatformCustomBackgroundPicker(onResult: (Result<String>) -> Unit): () -> Unit {

@@ -282,7 +282,7 @@ private fun SideChatChip(chat: ThreadSummary, onDelete: (() -> Unit)?, onClick: 
             SideChatMark.None -> {}
         }
     }
-    if (onDelete != null) DropdownMenu(menu, { menu = false }) {
+    if (onDelete != null) TfDropdownMenu(menu, { menu = false }) {
         DropdownMenuItem(text = { Text(deleteLabel, color = c.red) }, leadingIcon = { Icon(TfIcons.Trash, null, Modifier.size(18.dp), tint = c.red) },
             onClick = { menu = false; confirm = true })
     }

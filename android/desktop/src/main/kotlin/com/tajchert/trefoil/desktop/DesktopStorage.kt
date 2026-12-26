@@ -289,11 +289,12 @@ class DesktopShellCacheStore(
     }
 
     override suspend fun write(shell: CachedShell, ticket: ShellCacheTicket): Boolean = withContext(Dispatchers.IO) {
+        val id = shell.environmentId
+        if (!sequencer.valid(id, ticket)) return@withContext false
+        val encoded = ShellCacheCodec.encode(shell, maxBytes) ?: return@withContext false
+        val sealed = secretBox.seal(encoded, aad(id))
         synchronized(LOCK) {
-            val id = shell.environmentId
             if (!sequencer.mayCommit(id, ticket)) return@synchronized false
-            val encoded = ShellCacheCodec.encode(shell, maxBytes) ?: return@synchronized false
-            val sealed = secretBox.seal(encoded, aad(id))
             val target = file(id)
             atomicWriteBytes(target, sealed, ownerOnly = true)
             val committed = target.exists() && target.length() == sealed.size.toLong()
@@ -631,6 +632,14 @@ class DesktopPrefs(
         get() = getString(KEY_LIMIT_ARC_ORDER)
         set(value) = setString(KEY_LIMIT_ARC_ORDER, value)
 
+    var leftSidebarWidthDp: Float?
+        get() = getString(KEY_LEFT_SIDEBAR_WIDTH_DP)?.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }
+        set(value) = setString(KEY_LEFT_SIDEBAR_WIDTH_DP, value?.takeIf { it.isFinite() && it > 0f }?.toString())
+
+    var rightPanelWidthDp: Float?
+        get() = getString(KEY_RIGHT_PANEL_WIDTH_DP)?.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }
+        set(value) = setString(KEY_RIGHT_PANEL_WIDTH_DP, value?.takeIf { it.isFinite() && it > 0f }?.toString())
+
     val clientActivityId: String
         get() = synchronized(lock) {
             props.getProperty(KEY_CLIENT_ACTIVITY_ID)?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().also {
@@ -726,10 +735,81 @@ class DesktopPrefs(
         private const val KEY_HIDE_TEST_FILES = "hideTestFiles"
         private const val KEY_HIDE_VIEWED_FILES = "prHideViewedFiles"
         private const val KEY_LIMIT_ARC_ORDER = "limitArcOrder"
+        private const val KEY_LEFT_SIDEBAR_WIDTH_DP = "desktop_left_sidebar_width_dp"
+        private const val KEY_RIGHT_PANEL_WIDTH_DP = "desktop_right_panel_width_dp"
 
         private val writerExecutor by lazy {
             Executors.newSingleThreadExecutor { task ->
                 Thread(task, "trefoil-desktop-prefs-writer").apply { isDaemon = true }
+            }
+        }
+    }
+}
+
+/**
+ * Dedicated lightweight preference store for desktop pane widths so the window shell (`Main.kt`)
+ * can load and persist split-pane widths independently without colliding with [DesktopPrefs]'s
+ * `prefs.properties` writer.
+ */
+class DesktopPaneLayoutStore(
+    private val dataDir: File = defaultDesktopDataDir(),
+) {
+    private val file = File(dataDir, "desktop-pane-layout.properties")
+    private val lock = Any()
+    private val props = Properties()
+
+    init {
+        synchronized(lock) {
+            if (file.isFile) {
+                runCatching { file.bufferedReader(Charsets.UTF_8).use { props.load(it) } }
+            }
+        }
+    }
+
+    fun loadLeftSidebarWidthDp(): Float? = synchronized(lock) {
+        props.getProperty(KEY_LEFT_WIDTH)?.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }
+    }
+
+    fun saveLeftSidebarWidthDp(widthDp: Float?) {
+        val sanitized = widthDp?.takeIf { it.isFinite() && it > 0f }?.let { String.format(java.util.Locale.ROOT, "%.1f", it) }
+        synchronized(lock) {
+            if (props.getProperty(KEY_LEFT_WIDTH) == sanitized) return
+            if (sanitized == null) props.remove(KEY_LEFT_WIDTH) else props.setProperty(KEY_LEFT_WIDTH, sanitized)
+            flushLocked()
+        }
+    }
+
+    fun loadRightPanelWidthDp(): Float? = synchronized(lock) {
+        props.getProperty(KEY_RIGHT_WIDTH)?.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }
+    }
+
+    fun saveRightPanelWidthDp(widthDp: Float?) {
+        val sanitized = widthDp?.takeIf { it.isFinite() && it > 0f }?.let { String.format(java.util.Locale.ROOT, "%.1f", it) }
+        synchronized(lock) {
+            if (props.getProperty(KEY_RIGHT_WIDTH) == sanitized) return
+            if (sanitized == null) props.remove(KEY_RIGHT_WIDTH) else props.setProperty(KEY_RIGHT_WIDTH, sanitized)
+            flushLocked()
+        }
+    }
+
+    private fun flushLocked() {
+        val out = ByteArrayOutputStream()
+        out.writer(Charsets.UTF_8).use { writer ->
+            props.store(writer, "Trefoil Desktop Pane Layout")
+        }
+        val bytes = out.toByteArray()
+        writerExecutor.execute {
+            runCatching { atomicWriteBytes(file, bytes, ownerOnly = true) }
+        }
+    }
+
+    private companion object {
+        const val KEY_LEFT_WIDTH = "left_sidebar_width_dp"
+        const val KEY_RIGHT_WIDTH = "right_panel_width_dp"
+
+        val writerExecutor by lazy {
+            Executors.newSingleThreadExecutor { task ->
+                Thread(task, "trefoil-desktop-pane-layout").apply { isDaemon = true }
             }
         }
     }

@@ -109,10 +109,16 @@ internal fun WatchThreadListScreen(
             delay(remainingMs)
         }
     }
+    val epochCache = remember {
+        object : LinkedHashMap<String, Long>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean = size > 256
+        }
+    }
     var snoozeTick by remember { mutableIntStateOf(0) }
     val snoozeDeadlines = remember(state.threads) {
         state.threads.mapNotNull { thread ->
-            thread.snoozedUntil?.takeUnless(::isIndefiniteSnooze)?.let(::validThreadInstant)
+            val raw = thread.snoozedUntil?.takeUnless(::isIndefiniteSnooze) ?: return@mapNotNull null
+            epochCache[raw] ?: validThreadInstant(raw)?.also { epochCache[raw] = it }
         }.sorted()
     }
     var lastSnoozeCheckedAt by remember(state.threads, fixedClock) {
@@ -445,7 +451,7 @@ internal fun WatchThreadListScreen(
                 )
                 Surface(
                     modifier = Modifier
-                        .height(28.dp)
+                        .heightIn(min = 28.dp)
                         .tactileSpringPress(pressedScale = 0.94f)
                         .clip(CircleShape)
                         .clickable { filter = WatchListFilter.All },
@@ -484,7 +490,7 @@ internal fun WatchThreadListScreen(
                     val qTint = tightestLimitArc?.pace?.color(c) ?: watchLimitTint(displayPct, c)
                     Surface(
                         modifier = Modifier
-                            .height(28.dp)
+                            .heightIn(min = 28.dp)
                             .tactileSpringPress(pressedScale = 0.94f)
                             .clip(CircleShape)
                             .clickable(onClick = onOpenUsage),
@@ -938,7 +944,7 @@ private fun WatchPhoneShelfHeader(
         "Working" -> c.blue
         else -> null
     }
-    val chevronRotation by animateFloatAsState(
+    val chevronRotation = animateFloatAsState(
         targetValue = if (open) 90f else 0f,
         animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
         label = "watchShelfChevron",
@@ -995,7 +1001,7 @@ private fun WatchPhoneShelfHeader(
                 contentDescription = null,
                 modifier = Modifier
                     .size(13.dp)
-                    .graphicsLayer { rotationZ = chevronRotation },
+                    .graphicsLayer { rotationZ = chevronRotation.value },
                 tint = if (quietFoldedStyle || !open) c.muted else c.muted.copy(alpha = 0.55f),
             )
         }

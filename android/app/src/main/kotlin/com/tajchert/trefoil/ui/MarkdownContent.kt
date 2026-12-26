@@ -38,6 +38,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.Layout
@@ -50,6 +51,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -565,6 +567,26 @@ private val badgeCodePattern = Regex("""^(?:[A-Z]{1,5}-\d{1,6}|P[0-4]|CVE-\d{4}-
 private val queryOrFlagPattern = Regex("""^(?:\?[a-zA-Z0-9_=&-]+|--?[a-zA-Z0-9][\w-]*|/[a-zA-Z0-9._:/-]+)$""")
 private val pascalTypePattern = Regex("""^[A-Z][a-z0-9]+(?:[A-Z][a-zA-Z0-9]*)+$""")
 
+internal const val INLINE_CODE_PILL_TAG = "tf_inline_code_pill"
+
+private data class InlineCodeStyleSpec(
+    val spanStyle: SpanStyle,
+    val pillBackground: Color,
+)
+
+private data class InlineCodePillRange(
+    val start: Int,
+    val end: Int,
+    val background: Color,
+)
+
+private fun inlineCodePillBgColor(
+    darkArgb: Long,
+    lightArgb: Long,
+    c: TrefoilColors,
+    defaultBg: Color,
+): Color = if (defaultBg == Color.Transparent) Color.Transparent else Color(if (c.isDark) darkArgb else lightArgb)
+
 /**
  * Semantic styling for inline code spans (inspired by T3 Code & GitHub/Shiki restrained palettes):
  * - File names / paths -> sky blue
@@ -573,18 +595,29 @@ private val pascalTypePattern = Regex("""^[A-Z][a-z0-9]+(?:[A-Z][a-zA-Z0-9]*)+$"
  * - Query params / CLI flags / routes -> mint green
  * - PascalCase types -> soft teal
  * - Other identifiers -> subtle tinted neutral
+ *
+ * Returns [SpanStyle] with [Color.Transparent] background plus the semantic pill background color so
+ * [Modifier.drawInlineCodePills] draws smooth rounded pills instead of sharp-cornered span rects.
  */
-private fun inlineCodeSpanStyle(token: String, c: TrefoilColors, codeSize: TextUnit, defaultBg: Color, codeFont: FontFamily = TrefoilType.codeFontFamily): SpanStyle {
+private fun inlineCodeStyleSpec(
+    token: String,
+    c: TrefoilColors,
+    codeSize: TextUnit,
+    defaultBg: Color,
+    codeFont: FontFamily = TrefoilType.codeFontFamily,
+): InlineCodeStyleSpec {
     val t = token.trim()
-    val hasExplicitBg = defaultBg != Color.Transparent
-    fun bg(dark: Long, light: Long): Color = if (!hasExplicitBg) Color.Transparent else Color(if (c.isDark) dark else light)
+    fun bg(dark: Long, light: Long): Color = inlineCodePillBgColor(dark, light, c, defaultBg)
     fun fg(dark: Long, light: Long): Color = Color(if (c.isDark) dark else light)
     if (t.isEmpty()) {
-        return SpanStyle(
-            fontFamily = codeFont,
-            fontSize = codeSize,
-            color = fg(0xFFE6C8A8, 0xFF334155),
-            background = defaultBg,
+        return InlineCodeStyleSpec(
+            spanStyle = SpanStyle(
+                fontFamily = codeFont,
+                fontSize = codeSize,
+                color = fg(0xFFE6C8A8, 0xFF334155),
+                background = Color.Transparent,
+            ),
+            pillBackground = defaultBg,
         )
     }
     var hasDot = false
@@ -601,44 +634,62 @@ private fun inlineCodeSpanStyle(token: String, c: TrefoilColors, codeSize: TextU
     val isIdentStart = first in 'a'..'z' || first in 'A'..'Z' || first == '_'
     val isUpperStart = first in 'A'..'Z'
     return when {
-        (hasDot && fileExtensionPattern.matches(t)) || (hasSlash && pathLikePattern.matches(t)) -> SpanStyle(
-            fontFamily = codeFont,
-            fontSize = codeSize,
-            fontWeight = FontWeight.Medium,
-            color = fg(0xFF7DD3FC, 0xFF0369A1),
-            background = bg(0xFF152534, 0xFFE5F2FA),
+        (hasDot && fileExtensionPattern.matches(t)) || (hasSlash && pathLikePattern.matches(t)) -> InlineCodeStyleSpec(
+            spanStyle = SpanStyle(
+                fontFamily = codeFont,
+                fontSize = codeSize,
+                fontWeight = FontWeight.Medium,
+                color = fg(0xFF7DD3FC, 0xFF0369A1),
+                background = Color.Transparent,
+            ),
+            pillBackground = bg(0xFF152534, 0xFFE5F2FA),
         )
         (hasDot && isIdentStart && dottedSymbolPattern.matches(t)) ||
-            (hasOpenParen && isIdentStart && functionCallPattern.matches(t)) -> SpanStyle(
-            fontFamily = codeFont,
-            fontSize = codeSize,
-            color = fg(0xFFC4B5FD, 0xFF6D28D9),
-            background = bg(0xFF221D33, 0xFFF0EBFA),
+            (hasOpenParen && isIdentStart && functionCallPattern.matches(t)) -> InlineCodeStyleSpec(
+            spanStyle = SpanStyle(
+                fontFamily = codeFont,
+                fontSize = codeSize,
+                color = fg(0xFFC4B5FD, 0xFF6D28D9),
+                background = Color.Transparent,
+            ),
+            pillBackground = bg(0xFF221D33, 0xFFF0EBFA),
         )
-        isUpperStart && t.length >= 2 && badgeCodePattern.matches(t) -> SpanStyle(
-            fontFamily = codeFont,
-            fontSize = codeSize,
-            fontWeight = FontWeight.Medium,
-            color = fg(0xFFF5C26B, 0xFFB45309),
-            background = bg(0xFF2B2214, 0xFFFAF0DE),
+        isUpperStart && t.length >= 2 && badgeCodePattern.matches(t) -> InlineCodeStyleSpec(
+            spanStyle = SpanStyle(
+                fontFamily = codeFont,
+                fontSize = codeSize,
+                fontWeight = FontWeight.Medium,
+                color = fg(0xFFF5C26B, 0xFFB45309),
+                background = Color.Transparent,
+            ),
+            pillBackground = bg(0xFF2B2214, 0xFFFAF0DE),
         )
-        (first == '?' || first == '-' || first == '/') && queryOrFlagPattern.matches(t) -> SpanStyle(
-            fontFamily = codeFont,
-            fontSize = codeSize,
-            color = fg(0xFF7AD8A8, 0xFF047857),
-            background = bg(0xFF152820, 0xFFE3F4EC),
+        (first == '?' || first == '-' || first == '/') && queryOrFlagPattern.matches(t) -> InlineCodeStyleSpec(
+            spanStyle = SpanStyle(
+                fontFamily = codeFont,
+                fontSize = codeSize,
+                color = fg(0xFF7AD8A8, 0xFF047857),
+                background = Color.Transparent,
+            ),
+            pillBackground = bg(0xFF152820, 0xFFE3F4EC),
         )
-        isUpperStart && t.length >= 3 && pascalTypePattern.matches(t) -> SpanStyle(
-            fontFamily = codeFont,
-            fontSize = codeSize,
-            color = fg(0xFF7DD8D8, 0xFF0E7490),
-            background = defaultBg,
+        isUpperStart && t.length >= 3 && pascalTypePattern.matches(t) -> InlineCodeStyleSpec(
+            spanStyle = SpanStyle(
+                fontFamily = codeFont,
+                fontSize = codeSize,
+                color = fg(0xFF7DD8D8, 0xFF0E7490),
+                background = Color.Transparent,
+            ),
+            pillBackground = defaultBg,
         )
-        else -> SpanStyle(
-            fontFamily = codeFont,
-            fontSize = codeSize,
-            color = fg(0xFFE6C8A8, 0xFF334155),
-            background = defaultBg,
+        else -> InlineCodeStyleSpec(
+            spanStyle = SpanStyle(
+                fontFamily = codeFont,
+                fontSize = codeSize,
+                color = fg(0xFFE6C8A8, 0xFF334155),
+                background = Color.Transparent,
+            ),
+            pillBackground = defaultBg,
         )
     }
 }
@@ -667,12 +718,13 @@ private val hashCommentLanguages = setOf(
 
 internal fun highlightCodeBlock(code: String, language: String, c: TrefoilColors): AnnotatedString {
     if (code.length > 24_000) return AnnotatedString(code)
-    val commentColor = c.muted.copy(alpha = 0.82f)
-    val stringColor = Color(if (c.isDark) 0xFF7AD8A8 else 0xFF047857)
-    val keywordColor = Color(if (c.isDark) 0xFFC4B5FD else 0xFF6D28D9)
-    val numberColor = Color(if (c.isDark) 0xFFF5C26B else 0xFFB45309)
-    val typeColor = Color(if (c.isDark) 0xFF7DD3FC else 0xFF0369A1)
-    val annotationColor = Color(if (c.isDark) 0xFFF4B55B else 0xFF955700)
+    val commentStyle = SpanStyle(color = c.muted.copy(alpha = 0.82f), fontStyle = FontStyle.Italic)
+    val stringStyle = SpanStyle(color = Color(if (c.isDark) 0xFF7AD8A8 else 0xFF047857))
+    val annotationStyle = SpanStyle(color = Color(if (c.isDark) 0xFFF4B55B else 0xFF955700))
+    val numberStyle = SpanStyle(color = Color(if (c.isDark) 0xFFF5C26B else 0xFFB45309))
+    val keywordStyle = SpanStyle(color = Color(if (c.isDark) 0xFFC4B5FD else 0xFF6D28D9), fontWeight = FontWeight.Medium)
+    val literalStyle = SpanStyle(color = Color(if (c.isDark) 0xFFF5C26B else 0xFFB45309))
+    val typeStyle = SpanStyle(color = Color(if (c.isDark) 0xFF7DD3FC else 0xFF0369A1))
     val hashIsComment = language.lowercase(java.util.Locale.ROOT) in hashCommentLanguages
     val tokenRegex = if (hashIsComment) codeTokenRegex else codeTokenNoHashCommentRegex
     return buildAnnotatedString {
@@ -681,14 +733,14 @@ internal fun highlightCodeBlock(code: String, language: String, c: TrefoilColors
             val raw = m.value
             if (m.range.first > cursor) append(code.substring(cursor, m.range.first))
             val style = when {
-                m.groups[1] != null -> SpanStyle(color = commentColor, fontStyle = FontStyle.Italic)
-                m.groups[2] != null -> SpanStyle(color = stringColor)
-                m.groups[3] != null -> SpanStyle(color = annotationColor)
-                m.groups[4] != null -> SpanStyle(color = numberColor)
+                m.groups[1] != null -> commentStyle
+                m.groups[2] != null -> stringStyle
+                m.groups[3] != null -> annotationStyle
+                m.groups[4] != null -> numberStyle
                 m.groups[5] != null -> when {
-                    raw in codeHighlightKeywords -> SpanStyle(color = keywordColor, fontWeight = FontWeight.Medium)
-                    raw in codeHighlightLiterals -> SpanStyle(color = numberColor)
-                    raw.first().isUpperCase() && raw.any { it.isLowerCase() } -> SpanStyle(color = typeColor)
+                    raw in codeHighlightKeywords -> keywordStyle
+                    raw in codeHighlightLiterals -> literalStyle
+                    raw.first().isUpperCase() && raw.any { it.isLowerCase() } -> typeStyle
                     else -> null
                 }
                 else -> null
@@ -759,18 +811,22 @@ internal object InlineAnnotatedCache {
     }
 }
 
-private fun tonedInlineCodeStyle(
+private fun tonedInlineCodeStyleSpec(
     raw: String,
     c: TrefoilColors,
     codeSize: TextUnit,
     codeBg: Color,
     codeFont: FontFamily,
     mutedTone: Boolean,
-): SpanStyle {
-    val base = inlineCodeSpanStyle(raw, c, codeSize, codeBg, codeFont)
-    return if (!mutedTone) base else base.copy(
-        color = base.color.copy(alpha = base.color.alpha * 0.78f),
-        background = if (base.background != Color.Transparent) base.background.copy(alpha = base.background.alpha * 0.72f) else base.background,
+): InlineCodeStyleSpec {
+    val base = inlineCodeStyleSpec(raw, c, codeSize, codeBg, codeFont)
+    return if (!mutedTone) base else InlineCodeStyleSpec(
+        spanStyle = base.spanStyle.copy(color = base.spanStyle.color.copy(alpha = base.spanStyle.color.alpha * 0.78f)),
+        pillBackground = if (base.pillBackground != Color.Transparent) {
+            base.pillBackground.copy(alpha = base.pillBackground.alpha * 0.72f)
+        } else {
+            Color.Transparent
+        },
     )
 }
 
@@ -805,11 +861,20 @@ private fun attachInlineLinks(
                 )
             } else if (link.fallbackCodeLabel != null) {
                 if (link.fallbackLabelHasSyntax) return null
+                val spec = tonedInlineCodeStyleSpec(link.fallbackCodeLabel, c, codeSize, codeBg, codeFont, mutedTone)
                 builder.addStyle(
-                    tonedInlineCodeStyle(link.fallbackCodeLabel, c, codeSize, codeBg, codeFont, mutedTone),
+                    spec.spanStyle,
                     start = link.start,
                     end = link.end,
                 )
+                if (link.end > link.start && spec.pillBackground != Color.Transparent) {
+                    builder.addStringAnnotation(
+                        tag = INLINE_CODE_PILL_TAG,
+                        annotation = spec.pillBackground.toArgb().toString(),
+                        start = link.start,
+                        end = link.end,
+                    )
+                }
             }
         }
     }
@@ -831,8 +896,20 @@ private fun AnnotatedString.Builder.appendInline(
         append(text)
         return
     }
-    fun tonedCodeStyle(raw: String): SpanStyle =
-        tonedInlineCodeStyle(raw, c, codeSize, codeBg, codeFont, mutedTone)
+    fun appendCodeToken(raw: String) {
+        val spec = tonedInlineCodeStyleSpec(raw, c, codeSize, codeBg, codeFont, mutedTone)
+        val start = length
+        withStyle(spec.spanStyle) { append(raw) }
+        val end = length
+        if (end > start && spec.pillBackground != Color.Transparent) {
+            addStringAnnotation(
+                tag = INLINE_CODE_PILL_TAG,
+                annotation = spec.pillBackground.toArgb().toString(),
+                start = start,
+                end = end,
+            )
+        }
+    }
     fun recordOrAppendLink(url: String, content: AnnotatedString.Builder.() -> Unit) {
         if (linkRanges != null) {
             val start = length
@@ -852,7 +929,7 @@ private fun AnnotatedString.Builder.appendInline(
         fun inner(s: String) = appendInline(s, c, codeSize, codeBg, codeFont, mutedTone, linkRanges, files, onLink)
         when {
             g[1] != null -> append(g[1]!!.value)
-            g[2] != null -> withStyle(tonedCodeStyle(g[2]!!.value)) { append(g[2]!!.value) }
+            g[2] != null -> appendCodeToken(g[2]!!.value)
             g[3] != null -> {
                 val label = g[3]!!.value
                 val url = unwrapLinkDestination((g[4] ?: g[5])!!.value)
@@ -882,7 +959,7 @@ private fun AnnotatedString.Builder.appendInline(
                     if (file != null) {
                         appendLink(file, c, { files.open(file) }) { inner(label) }
                     } else if (url.startsWith("/") || url.startsWith("file://", true) || (label.contains('.') && fileExtensionPattern.matches(label.trim()))) {
-                        withStyle(tonedCodeStyle(label)) { append(label) }
+                        appendCodeToken(label)
                     } else {
                         inner(label)
                     }
@@ -917,7 +994,7 @@ internal fun inlinePlainText(text: String): String =
     if (!hasInlineSyntax(text)) text else buildAnnotatedString { appendInline(text, TrefoilLight, 13.sp, Color.Transparent) {} }.text
 
 @Composable
-private fun rememberInline(
+internal fun rememberInline(
     text: String,
     codeSize: TextUnit = LocalCodeFontSizeSp.current.sp,
     codeBg: Color = Tf.colors.s2,
@@ -998,6 +1075,189 @@ internal fun isMarkdownCodeLanguage(lang: String?): Boolean {
     return token in markdownCodeLanguages
 }
 
+private class InlineTextLayoutHolder {
+    var result: TextLayoutResult? = null
+}
+
+private class RevealTrackLatch {
+    var everTracked: Boolean = false
+}
+
+private fun extractInlineCodePills(text: AnnotatedString): List<InlineCodePillRange> {
+    if (text.isEmpty()) return emptyList()
+    val annotations = text.getStringAnnotations(INLINE_CODE_PILL_TAG, 0, text.length)
+    if (annotations.isEmpty()) return emptyList()
+    return annotations.mapNotNull { ann ->
+        if (ann.end <= ann.start) return@mapNotNull null
+        val argb = ann.item.toIntOrNull() ?: return@mapNotNull null
+        InlineCodePillRange(start = ann.start, end = ann.end, background = Color(argb))
+    }
+}
+
+/**
+ * Draws soft rounded capsule pills behind annotated inline code spans (`INLINE_CODE_PILL_TAG`)
+ * using the laid-out character bounding boxes. Handles single-line, multi-line wrapped spans,
+ * and mixed CJK/Latin runs cleanly; returns `this` unchanged when [pills] is empty.
+ */
+private fun Modifier.drawInlineCodePills(
+    pills: List<InlineCodePillRange>,
+    borderColor: Color,
+    layoutResultProvider: () -> TextLayoutResult?,
+): Modifier {
+    if (pills.isEmpty()) return this
+    return this.drawBehind {
+        val layout = layoutResultProvider() ?: return@drawBehind
+        val rawText = layout.layoutInput.text.text
+        val textLen = rawText.length
+        if (textLen == 0 || layout.lineCount == 0) return@drawBehind
+
+        val widePadPx = 2.5.dp.toPx()
+        val tightPadPx = 1.8.dp.toPx()
+        val maxVInsetPx = 1.5.dp.toPx()
+        val cornerRadiusPx = 6.dp.toPx()
+        val strokeWidthPx = 0.75.dp.toPx()
+        val halfStroke = strokeWidthPx * 0.5f
+        val borderStroke = if (borderColor != Color.Transparent) Stroke(width = strokeWidthPx) else null
+
+        for (pill in pills) {
+            val start = pill.start.coerceIn(0, textLen)
+            val end = pill.end.coerceIn(start, textLen)
+            if (start >= end) continue
+
+            val startLine = layout.getLineForOffset(start)
+            val endLine = layout.getLineForOffset(end - 1)
+            val padLeftFull = if (start > 0 && rawText[start - 1].isWhitespace()) widePadPx else tightPadPx
+            val padRightFull = if (end < textLen && rawText[end].isWhitespace()) widePadPx else tightPadPx
+
+            for (line in startLine..endLine) {
+                val lineStart = layout.getLineStart(line)
+                val lineEnd = layout.getLineEnd(line, visibleEnd = true).coerceAtMost(textLen)
+                val segStart = maxOf(start, lineStart)
+                val segEnd = minOf(end, lineEnd)
+                if (segStart >= segEnd) continue
+
+                var minLeft = Float.POSITIVE_INFINITY
+                var maxRight = Float.NEGATIVE_INFINITY
+                for (idx in segStart until segEnd) {
+                    val ch = rawText[idx]
+                    if (ch == '\n' || ch == '\r' || ch.isLowSurrogate()) continue
+                    val box = layout.getBoundingBox(idx)
+                    if (box.left < minLeft) minLeft = box.left
+                    if (box.right > maxRight) maxRight = box.right
+                }
+                if (!minLeft.isFinite() || !maxRight.isFinite() || maxRight <= minLeft) continue
+
+                val leftPad = if (segStart == start) padLeftFull else tightPadPx
+                val rightPad = if (segEnd == end) padRightFull else tightPadPx
+                val left = (minLeft - leftPad).coerceAtLeast(0f)
+                val right = (maxRight + rightPad).coerceAtMost(size.width)
+                val width = right - left
+                if (width <= 0.5f) continue
+
+                val lineTop = layout.getLineTop(line)
+                val lineBottom = layout.getLineBottom(line)
+                val lineHeight = (lineBottom - lineTop).coerceAtLeast(1f)
+                val vInset = minOf(maxVInsetPx, lineHeight * 0.12f)
+                val top = lineTop + vInset
+                val bottom = (lineBottom - vInset).coerceAtLeast(top + 1f)
+                val height = bottom - top
+                val radius = minOf(cornerRadiusPx, height * 0.46f)
+                val cr = CornerRadius(radius, radius)
+
+                drawRoundRect(
+                    color = pill.background,
+                    topLeft = Offset(left, top),
+                    size = Size(width, height),
+                    cornerRadius = cr,
+                )
+                if (borderStroke != null && width > strokeWidthPx && height > strokeWidthPx) {
+                    val innerR = (radius - halfStroke).coerceAtLeast(0f)
+                    drawRoundRect(
+                        color = borderColor,
+                        topLeft = Offset(left + halfStroke, top + halfStroke),
+                        size = Size(width - strokeWidthPx, height - strokeWidthPx),
+                        cornerRadius = CornerRadius(innerR, innerR),
+                        style = borderStroke,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Unified Markdown rich-text renderer combining:
+ * - Rounded inline code capsule backgrounds via [Modifier.drawInlineCodePills].
+ * - Zero-relayout, zero-recomposition Draw-layer streaming feather reveal via [Modifier.drawStreamingFeather],
+ *   with monotonic catch-up completion when a block/list item stops being the active tail.
+ */
+@Composable
+private fun InlineMarkdownText(
+    text: AnnotatedString,
+    modifier: Modifier = Modifier,
+    style: androidx.compose.ui.text.TextStyle,
+    color: Color,
+    mutedTone: Boolean = false,
+    trackTail: Boolean = false,
+    tailFadeActive: Boolean = false,
+    revealFromStart: Boolean = false,
+    reducedMotion: Boolean = false,
+) {
+    val c = Tf.colors
+    val pills = remember(text) { extractInlineCodePills(text) }
+    val layoutHolder = remember { InlineTextLayoutHolder() }
+
+    val shouldTrackReveal = !reducedMotion && (trackTail || tailFadeActive || revealFromStart)
+    val latch = remember { RevealTrackLatch() }
+    val keepRevealAlive = shouldTrackReveal || latch.everTracked
+    SideEffect {
+        if (shouldTrackReveal) latch.everTracked = true
+    }
+
+    val revealState = if (keepRevealAlive) {
+        rememberStreamingRevealState(
+            text = text.text,
+            active = tailFadeActive,
+            revealFromStartOnMount = revealFromStart,
+            reducedMotion = reducedMotion,
+        )
+    } else {
+        null
+    }
+    val overlayActive = revealState?.isOverlayActive(
+        text = text.text,
+        active = tailFadeActive,
+        reducedMotion = reducedMotion,
+    ) == true
+
+    val pillBorderColor = if (pills.isEmpty()) {
+        Color.Transparent
+    } else {
+        val baseAlpha = if (c.isDark) 0.42f else 0.52f
+        c.line.copy(alpha = if (mutedTone) baseAlpha * 0.72f else baseAlpha)
+    }
+
+    Text(
+        text = text,
+        modifier = modifier
+            .drawStreamingFeather(
+                revealState = revealState,
+                overlayActive = overlayActive,
+                layoutResultProvider = { layoutHolder.result },
+            )
+            .drawInlineCodePills(
+                pills = pills,
+                borderColor = pillBorderColor,
+                layoutResultProvider = { layoutHolder.result },
+            ),
+        style = style,
+        color = color,
+        onTextLayout = { layoutHolder.result = it },
+    )
+}
+
+private const val FRESH_FIRST_CHUNK_MAX_CHARS = 48
+
 @Composable
 internal fun MarkdownContent(
     text: String,
@@ -1014,14 +1274,22 @@ internal fun MarkdownContent(
     val remounted = remember(streamingId) { streamingId != null && ShownStreamingIds.has(streamingId) }
     val entranceArmedProvider = LocalConversationEntranceArmed.current
     val liveArmedAtMount = remember(streamingId) { entranceArmedProvider?.invoke() != false }
+
+    val nodes = rememberStreamingMarkdownNodes(text = text, streaming = streaming)
+    // Only treat a mount as a "from-char-0 first chunk" when the initial payload is still a tiny single block
+    // (user is already inside the thread watching token 0 arrive). Entering a thread from Home after paragraphs
+    // have already been generated must render all pre-existing text immediately and only animate newly appended tail tokens.
+    val isFirstChunkMount = remember(streamingId) {
+        textAtMount.length <= FRESH_FIRST_CHUNK_MAX_CHARS && nodes.size <= 1
+    }
     val freshLiveMount = remember(streamingId) {
-        !reducedMotion && !remounted && liveArmedAtMount && (streaming || (freshEntrance && text.length in 1..800))
+        !reducedMotion && !remounted && liveArmedAtMount && isFirstChunkMount &&
+            (streaming || (freshEntrance && textAtMount.isNotEmpty()))
     }
     LaunchedEffect(streaming, freshLiveMount, streamingId) {
         if ((streaming || freshLiveMount) && streamingId != null) ShownStreamingIds.mark(streamingId)
     }
 
-    val nodes = rememberStreamingMarkdownNodes(text = text, streaming = streaming)
     val initialNodeCount = remember(streamingId) {
         if (textAtMount.isEmpty() || freshLiveMount) 0 else nodes.size
     }
@@ -1039,14 +1307,16 @@ internal fun MarkdownContent(
                 key(index) {
                     val isNewBlock = index >= initialNodeCount
                     val isLastBlock = index == nodes.lastIndex
-                    val animateTail = streamingAnimActive && (isLastBlock || (freshLiveMount && isNewBlock))
-                    StreamingBlockReveal(animate = streamingAnimActive && isNewBlock) {
+                    // Never animate non-bottom historical blocks simultaneously; only the active bottom-most block reveals live tokens.
+                    val animateTail = streamingAnimActive && isLastBlock
+                    StreamingBlockReveal(animate = streamingAnimActive && isNewBlock && isLastBlock) {
                         MdNodeView(
                             node = node,
                             streaming = streaming,
                             trackTail = (streaming && isLastBlock) || animateTail,
                             tailFadeActive = animateTail,
-                            revealFromStart = isNewBlock && streamingAnimActive,
+                            revealFromStart = isNewBlock && isLastBlock && animateTail,
+                            reducedMotion = reducedMotion,
                             renderDepth = renderDepth,
                             textColor = textColor,
                             baseTextStyle = baseTextStyle,
@@ -1059,29 +1329,13 @@ internal fun MarkdownContent(
 }
 
 @Composable
-private fun rememberOptionalTailText(
-    base: AnnotatedString,
-    trackTail: Boolean,
-    tailFadeActive: Boolean,
-    textColor: Color,
-    revealFromStart: Boolean = false,
-): AnnotatedString =
-    if (trackTail) {
-        rememberStreamingAnnotatedString(
-            base = base,
-            active = tailFadeActive,
-            textColor = textColor,
-            revealFromStartOnMount = revealFromStart,
-        )
-    } else base
-
-@Composable
 private fun MdNodeView(
     node: MdNode,
     streaming: Boolean = false,
     trackTail: Boolean = false,
     tailFadeActive: Boolean = false,
     revealFromStart: Boolean = false,
+    reducedMotion: Boolean = false,
     renderDepth: Int = 0,
     textColor: Color = Color.Unspecified,
     baseTextStyle: androidx.compose.ui.text.TextStyle? = null,
@@ -1126,18 +1380,38 @@ private fun MdNodeView(
             } else {
                 when (node.level) { 1 -> 21; 2 -> 19; 3 -> 17; else -> 15 }
             }
-            val headingText = rememberOptionalTailText(rememberInline(node.text, (size - 2).sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor, revealFromStart = revealFromStart)
+            val headingText = rememberInline(node.text, (size - 2).sp, mutedTone = mutedTone)
             val headingWeight = adjustFontWeight(FontWeight.SemiBold, LocalFontWeightOffset.current)
-            Text(headingText, prose, style = bodyStyle.copy(fontSize = size.sp, lineHeight = (size + 7).sp, fontWeight = headingWeight), color = bodyColor)
+            InlineMarkdownText(
+                text = headingText,
+                modifier = prose,
+                style = bodyStyle.copy(fontSize = size.sp, lineHeight = (size + 7).sp, fontWeight = headingWeight),
+                color = bodyColor,
+                mutedTone = mutedTone,
+                trackTail = trackTail,
+                tailFadeActive = tailFadeActive,
+                revealFromStart = revealFromStart,
+                reducedMotion = reducedMotion,
+            )
         }
-        is MdNode.Paragraph -> Text(rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, bodyColor, revealFromStart = revealFromStart), prose, style = bodyStyle, color = bodyColor)
+        is MdNode.Paragraph -> InlineMarkdownText(
+            text = rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone),
+            modifier = prose,
+            style = bodyStyle,
+            color = bodyColor,
+            mutedTone = mutedTone,
+            trackTail = trackTail,
+            tailFadeActive = tailFadeActive,
+            revealFromStart = revealFromStart,
+            reducedMotion = reducedMotion,
+        )
         is MdNode.Image -> MdImage(node, prose)
         MdNode.Rule -> Box(prose.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(c.line))
         is MdNode.Quote -> {
             val barColor = c.line
-            Text(
-                rememberOptionalTailText(rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone), trackTail, tailFadeActive, quoteColor, revealFromStart = revealFromStart),
-                prose
+            InlineMarkdownText(
+                text = rememberInline(node.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone),
+                modifier = prose
                     .drawBehind {
                         val barWidth = 3.dp.toPx()
                         val radius = 2.dp.toPx()
@@ -1151,23 +1425,36 @@ private fun MdNodeView(
                     .padding(start = 15.dp),
                 style = bodyStyle,
                 color = quoteColor,
+                mutedTone = mutedTone,
+                trackTail = trackTail,
+                tailFadeActive = tailFadeActive,
+                revealFromStart = revealFromStart,
+                reducedMotion = reducedMotion,
             )
         }
-        is MdNode.ListBlock -> Column(prose, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            node.items.forEachIndexed { itemIndex, item ->
-                val isLastItem = itemIndex == node.items.lastIndex
-                key(itemIndex) {
-                    MdListItemRow(
-                        item = item,
-                        bodyStyle = bodyStyle,
-                        bodyColor = bodyColor,
-                        quoteColor = quoteColor,
-                        codeSizeSp = codeSizeSp,
-                        mutedTone = mutedTone,
-                        trackTail = trackTail && isLastItem,
-                        tailFadeActive = tailFadeActive && isLastItem,
-                        revealFromStart = revealFromStart,
-                    )
+        is MdNode.ListBlock -> {
+            val initialItemCount = remember {
+                if (revealFromStart && node.items.size <= 1) 0 else node.items.size
+            }
+            Column(prose, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                node.items.forEachIndexed { itemIndex, item ->
+                    val isNewItem = itemIndex >= initialItemCount
+                    val isLastItem = itemIndex == node.items.lastIndex
+                    val itemAnimateTail = tailFadeActive && isLastItem
+                    key(itemIndex) {
+                        MdListItemRow(
+                            item = item,
+                            bodyStyle = bodyStyle,
+                            bodyColor = bodyColor,
+                            quoteColor = quoteColor,
+                            codeSizeSp = codeSizeSp,
+                            mutedTone = mutedTone,
+                            trackTail = trackTail && isLastItem,
+                            tailFadeActive = itemAnimateTail,
+                            revealFromStart = isNewItem && isLastItem && itemAnimateTail,
+                            reducedMotion = reducedMotion,
+                        )
+                    }
                 }
             }
         }
@@ -1188,6 +1475,7 @@ private fun MdListItemRow(
     trackTail: Boolean,
     tailFadeActive: Boolean,
     revealFromStart: Boolean = false,
+    reducedMotion: Boolean = false,
 ) {
     val c = Tf.colors
     Row(Modifier.padding(start = (item.depth * 20).dp), verticalAlignment = Alignment.Top) {
@@ -1207,14 +1495,18 @@ private fun MdListItemRow(
             Text(item.marker, Modifier.widthIn(min = 20.dp).padding(end = 4.dp), style = bodyStyle, color = quoteColor)
         }
         val itemColor = if (item.checked == true) quoteColor else bodyColor
-        val itemText = rememberOptionalTailText(
-            base = rememberInline(item.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone),
+        val itemText = rememberInline(item.text, codeSize = codeSizeSp.sp, mutedTone = mutedTone)
+        InlineMarkdownText(
+            text = itemText,
+            modifier = Modifier.weight(1f),
+            style = bodyStyle,
+            color = itemColor,
+            mutedTone = mutedTone,
             trackTail = trackTail,
             tailFadeActive = tailFadeActive,
-            textColor = itemColor,
             revealFromStart = revealFromStart,
+            reducedMotion = reducedMotion,
         )
-        Text(itemText, Modifier.weight(1f), style = bodyStyle, color = itemColor)
     }
 }
 
@@ -1487,6 +1779,8 @@ private fun MarkdownSegmentItem(
 private const val TABLE_SKIP_MIN_INTRINSIC_CELLS = 60
 private const val TABLE_COLLAPSE_THRESHOLD = 14
 private const val TABLE_COLLAPSED_ROWS = 12
+private const val TABLE_BATCH_EXPAND_THRESHOLD = 60
+private const val TABLE_BATCH_EXPAND_STEP = 50
 private val TableOuterShape = RoundedCornerShape(10.dp)
 
 private class TableAvailableWidthHolder {
@@ -1540,9 +1834,9 @@ private fun MdTableCell(
             }
             .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
-        Text(
-            rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2, mutedTone = mutedTone),
-            Modifier.fillMaxWidth(),
+        InlineMarkdownText(
+            text = rememberInline(raw, 12.5.sp, if (header) c.s3 else c.s2, mutedTone = mutedTone),
+            modifier = Modifier.fillMaxWidth(),
             style = cellStyle.copy(
                 fontWeight = if (header) adjustFontWeight(FontWeight.SemiBold, LocalFontWeightOffset.current) else cellStyle.fontWeight,
                 textAlign = when (align) {
@@ -1552,6 +1846,7 @@ private fun MdTableCell(
                 },
             ),
             color = resolvedCellColor,
+            mutedTone = mutedTone,
         )
     }
 }
@@ -1570,20 +1865,39 @@ private fun MdTable(
     if (cols == 0) return
     val shape = TableOuterShape
     val cellStyle = TrefoilType.message.copy(fontSize = 13.5.sp, lineHeight = 19.sp)
-    val shouldCollapse = table.rows.size > TABLE_COLLAPSE_THRESHOLD
-    val firstRowDigest = table.rows.firstOrNull()?.joinToString("\u0000").orEmpty()
-    // Exclude table.rows.size so streaming new rows never resets the user's expanded state.
+    val firstRow = table.rows.firstOrNull()
+    val firstRowDigest = remember(firstRow) { firstRow?.joinToString("\u0000").orEmpty() }
+    // Exclude table.rows.size so streaming new rows never resets the user's expanded state or column cache.
     val tableKey = remember(table.header, cols, firstRowDigest) {
         "${table.header.joinToString("\u0000")}:$cols:${firstRowDigest.hashCode()}"
     }
-    var expanded by rememberSaveable(tableKey) { mutableStateOf(false) }
-    val isCollapsed = shouldCollapse && !expanded
-    val visibleDataRowCount = if (isCollapsed) TABLE_COLLAPSED_ROWS else table.rows.size
+    // While streaming, lock height smoothly at TABLE_COLLAPSED_ROWS starting on row 13 instead of
+    // growing to 14 rows and collapsing back to 12 on row 15 (zero ~70dp height snap-back).
+    var collapsedDuringStream by rememberSaveable(tableKey) { mutableStateOf(false) }
+    SideEffect {
+        if (streaming && table.rows.size > TABLE_COLLAPSED_ROWS && !collapsedDuringStream) {
+            collapsedDuringStream = true
+        }
+    }
+    val shouldCollapse = if (streaming || collapsedDuringStream) {
+        table.rows.size > TABLE_COLLAPSED_ROWS
+    } else {
+        table.rows.size > TABLE_COLLAPSE_THRESHOLD
+    }
+    var visibleRowLimit by rememberSaveable(tableKey) { mutableIntStateOf(TABLE_COLLAPSED_ROWS) }
+    val visibleDataRowCount = if (!shouldCollapse) {
+        table.rows.size
+    } else {
+        minOf(table.rows.size, visibleRowLimit)
+    }
     val hiddenRowCount = (table.rows.size - visibleDataRowCount).coerceAtLeast(0)
+    val isPartiallyOrFullyExpanded = shouldCollapse && visibleDataRowCount > TABLE_COLLAPSED_ROWS
+    val isFullyExpanded = shouldCollapse && hiddenRowCount == 0
+    val isCollapsed = shouldCollapse && hiddenRowCount > 0
     val rowCount = visibleDataRowCount + 1
     val wide = LocalConversationLayout.current.wide
     val animationsOff = rememberAnimationsOff()
-    var copiedKind by remember(table) { mutableStateOf<String?>(null) }
+    var copiedKind by remember(tableKey) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(copiedKind) {
         if (copiedKind != null) {
@@ -1596,9 +1910,9 @@ private fun MdTable(
     val currentDensity = LocalDensity.current
     val codeFont = LocalCodeFontFamily.current
     val codeFontSizeSp = LocalCodeFontSizeSp.current
-    val cacheKey = if (streaming) table.header else table
     val widthHolder = remember { TableAvailableWidthHolder() }
-    val measureCache = remember(cacheKey, cols, wide, currentDensity, codeFont, codeFontSizeSp) { TableMeasureCache() }
+    // Stable key across streaming -> settled prevents discarding measured column widths on turn end.
+    val measureCache = remember(tableKey, cols, wide, currentDensity, codeFont, codeFontSizeSp) { TableMeasureCache() }
 
     Column(
         Modifier
@@ -1770,7 +2084,12 @@ private fun MdTable(
                         widths = fitted
                         heights = updatedHeights
                     }
-                } else if (!streaming && !availableChanged && prevWidths != null && prevHeights != null && prevWidths.size == cols && prevRowCount == rowCount) {
+                } else if (!streaming && !availableChanged && prevWidths != null && prevHeights != null && prevWidths.size == cols && prevRowCount == rowCount &&
+                    prevRows.size == visibleDataRowCount &&
+                    (0 until visibleDataRowCount).all { i -> prevRows[i] === table.rows[i] || prevRows[i] == table.rows[i] }
+                ) {
+                    // Reuse cached streaming column widths & row heights when streaming settles with identical rows.
+                    measureCache.measuredStreaming = false
                     widths = prevWidths
                     heights = prevHeights
                 } else {
@@ -1819,34 +2138,74 @@ private fun MdTable(
         if (shouldCollapse) {
             Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
             val chevronRotation = animateFloatAsState(
-                targetValue = if (expanded) 180f else 0f,
+                targetValue = if (isFullyExpanded) 180f else 0f,
                 animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
                 label = "table-collapse-chevron",
             )
+            val useBatchExpand = table.rows.size > TABLE_BATCH_EXPAND_THRESHOLD && hiddenRowCount > TABLE_BATCH_EXPAND_STEP
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 36.dp)
                     .background(c.s2.copy(alpha = 0.4f))
-                    .handPointer()
-                    .clickable(role = Role.Button) { expanded = !expanded }
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val toggleText = if (expanded) {
-                    tr("Collapse table", "收起表格")
-                } else {
-                    tr("Show $hiddenRowCount more rows", "展开剩余 $hiddenRowCount 行")
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .handPointer()
+                        .clickable(role = Role.Button) {
+                            visibleRowLimit = when {
+                                isFullyExpanded -> TABLE_COLLAPSED_ROWS
+                                useBatchExpand -> visibleDataRowCount + TABLE_BATCH_EXPAND_STEP
+                                else -> Int.MAX_VALUE
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val toggleText = when {
+                        isFullyExpanded -> tr("Collapse table", "收起表格")
+                        useBatchExpand -> tr("Show $TABLE_BATCH_EXPAND_STEP more ($hiddenRowCount left)", "再展开 $TABLE_BATCH_EXPAND_STEP 行（剩余 $hiddenRowCount 行）")
+                        else -> tr("Show $hiddenRowCount more rows", "展开剩余 $hiddenRowCount 行")
+                    }
+                    Text(toggleText, style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.accent)
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = TfIcons.ChevronDown,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = chevronRotation.value },
+                        tint = c.accent,
+                    )
                 }
-                Text(toggleText, style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.accent)
-                Spacer(Modifier.width(4.dp))
-                Icon(
-                    imageVector = TfIcons.ChevronDown,
-                    contentDescription = null,
-                    modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = chevronRotation.value },
-                    tint = c.accent,
-                )
+                if (useBatchExpand) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = tr("Show all", "展开全部"),
+                        style = TrefoilType.meta.copy(fontSize = 12.sp),
+                        color = c.muted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .handPointer()
+                            .clickable(role = Role.Button) { visibleRowLimit = Int.MAX_VALUE }
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+                if (isPartiallyOrFullyExpanded && !isFullyExpanded) {
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = tr("Collapse", "收起"),
+                        style = TrefoilType.meta.copy(fontSize = 12.sp),
+                        color = c.muted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .handPointer()
+                            .clickable(role = Role.Button) { visibleRowLimit = TABLE_COLLAPSED_ROWS }
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
             }
         }
     }

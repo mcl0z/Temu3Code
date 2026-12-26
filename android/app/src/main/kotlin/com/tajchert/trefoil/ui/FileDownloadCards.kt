@@ -39,6 +39,7 @@ import com.tajchert.trefoil.downloads.*
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.adaptive.zoomedWindowSizeDp
 import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
 import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 import com.tajchert.trefoil.ui.watch.LocalWatchEnv
@@ -375,6 +376,11 @@ internal class AssistantTurnArtifactMemo {
 
     private val messageCache = HashMap<String, CachedMessageEntry>()
     private val turnCache = HashMap<String, CachedTurnEntry>()
+    private var lastMessages: List<ConversationMessage> = emptyList()
+    private var lastTrailingTurnWorking: Boolean = false
+    private var lastActiveRunId: String? = null
+    private var lastRuns: List<com.tajchert.trefoil.core.model.ConversationRun> = emptyList()
+    private var lastDrawsInline: Boolean = false
     private var lastResult: Map<String, List<RemoteFileReference>> = emptyMap()
 
     fun resolve(
@@ -385,9 +391,28 @@ internal class AssistantTurnArtifactMemo {
         drawsInline: Boolean,
     ): Map<String, List<RemoteFileReference>> {
         if (messages.isEmpty()) {
+            lastMessages = emptyList()
+            lastTrailingTurnWorking = trailingTurnWorking
+            lastActiveRunId = activeRunId
+            lastRuns = runs
+            lastDrawsInline = drawsInline
             if (lastResult.isNotEmpty()) lastResult = emptyMap()
             return lastResult
         }
+        if (drawsInline == lastDrawsInline &&
+            trailingTurnWorking == lastTrailingTurnWorking &&
+            activeRunId == lastActiveRunId &&
+            runs === lastRuns &&
+            (messages === lastMessages || isStreamingAssistantTailTextOnlyChange(lastMessages, messages))
+        ) {
+            lastMessages = messages
+            return lastResult
+        }
+        lastMessages = messages
+        lastTrailingTurnWorking = trailingTurnWorking
+        lastActiveRunId = activeRunId
+        lastRuns = runs
+        lastDrawsInline = drawsInline
         val runsById = if (runs.isEmpty()) emptyMap() else runs.associateBy { it.id }
         val groups = ArrayList<ArrayList<ConversationMessage>>()
         var current = ArrayList<ConversationMessage>()
@@ -723,7 +748,7 @@ internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardP
 
             val singleColumn = LocalWatchEnv.current.isWatchHardware ||
                 LocalWatchConversationChrome.current != null ||
-                platformScreenWidthDp() < 220
+                zoomedWindowSizeDp().width < 300.dp
             if (layout.tiles.isNotEmpty() || layout.images.isNotEmpty()) {
                 HorizontalDivider(color = hairLine)
                 Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1072,7 +1097,7 @@ internal fun FileTile(reference: RemoteFileReference, modifier: Modifier = Modif
             Row(verticalAlignment = Alignment.CenterVertically) {
                 FileTypeBadge(reference)
                 Spacer(Modifier.weight(1f))
-                FileQuickActions(reference, buttonSize = 30.dp)
+                FileQuickActions(reference, buttonSize = 36.dp)
             }
             Text(
                 completed?.displayName ?: reference.fileName,
@@ -1115,7 +1140,14 @@ private fun ArtifactTile(reference: RemoteFileReference, state: FileDownloadStat
     val colorSpec = tween<Color>(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate)
     val bg by animateColorAsState(targetBg, colorSpec, label = "artifact-tile-bg")
     val fg by animateColorAsState(targetFg, colorSpec, label = "artifact-tile-fg")
-    Box(Modifier.size(36.dp).background(bg, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
+    Box(
+        Modifier
+            .widthIn(min = 36.dp)
+            .heightIn(min = 36.dp)
+            .background(bg, RoundedCornerShape(10.dp))
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
         RollingNumericText(
             text = label,
             style = TrefoilType.mono.copy(fontSize = if (label.length > 3) 9.5.sp else 11.sp, fontWeight = FontWeight.Bold),

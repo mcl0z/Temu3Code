@@ -76,7 +76,7 @@ internal fun WatchQuotaRingIcon(
     val strokePx = remember(density) { with(density) { 2.dp.toPx() } }
     val ringStroke = remember(strokePx) { Stroke(width = strokePx, cap = StrokeCap.Round) }
     val targetSweep = (percent.coerceIn(0, 100) / 100f) * 360f
-    val sweep by animateFloatAsState(
+    val sweep = animateFloatAsState(
         targetValue = targetSweep,
         animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
         label = "watchQuotaRingSweep",
@@ -93,11 +93,12 @@ internal fun WatchQuotaRingIcon(
             size = arcSize,
             style = ringStroke,
         )
-        if (sweep > 0f) {
+        val sweepDeg = sweep.value
+        if (sweepDeg > 0f) {
             drawArc(
                 color = color,
                 startAngle = -90f,
-                sweepAngle = sweep,
+                sweepAngle = sweepDeg,
                 useCenter = false,
                 topLeft = Offset(inset, inset),
                 size = arcSize,
@@ -118,7 +119,7 @@ private fun WatchQuotaBar(
     val track = Tf.colors.s3
     val tickColor = Tf.colors.text.copy(alpha = 0.85f)
     val animationsOff = rememberAnimationsOff()
-    val animatedShare by animateFloatAsState(
+    val animatedShare = animateFloatAsState(
         targetValue = share.coerceIn(0f, 1f),
         animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
         label = "watchQuotaBarShare",
@@ -126,7 +127,7 @@ private fun WatchQuotaBar(
     Canvas(modifier.fillMaxWidth().height(height)) {
         val radius = CornerRadius(height.toPx() / 2f)
         drawRoundRect(track, cornerRadius = radius)
-        val clamped = animatedShare.coerceIn(0f, 1f)
+        val clamped = animatedShare.value.coerceIn(0f, 1f)
         if (clamped > 0f) {
             drawRoundRect(color, size = Size(size.width * clamped, size.height), cornerRadius = radius)
         }

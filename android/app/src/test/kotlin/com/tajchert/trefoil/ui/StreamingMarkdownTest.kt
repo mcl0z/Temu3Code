@@ -302,6 +302,61 @@ class StreamingMarkdownTest {
 
         compose.onNodeWithText("Second item extended").assertExists()
         compose.onNodeWithText("val x = 1").assertExists()
-        compose.onNodeWithText("shot.png").assertExists()
+        compose.onNodeWithText("Image: Shot").assertExists()
+    }
+
+    @Test fun enteringActiveLongStreamingThreadFromHomeDoesNotReplayAllParagraphsAndDrawsRoundedCodePills() {
+        val preExisting = """
+            First paragraph already generated while user was on Home with `zoomedWindowSizeDp` and `zoomedFold`.
+
+            Second paragraph also already generated before entering the conversation screen.
+
+            - First pre-existing item
+            - Second pre-existing item
+        """.trimIndent()
+        val textState = mutableStateOf(preExisting)
+        val streamingState = mutableStateOf(true)
+        var capturedAnnotated: AnnotatedString? = null
+
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            TrefoilTheme {
+                val sample = rememberInline("Check `zoomedWindowSizeDp` pill")
+                SideEffect { capturedAnnotated = sample }
+                Box(Modifier.width(380.dp)) {
+                    MarkdownContent(
+                        text = textState.value,
+                        modifier = Modifier.fillMaxWidth(),
+                        streaming = streamingState.value,
+                        streamingId = "ui-stream-mid-entry",
+                    )
+                }
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+
+        // Inline code must carry rounded pill annotation with transparent SpanStyle background (never sharp rect).
+        val annotated = capturedAnnotated!!
+        val pills = annotated.getStringAnnotations(INLINE_CODE_PILL_TAG, 0, annotated.length)
+        assertEquals(1, pills.size)
+        assertEquals("zoomedWindowSizeDp", annotated.text.substring(pills[0].start, pills[0].end))
+        assertTrue(
+            "Inline code SpanStyle background must be Transparent so drawInlineCodePills renders rounded corners",
+            annotated.spanStyles.none { it.item.background != androidx.compose.ui.graphics.Color.Transparent },
+        )
+
+        // All pre-existing paragraphs and list items are immediately mounted without resetting initialNodeCount to 0.
+        compose.onNodeWithText("Second paragraph also already generated before entering the conversation screen.").assertExists()
+        compose.onNodeWithText("First pre-existing item").assertExists()
+        compose.onNodeWithText("Second pre-existing item").assertExists()
+
+        // Appending new tail tokens continues streaming smoothly at the bottom item only.
+        compose.runOnUiThread {
+            textState.value = "$preExisting newly streamed tail"
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        }
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        compose.onNodeWithText("Second pre-existing item newly streamed tail").assertExists()
     }
 }

@@ -20,13 +20,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.PhotoCamera
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -150,11 +150,9 @@ internal fun ComposerAttachButton(
             tooltip = attachLabel,
         )
         if (cameraCapture != null) {
-            DropdownMenu(
+            TfDropdownMenu(
                 expanded = menuExpanded,
                 onDismissRequest = { setMenuExpanded(false) },
-                containerColor = c.sheet,
-                shape = RoundedCornerShape(16.dp),
             ) {
                 DropdownMenuItem(
                     text = { Text(tr("Take photo", "拍照")) },
@@ -512,15 +510,28 @@ private fun PendingAttachmentChip(
                     AttachmentChipTrailingState.Completed -> Box(Modifier.size(28.dp), contentAlignment = Alignment.Center) {
                         Icon(TfIcons.Check, tr("Uploaded", "已上传"), Modifier.size(14.dp), tint = c.green)
                     }
-                    AttachmentChipTrailingState.Idle -> TfIconButton(
-                        TfIcons.Close,
-                        tr("Remove ${item.spec.name}", "移除 ${item.spec.name}"),
-                        { onRemove(item.localId) },
-                        Modifier.size(30.dp),
-                        enabled = enabled,
-                        iconSize = 14.dp,
-                        tint = c.muted,
-                    )
+                    AttachmentChipTrailingState.Idle -> Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            // Independently consume taps in the 40dp remove zone so tapping near the close icon
+                            // never leaks into the parent chip's image-annotation click handler.
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = { if (enabled) onRemove(item.localId) },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TfIconButton(
+                            TfIcons.Close,
+                            tr("Remove ${item.spec.name}", "移除 ${item.spec.name}"),
+                            { onRemove(item.localId) },
+                            Modifier.size(40.dp),
+                            enabled = enabled,
+                            iconSize = 14.dp,
+                            tint = c.muted,
+                        )
+                    }
                 }
             }
         }

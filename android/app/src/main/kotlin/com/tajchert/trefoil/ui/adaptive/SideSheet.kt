@@ -21,6 +21,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -53,6 +54,7 @@ import com.tajchert.trefoil.ui.TfMotion
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.platformFullScreenDialogProperties
 import com.tajchert.trefoil.ui.rememberAnimationsOff
+import com.tajchert.trefoil.ui.tr
 import kotlinx.coroutines.launch
 
 /** Width of a modal side sheet on a flat window. */
@@ -95,6 +97,7 @@ internal fun TfModalSideSheet(onDismiss: () -> Unit, title: String, modifier: Mo
     val latestOnDismiss by rememberUpdatedState(onDismiss)
     val progress = remember { Animatable(if (animationsOff) 1f else 0f) }
     var dismissing by remember { mutableStateOf(false) }
+    var dismissToken by remember { mutableIntStateOf(0) }
     val exitSpring = remember { spring<Float>(dampingRatio = 0.94f, stiffness = 620f) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
@@ -109,20 +112,23 @@ internal fun TfModalSideSheet(onDismiss: () -> Unit, title: String, modifier: Mo
     fun dismissAnimated() {
         if (dismissing) return
         dismissing = true
+        val token = ++dismissToken
         if (animationsOff) {
             try {
                 latestOnDismiss()
             } finally {
-                dismissing = false
+                if (token == dismissToken) dismissing = false
             }
             return
         }
         scope.launch {
             try {
                 progress.animateTo(0f, exitSpring)
-                latestOnDismiss()
+                if (token == dismissToken) {
+                    latestOnDismiss()
+                }
             } finally {
-                dismissing = false
+                if (token == dismissToken) dismissing = false
             }
         }
     }
@@ -164,7 +170,7 @@ internal fun TfModalSideSheet(onDismiss: () -> Unit, title: String, modifier: Mo
                     content()
                     // TfIconButton hands its modifier to the button inside its tooltip box, so the alignment goes on a wrapper.
                     Box(Modifier.align(Alignment.TopEnd).padding(top = 4.dp, end = 4.dp)) {
-                        TfIconButton(icon = TfIcons.Close, label = "Close", onClick = ::dismissAnimated, modifier = Modifier.size(48.dp).focusRequester(focus))
+                        TfIconButton(icon = TfIcons.Close, label = tr("Close", "关闭"), onClick = ::dismissAnimated, modifier = Modifier.size(48.dp).focusRequester(focus))
                     }
                 }
             }

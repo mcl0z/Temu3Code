@@ -212,88 +212,100 @@ internal fun SentMessageReveal(
     onProgressChanged: ((Float) -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
-    if (style == null || reducedMotion) {
-        if (style != null && onRevealed != null) {
-            SideEffect { onRevealed() }
-        }
-        content()
-        return
-    }
     val latestOnRevealed by rememberUpdatedState(onRevealed)
     val latestOnProgress by rememberUpdatedState(onProgressChanged)
-    val density = LocalDensity.current
-    val userOffsetY = with(density) { USER_SEND_OFFSET_Y_DP.toPx() }
-    val userOffsetX = with(density) { USER_SEND_OFFSET_X_DP.toPx() }
-    val replyOffsetY = with(density) { ASSISTANT_REPLY_OFFSET_Y_DP.toPx() }
+    val activeStyle = if (reducedMotion) null else style
 
-    val startProgress = initialProgress.coerceIn(0f, 1f)
-    val startReplyAlpha = if (startProgress > 0f) (0.35f + 0.65f * startProgress).coerceAtMost(1f) else 0f
-    val progress = remember { Animatable(startProgress) }
-    val replyAlpha = remember { Animatable(startReplyAlpha) }
-    DisposableEffect(Unit) {
-        onDispose { latestOnRevealed?.invoke() }
-    }
-    LaunchedEffect(Unit) {
-        try {
-            when (style) {
-                MessageEntranceStyle.UserSend -> {
-                    progress.animateTo(
-                        targetValue = 1f,
-                        animationSpec = spring(dampingRatio = 0.94f, stiffness = 290f),
-                    ) {
-                        latestOnProgress?.invoke(value)
+    val layerModifier = if (activeStyle == null) {
+        if (style != null && onRevealed != null) {
+            SideEffect { latestOnRevealed?.invoke() }
+        }
+        Modifier
+    } else {
+        val density = LocalDensity.current
+        val userOffsetY = with(density) { USER_SEND_OFFSET_Y_DP.toPx() }
+        val userOffsetX = with(density) { USER_SEND_OFFSET_X_DP.toPx() }
+        val replyOffsetY = with(density) { ASSISTANT_REPLY_OFFSET_Y_DP.toPx() }
+
+        val startProgress = initialProgress.coerceIn(0f, 1f)
+        val startReplyAlpha = if (startProgress > 0f) (0.35f + 0.65f * startProgress).coerceAtMost(1f) else 0f
+        val progress = remember(activeStyle) { Animatable(startProgress) }
+        val replyAlpha = remember(activeStyle) { Animatable(startReplyAlpha) }
+        var settled by remember(activeStyle) { mutableStateOf(false) }
+
+        DisposableEffect(activeStyle) {
+            onDispose { latestOnRevealed?.invoke() }
+        }
+        LaunchedEffect(activeStyle) {
+            try {
+                when (activeStyle) {
+                    MessageEntranceStyle.UserSend -> {
+                        progress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(dampingRatio = 0.94f, stiffness = 290f),
+                        ) {
+                            latestOnProgress?.invoke(value)
+                        }
                     }
-                }
-                MessageEntranceStyle.AssistantReply -> {
-                    coroutineScope {
-                        launch {
-                            progress.animateTo(
-                                targetValue = 1f,
-                                animationSpec = TfMotion.RevealSpring,
-                            ) {
-                                latestOnProgress?.invoke(value)
+                    MessageEntranceStyle.AssistantReply -> {
+                        coroutineScope {
+                            launch {
+                                progress.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = TfMotion.RevealSpring,
+                                ) {
+                                    latestOnProgress?.invoke(value)
+                                }
+                            }
+                            launch {
+                                val fadeMs = ((1f - startReplyAlpha) * ASSISTANT_REPLY_DURATION_MS).toInt().coerceAtLeast(60)
+                                replyAlpha.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = tween(fadeMs, easing = ComposerEmphasizedDecelerate),
+                                )
                             }
                         }
-                        launch {
-                            val fadeMs = ((1f - startReplyAlpha) * ASSISTANT_REPLY_DURATION_MS).toInt().coerceAtLeast(60)
-                            replyAlpha.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(fadeMs, easing = ComposerEmphasizedDecelerate),
-                            )
-                        }
+                    }
+                }
+            } finally {
+                settled = true
+                latestOnProgress?.invoke(1f)
+                latestOnRevealed?.invoke()
+            }
+        }
+
+        if (settled) {
+            Modifier
+        } else {
+            Modifier.graphicsLayer {
+                val p = progress.value.coerceIn(0f, 1f)
+                when (activeStyle) {
+                    MessageEntranceStyle.UserSend -> {
+                        // 1.5-power vertical lead lifts the bubble cleanly above the composer line without
+                        // snapping 80% of the distance on frame 1, while horizontal travel glides rightward.
+                        val inv = 1f - p
+                        val py = 1f - inv * kotlin.math.sqrt(inv)
+                        translationY = (1f - py) * userOffsetY
+                        translationX = inv * userOffsetX
+                        val s = USER_SEND_START_SCALE + (1f - USER_SEND_START_SCALE) * py
+                        scaleX = s
+                        scaleY = s
+                        transformOrigin = TransformOrigin(0.30f + 0.65f * p, 1f)
+                        this.alpha = (USER_SEND_START_ALPHA + (1f - USER_SEND_START_ALPHA) * py).coerceIn(0f, 1f)
+                    }
+                    MessageEntranceStyle.AssistantReply -> {
+                        // Calm, zero-scale-distortion micro-lift aligned with Claude/Streamdown prose appearance.
+                        translationY = (1f - p) * replyOffsetY
+                        this.alpha = replyAlpha.value
                     }
                 }
             }
-        } finally {
-            latestOnProgress?.invoke(1f)
-            latestOnRevealed?.invoke()
         }
     }
-    Box(
-        Modifier.graphicsLayer {
-            val p = progress.value.coerceIn(0f, 1f)
-            when (style) {
-                MessageEntranceStyle.UserSend -> {
-                    // 1.5-power vertical lead lifts the bubble cleanly above the composer line without
-                    // snapping 80% of the distance on frame 1, while horizontal travel glides rightward.
-                    val inv = 1f - p
-                    val py = 1f - inv * kotlin.math.sqrt(inv)
-                    translationY = (1f - py) * userOffsetY
-                    translationX = inv * userOffsetX
-                    val s = USER_SEND_START_SCALE + (1f - USER_SEND_START_SCALE) * py
-                    scaleX = s
-                    scaleY = s
-                    transformOrigin = TransformOrigin(0.30f + 0.65f * p, 1f)
-                    this.alpha = (USER_SEND_START_ALPHA + (1f - USER_SEND_START_ALPHA) * py).coerceIn(0f, 1f)
-                }
-                MessageEntranceStyle.AssistantReply -> {
-                    // Calm, zero-scale-distortion micro-lift aligned with Claude/Streamdown prose appearance.
-                    translationY = (1f - p) * replyOffsetY
-                    this.alpha = replyAlpha.value
-                }
-            }
-        }
-    ) {
+
+    // Keep an invariant single-Box tree regardless of style/settled transitions so finishing the
+    // entrance reveal never unmounts or remounts the streaming message subtree.
+    Box(modifier = layerModifier) {
         content()
     }
 }

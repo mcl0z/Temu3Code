@@ -14,16 +14,25 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -43,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
@@ -397,22 +407,56 @@ fun TfChip(
     val animationsOff = rememberAnimationsOff()
     val targetContainer = if (selected && drawSelectedContainer) c.text else Color.Transparent
     val targetContent = if (selected) c.bg else c.text
-    val containerColor = if (animationsOff || !drawSelectedContainer) targetContainer else animateColorAsState(
-        targetValue = targetContainer,
-        animationSpec = tween(140),
-        label = "chipContainer",
-    ).value
-    val contentColor = if (animationsOff) targetContent else animateColorAsState(
-        targetValue = targetContent,
-        animationSpec = tween(140),
-        label = "chipContent",
-    ).value
-    Surface(onClick = onClick, enabled = enabled, shape = ChipShape,
-        color = containerColor, contentColor = contentColor,
+    var hadTransition by remember { mutableStateOf(false) }
+    var lastSelected by remember { mutableStateOf(selected) }
+    if (lastSelected != selected) {
+        lastSelected = selected
+        hadTransition = true
+    }
+    val containerColorState = if (animationsOff || !drawSelectedContainer || !hadTransition) {
+        null
+    } else {
+        animateColorAsState(
+            targetValue = targetContainer,
+            animationSpec = tween(140),
+            label = "chipContainer",
+        )
+    }
+    val contentColor = if (animationsOff || !hadTransition) {
+        targetContent
+    } else {
+        animateColorAsState(
+            targetValue = targetContent,
+            animationSpec = tween(140),
+            label = "chipContent",
+        ).value
+    }
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = ChipShape,
+        color = Color.Transparent,
+        contentColor = contentColor,
         border = if (selected) null else BorderStroke(1.dp, c.line),
-        modifier = modifier.tactileSpringPress(enabled = enabled, pressedScale = 0.94f).focusRing(ChipShape).handPointer(enabled).semantics { this.selected = selected; role = Role.Tab }) {
-        Row(Modifier.heightIn(min = 36.dp).padding(horizontal = if (dense) 10.dp else 14.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (dense) 5.dp else 8.dp)) {
+        modifier = modifier
+            .tactileSpringPress(enabled = enabled, pressedScale = 0.94f)
+            .focusRing(ChipShape)
+            .handPointer(enabled)
+            .semantics { this.selected = selected; role = Role.Tab },
+    ) {
+        Row(
+            Modifier
+                .drawBehind {
+                    val fill = containerColorState?.value ?: targetContainer
+                    if (fill.alpha > 0f) {
+                        drawRoundRect(color = fill, cornerRadius = CornerRadius(size.height / 2f, size.height / 2f))
+                    }
+                }
+                .heightIn(min = 36.dp)
+                .padding(horizontal = if (dense) 10.dp else 14.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (dense) 5.dp else 8.dp),
+        ) {
             leading?.invoke()
             Text(label, color = contentColor, fontFamily = TrefoilType.uiFontFamily, fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1)
             if (count != null) RollingNumberText(
@@ -425,7 +469,7 @@ fun TfChip(
     }
 }
 
-/** Composer pill (model, access, branch): 32dp, filled s2. */
+/** Composer pill (model, access, branch): min 32dp, filled s2, grows gracefully with large fontScale. */
 @Composable
 fun TfPill(
     label: String,
@@ -440,23 +484,55 @@ fun TfPill(
     val c = Tf.colors
     Surface(onClick = onClick, enabled = enabled, shape = PillShape, color = c.s2, contentColor = c.text,
         modifier = modifier.tactileSpringPress(enabled = enabled, pressedScale = 0.94f).then(if (contentDescription != null) Modifier.semantics { this.contentDescription = contentDescription } else Modifier)) {
-        Row(Modifier.height(32.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.heightIn(min = 32.dp).padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             if (leading != null) leading() else if (icon != null) Icon(icon, null, Modifier.size(14.dp))
             Text(label, style = if (mono) TrefoilType.mono else TrefoilType.meta.copy(color = c.text), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
-/** Icon-only [TfPill]; [contentDescription] names the current value. */
+/** Icon-only [TfPill]; [contentDescription] names the current value. Suppresses M3 48dp horizontal inflation so narrow composer bars never clip the send button. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TfIconPill(icon: ImageVector, onClick: () -> Unit, contentDescription: String, modifier: Modifier = Modifier, enabled: Boolean = true) {
     val c = Tf.colors
-    com.tajchert.trefoil.ui.adaptive.TfTooltip(contentDescription) {
-        Surface(onClick = onClick, enabled = enabled, shape = PillShape, color = c.s2, contentColor = c.text,
-            modifier = modifier.tactileSpringPress(enabled = enabled, pressedScale = 0.93f).focusRing(PillShape).handPointer(enabled).semantics { this.contentDescription = contentDescription }) {
-            Box(Modifier.size(40.dp, 32.dp), contentAlignment = Alignment.Center) { Icon(icon, null, Modifier.size(16.dp)) }
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+        com.tajchert.trefoil.ui.adaptive.TfTooltip(contentDescription) {
+            Surface(onClick = onClick, enabled = enabled, shape = PillShape, color = c.s2, contentColor = c.text,
+                modifier = modifier.tactileSpringPress(enabled = enabled, pressedScale = 0.93f).focusRing(PillShape).handPointer(enabled).semantics { this.contentDescription = contentDescription }) {
+                Box(Modifier.sizeIn(minWidth = 38.dp, minHeight = 32.dp).padding(horizontal = 10.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
+                    Icon(icon, null, Modifier.size(16.dp))
+                }
+            }
         }
     }
+}
+
+/**
+ * Backdrop-safe dropdown menu: defaults to [TrefoilColors.sheet] with a subtle hairline border so custom
+ * frosted-glass wallpapers never bleed illegible text through the popup container.
+ */
+@Composable
+fun TfDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    offset: DpOffset = DpOffset(0.dp, 0.dp),
+    shape: RoundedCornerShape = RoundedCornerShape(16.dp),
+    containerColor: Color = Tf.colors.sheet,
+    border: BorderStroke? = BorderStroke(1.dp, Tf.colors.line),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        offset = offset,
+        shape = shape,
+        containerColor = containerColor,
+        border = border,
+        content = content,
+    )
 }
 
 /** Uppercase section label (NEEDS YOU, WORKING, SAVED…) with an optional leading dot. */

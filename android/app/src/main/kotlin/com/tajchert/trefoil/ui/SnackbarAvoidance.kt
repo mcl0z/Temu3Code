@@ -39,9 +39,22 @@ internal fun snackbarLift(own: Rect?, snackbar: Rect?, gap: Float): Float {
 @Composable
 internal fun Modifier.avoidSnackbar(gap: Dp = 8.dp): Modifier {
     val snackbar by LocalSnackbarBounds.current
+    val animationsOff = rememberAnimationsOff()
     var own by remember { mutableStateOf<Rect?>(null) }
     val gapPx = with(LocalDensity.current) { gap.toPx() }
-    val lift by animateFloatAsState(snackbarLift(own, snackbar, gapPx), tween(250, easing = FastOutSlowInEasing), label = "snackbarLift")
+    val targetLift = snackbarLift(own, snackbar, gapPx)
+    val liftState = if (animationsOff) {
+        null
+    } else {
+        animateFloatAsState(
+            targetValue = targetLift,
+            animationSpec = tween(250, easing = FastOutSlowInEasing),
+            label = "snackbarLift",
+        )
+    }
     // Measured before the offset, so the lift never feeds back into the bounds it is computed from.
-    return onGloballyPositioned { own = it.boundsInRoot() }.offset { IntOffset(0, -lift.roundToInt()) }
+    // Reading liftState.value inside offset avoids recomposing the host on every animation frame.
+    return onGloballyPositioned { own = it.boundsInRoot() }.offset {
+        IntOffset(0, -(liftState?.value ?: targetLift).roundToInt())
+    }
 }

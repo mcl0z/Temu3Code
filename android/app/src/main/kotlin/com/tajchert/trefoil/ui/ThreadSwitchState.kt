@@ -403,6 +403,65 @@ internal fun timelineContentType(entry: ConversationEntry): Int = when (entry) {
 }
 
 /**
+ * O(1) three-point reference guard for streaming tail-only list updates:
+ * returns true when [prev] and [next] have identical non-zero sizes and share exact object identity (`===`)
+ * at the first, middle, and second-to-last elements (skipping only the trailing element).
+ */
+internal fun <T> isSameListPrefixByThreePointSample(prev: List<T>, next: List<T>): Boolean {
+    val size = next.size
+    if (size == 0 || prev.size != size) return false
+    if (size == 1) return true
+    val prefixLast = size - 2
+    if (prev[0] !== next[0]) return false
+    if (prefixLast > 0 && prev[prefixLast] !== next[prefixLast]) return false
+    val mid = prefixLast / 2
+    if (mid > 0 && mid < prefixLast && prev[mid] !== next[mid]) return false
+    return true
+}
+
+/**
+ * O(1) guard returning true when [prev] and [next] share the same prefix (3-point identity sample)
+ * and only the trailing streaming assistant message's body/text updated while its structural identity stayed identical.
+ */
+internal fun isStreamingAssistantTailTextOnlyChange(
+    prev: List<ConversationMessage>,
+    next: List<ConversationMessage>,
+): Boolean {
+    if (!isSameListPrefixByThreePointSample(prev, next)) return false
+    val prevLast = prev.last()
+    val nextLast = next.last()
+    if (prevLast === nextLast) return false
+    return prevLast.id == nextLast.id &&
+        prevLast.role == "assistant" &&
+        nextLast.role == "assistant" &&
+        prevLast.streaming &&
+        nextLast.streaming &&
+        prevLast.runId == nextLast.runId &&
+        prevLast.ordinal == nextLast.ordinal
+}
+
+/**
+ * O(1) guard returning true when [prev] and [next] share the same prefix (3-point identity sample)
+ * and only the trailing streaming assistant [ConversationEntry.Message] updated in place.
+ */
+internal fun isStreamingAssistantEntryTailOnlyChange(
+    prev: List<ConversationEntry>,
+    next: List<ConversationEntry>,
+): Boolean {
+    if (!isSameListPrefixByThreePointSample(prev, next)) return false
+    val prevLast = prev.last() as? ConversationEntry.Message ?: return false
+    val nextLast = next.last() as? ConversationEntry.Message ?: return false
+    if (prevLast === nextLast) return false
+    return prevLast.message.id == nextLast.message.id &&
+        prevLast.message.role == "assistant" &&
+        nextLast.message.role == "assistant" &&
+        prevLast.message.streaming &&
+        nextLast.message.streaming &&
+        prevLast.message.runId == nextLast.message.runId &&
+        prevLast.message.ordinal == nextLast.message.ordinal
+}
+
+/**
  * Ids of the top-level message rows that show their metadata: a user message ending a run of user messages, and the last
  * settled assistant message of a run that is not the active one.
  */

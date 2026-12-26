@@ -132,7 +132,7 @@ fun TunnelBrowserScreen(
         copied = true
     }
 
-    Column(modifier.fillMaxSize().background(c.bg)) {
+    Column(modifier.fillMaxSize().background(c.screenBg)) {
         if (singleToolbar) {
             Row(
                 Modifier.fillMaxWidth().height(if (compactHeight) 48.dp else 52.dp).padding(horizontal = 4.dp),

@@ -120,7 +120,7 @@ internal fun ThreadActionsDropdown(
         val configured = writable && state.threadActionsConfigured
         fun close() = onExpandedChange(false)
         fun act(action: ThreadAction, value: String? = null) { close(); onAction(target, action, value) }
-        DropdownMenu(expanded, { close() }, offset = offset) {
+        TfDropdownMenu(expanded, { close() }, offset = offset) {
             if (leadingItems != null) { leadingItems { close() }; HorizontalDivider() }
             if (onOpenAgents != null) {
                 DropdownMenuItem(text = { Text(tr("Agents", "代理")) }, leadingIcon = { Icon(TfIcons.Agents, null, Modifier.size(18.dp)) }, onClick = { close(); onOpenAgents() })

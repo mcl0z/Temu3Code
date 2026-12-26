@@ -7,10 +7,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -49,18 +52,21 @@ internal fun QueuedMessageEditDialog(
     ) {
         Surface(
             modifier = Modifier
-                .padding(horizontal = 24.dp)
+                .imePadding()
+                .padding(horizontal = 24.dp, vertical = 16.dp)
                 .widthIn(max = 480.dp)
                 .fillMaxWidth()
                 .testTag("queued-edit-dialog"),
             shape = RoundedCornerShape(24.dp),
-            color = c.s1,
+            color = c.sheet,
             contentColor = c.text,
             border = BorderStroke(1.dp, c.line),
             shadowElevation = 6.dp,
         ) {
             Column(
-                modifier = Modifier.padding(20.dp),
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 Text(

@@ -24,12 +24,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -504,7 +506,7 @@ private fun AskQuestionHeaderRow(
     onToggleCollapse: () -> Unit,
 ) {
     val c = Tf.colors
-    val chevronRotation by animateFloatAsState(
+    val chevronRotation = animateFloatAsState(
         targetValue = if (collapsed) 180f else 0f,
         animationSpec = tween(160),
         label = "chevron-rotation",
@@ -567,7 +569,7 @@ private fun AskQuestionHeaderRow(
         }
         Box(
             modifier = Modifier
-                .size(28.dp)
+                .size(36.dp)
                 .clip(RoundedCornerShape(8.dp)),
             contentAlignment = Alignment.Center,
         ) {
@@ -577,7 +579,7 @@ private fun AskQuestionHeaderRow(
                 tint = c.muted,
                 modifier = Modifier
                     .size(16.dp)
-                    .graphicsLayer { rotationZ = chevronRotation },
+                    .graphicsLayer { rotationZ = chevronRotation.value },
             )
         }
     }
@@ -599,10 +601,10 @@ private fun QuestionStepperBar(
         questions.forEachIndexed { idx, q ->
             val active = idx == activeIndex
             val answered = isAnswered(q)
-            val barColor by animateColorAsState(
+            val barColor = animateColorAsState(
                 targetValue = when {
                     active -> c.accent
-                    answered -> c.accent.copy(alpha = 0.45f)
+                    answered -> c.accent.copy(alpha = 0.50f)
                     else -> c.s3
                 },
                 animationSpec = tween(160),
@@ -611,7 +613,7 @@ private fun QuestionStepperBar(
             Box(
                 modifier = Modifier
                     .weight(if (active) 1.35f else 1f)
-                    .height(20.dp)
+                    .heightIn(min = 28.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .clickable { onSelectStep(idx) }
                     .handPointer()
@@ -623,7 +625,7 @@ private fun QuestionStepperBar(
                         .fillMaxWidth()
                         .height(4.dp)
                         .clip(CircleShape)
-                        .background(barColor),
+                        .drawBehind { drawRect(barColor.value) },
                 )
             }
         }
@@ -752,16 +754,12 @@ private fun AskQuestionOptionRow(
 ) {
     val c = Tf.colors
     val rowBg by animateColorAsState(
-        targetValue = if (selected) {
-            c.accentSoft.copy(alpha = if (c.isDark) 0.72f else 0.85f)
-        } else {
-            c.s2.copy(alpha = if (c.isDark) 0.50f else 0.65f)
-        },
+        targetValue = if (selected) c.accentSoft else c.s2,
         animationSpec = tween(140),
         label = "option-bg",
     )
     val rowBorderColor by animateColorAsState(
-        targetValue = if (selected) c.accent.copy(alpha = 0.78f) else c.line,
+        targetValue = if (selected) c.accent else c.line,
         animationSpec = tween(140),
         label = "option-border",
     )
@@ -846,16 +844,12 @@ private fun AskQuestionCustomOptionRow(
 ) {
     val c = Tf.colors
     val rowBg by animateColorAsState(
-        targetValue = if (selected) {
-            c.accentSoft.copy(alpha = if (c.isDark) 0.72f else 0.85f)
-        } else {
-            c.s2.copy(alpha = if (c.isDark) 0.50f else 0.65f)
-        },
+        targetValue = if (selected) c.accentSoft else c.s2,
         animationSpec = tween(140),
         label = "custom-bg",
     )
     val rowBorderColor by animateColorAsState(
-        targetValue = if (selected) c.accent.copy(alpha = 0.78f) else c.line,
+        targetValue = if (selected) c.accent else c.line,
         animationSpec = tween(140),
         label = "custom-border",
     )
@@ -972,7 +966,7 @@ private fun CustomAnswerInputBox(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 42.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(c.bg.copy(alpha = if (c.isDark) 0.65f else 0.92f))
+            .background(if (c.hasBackdrop) c.s1 else c.bg)
             .border(1.dp, fieldBorderColor, RoundedCornerShape(10.dp))
             .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1012,7 +1006,8 @@ private fun CustomAnswerInputBox(
             val clearDesc = tr("Clear", "清空")
             Box(
                 modifier = Modifier
-                    .size(26.dp)
+                    .minimumInteractiveComponentSize()
+                    .size(32.dp)
                     .clip(CircleShape)
                     .background(c.s2)
                     .clickable(onClick = onClear)

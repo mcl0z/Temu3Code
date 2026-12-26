@@ -86,6 +86,19 @@ internal enum class MachineStatus(val label: String) {
     NeedsAttention("Needs attention"), Unknown("Not checked");
     /** Amber spinner instead of a dot while work is in flight. */
     val inProgress: Boolean get() = this == Connecting || this == Checking
+    /** Localized label matching the active UI language while preserving [label] for callers/tests. */
+    fun localizedLabel(): String = when (this) {
+        Online -> l10n("Connected", "已连接")
+        Connecting -> l10n("Connecting", "连接中")
+        Offline -> l10n("Offline", "离线")
+        Failed -> l10n("Connection error", "连接错误")
+        Reachable -> l10n("Online", "在线")
+        Checking -> l10n("Checking", "检查中")
+        Unreachable -> l10n("Unreachable", "不可达")
+        AuthFailed -> l10n("Sign-in rejected", "登录被拒绝")
+        NeedsAttention -> l10n("Needs attention", "需要注意")
+        Unknown -> l10n("Not checked", "未检查")
+    }
 }
 
 internal fun machineStatus(
@@ -188,7 +201,7 @@ private fun ShellMenuButtonImpl(
     var open by remember { mutableStateOf(false) }
     Box {
         TfIconButton(TfIcons.More, tr("More", "更多"), { open = true }, Modifier.size(buttonSize), iconSize = 22.dp, tint = tint, tooltip = tr("App menu", "应用菜单"))
-        DropdownMenu(open, { open = false }) {
+        TfDropdownMenu(open, { open = false }) {
             if (onSelectThreads != null) {
                 DropdownMenuItem(
                     text = { Text(selectLabel) },
@@ -215,6 +228,24 @@ internal fun ColumnScope.ShellMenuItems(busy: Boolean, actions: ShellActions, cl
 
 @Composable
 private fun ColumnScope.ShellMenuItemsImpl(state: ClientState?, busy: Boolean, actions: ShellActions, close: () -> Unit) {
+    val appUpdate = LocalAppUpdateUi.current
+    if (appUpdate != null && appUpdate.state.hasAppUpdate) {
+        val latestTag = appUpdate.state.latestRelease?.tagName.orEmpty()
+        DropdownMenuItem(
+            text = {
+                Text(
+                    tr("Update available ($latestTag)", "发现新版本 ($latestTag)"),
+                    color = Tf.colors.blue,
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
+            },
+            leadingIcon = { Icon(TfIcons.Refresh, null, Modifier.size(20.dp), tint = Tf.colors.blue) },
+            onClick = { close(); appUpdate.onOpenModal() },
+        )
+        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+    }
     if (actions.onInbox != null) DropdownMenuItem(text = { Text(tr("Inbox", "收件箱")) },
         leadingIcon = { Icon(TfIcons.Inbox, null, Modifier.size(20.dp)) },
         trailingIcon = if (actions.inboxNeedsYou > 0) ({ Text(actions.inboxNeedsYou.toString(), style = TrefoilType.meta, color = Tf.colors.amber) }) else null,
@@ -231,6 +262,11 @@ private fun ColumnScope.ShellMenuItemsImpl(state: ClientState?, busy: Boolean, a
         leadingIcon = { Icon(TfIcons.Gauge, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onUsage.invoke() })
     if (actions.onSettings != null) DropdownMenuItem(text = { Text(tr("Settings", "设置")) },
         leadingIcon = { Icon(TfIcons.Settings, null, Modifier.size(20.dp)) }, onClick = { close(); actions.onSettings.invoke() })
+    if (appUpdate != null && !appUpdate.state.hasAppUpdate) DropdownMenuItem(
+        text = { Text(tr("Release notes & updates", "更新与版本公告")) },
+        leadingIcon = { Icon(TfIcons.Refresh, null, Modifier.size(20.dp)) },
+        onClick = { close(); appUpdate.onOpenHistory() },
+    )
     DropdownMenuItem(text = { Text(tr("Machines", "设备列表")) }, leadingIcon = { Icon(TfIcons.Desktop, null, Modifier.size(20.dp)) },
         onClick = { close(); actions.onMachines() })
     DropdownMenuItem(text = { Text(tr("Connect machine", "连接新设备")) }, enabled = !busy, leadingIcon = { Icon(TfIcons.Plus, null, Modifier.size(20.dp)) },

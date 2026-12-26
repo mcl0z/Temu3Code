@@ -108,7 +108,7 @@ import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.usesDialog
-import com.tajchert.trefoil.ui.adaptive.windowSizeDp
+import com.tajchert.trefoil.ui.adaptive.zoomedWindowSizeDp
 
 // ---------- Presentation helpers (pure, unit-tested) ----------
 
@@ -237,13 +237,14 @@ internal fun ModelPickerSheet(
     runtimeMode: RuntimeMode? = null, onSetRuntimeMode: ((RuntimeMode) -> Unit)? = null,
 ) {
     val c = Tf.colors
-    val window = windowSizeDp()
-    val usePopover = usesDialog(window.width.value)
+    val window = zoomedWindowSizeDp()
+    val usePopover = usesDialog(window.width.value) && window.width >= 520.dp
     val animationsOff = rememberAnimationsOff()
     val scope = rememberCoroutineScope()
     val latestDismiss by rememberUpdatedState(dismiss)
     val progress = remember { Animatable(if (animationsOff) 1f else 0f) }
     var dismissing by remember { mutableStateOf(false) }
+    var dismissToken by remember { mutableIntStateOf(0) }
     val exitSpring = remember { spring<Float>(dampingRatio = 0.94f, stiffness = 620f) }
     LaunchedEffect(animationsOff) {
         if (dismissing) return@LaunchedEffect
@@ -257,13 +258,24 @@ internal fun ModelPickerSheet(
     fun dismissAnimated() {
         if (dismissing) return
         dismissing = true
+        val token = ++dismissToken
         if (animationsOff) {
-            latestDismiss()
+            try {
+                latestDismiss()
+            } finally {
+                if (token == dismissToken) dismissing = false
+            }
             return
         }
         scope.launch {
-            progress.animateTo(0f, exitSpring)
-            latestDismiss()
+            try {
+                progress.animateTo(0f, exitSpring)
+                if (token == dismissToken) {
+                    latestDismiss()
+                }
+            } finally {
+                if (token == dismissToken) dismissing = false
+            }
         }
     }
 
@@ -287,7 +299,7 @@ internal fun ModelPickerSheet(
             else -> 356.dp
         }
         val maxW = minOf(desiredWidth, (window.width - 24.dp).coerceAtLeast(300.dp))
-        val maxH = minOf(472.dp, (window.height * 0.74f).coerceAtLeast(300.dp))
+        val maxH = minOf(472.dp, (window.height * 0.74f).coerceAtLeast(280.dp))
         val shape = RoundedCornerShape(16.dp)
         val shiftPx = with(density) { 10.dp.toPx() }
         Popup(
@@ -489,6 +501,7 @@ internal class PickerUi(
 @Composable
 private fun PhonePickerBody(ui: PickerUi, closeSheet: () -> Unit, loading: Boolean, modifier: Modifier, onRail: (String) -> Unit) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     val panelBg = if (c.hasBackdrop) c.sheet else if (c.isDark) c.s1 else c.sheet
     val railBg = if (c.hasBackdrop) c.sheet else c.bg
     Column(
@@ -499,7 +512,12 @@ private fun PhonePickerBody(ui: PickerUi, closeSheet: () -> Unit, loading: Boole
             .imePadding(),
     ) {
         PhonePickerTopSearchBar(ui, closeSheet, loading)
-        Crossfade(loading && ui.models.isEmpty(), Modifier.weight(1f).fillMaxWidth(), label = "modelPickerBody") { skeleton ->
+        Crossfade(
+            targetState = loading && ui.models.isEmpty(),
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            animationSpec = tween(if (animationsOff) 0 else 180),
+            label = "modelPickerBody",
+        ) { skeleton ->
             when {
                 skeleton -> PhonePickerSkeleton()
                 ui.models.isEmpty() -> Box(Modifier.fillMaxSize().navigationBarsPadding(), contentAlignment = Alignment.Center) {
@@ -797,7 +815,12 @@ private fun PhoneOptionsCard(ui: PickerUi) {
                     val choices = reasoning.selectableChoices
                     val currentChoice = reasoningChoice(highlighted, ui.values, ui.threadSelection)
                     val reasoningTitle = if (reasoning.label.isBlank() || reasoning.label == "Reasoning") tr("Thinking", "思考") else reasoning.label
-                    val chevronRotState = animateFloatAsState(if (reasoningExpanded) 180f else 0f, tween(180), label = "phoneReasoningChevron")
+                    val animationsOff = rememberAnimationsOff()
+                    val chevronRotState = animateFloatAsState(
+                        targetValue = if (reasoningExpanded) 180f else 0f,
+                        animationSpec = tween(if (animationsOff) 0 else 180),
+                        label = "phoneReasoningChevron",
+                    )
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -832,8 +855,8 @@ private fun PhoneOptionsCard(ui: PickerUi) {
                     }
                     AnimatedVisibility(
                         visible = reasoningExpanded,
-                        enter = expandVertically(tween(180)) + fadeIn(tween(140)),
-                        exit = shrinkVertically(tween(160)) + fadeOut(tween(100)),
+                        enter = if (animationsOff) EnterTransition.None else expandVertically(tween(180)) + fadeIn(tween(140)),
+                        exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(160)) + fadeOut(tween(100)),
                     ) {
                         Column(
                             Modifier
@@ -909,7 +932,12 @@ private fun PhoneOptionsCard(ui: PickerUi) {
                     if (mode != null && onSetMode != null) {
                         if (itemCount > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = c.line.copy(alpha = 0.6f))
                         val allowedModes = remember(highlighted) { allowedRuntimeModes(highlighted) }
-                        val chevronRotState = animateFloatAsState(if (runtimeExpanded) 180f else 0f, tween(180), label = "phoneRuntimeChevron")
+                        val animationsOff = rememberAnimationsOff()
+                        val chevronRotState = animateFloatAsState(
+                            targetValue = if (runtimeExpanded) 180f else 0f,
+                            animationSpec = tween(if (animationsOff) 0 else 180),
+                            label = "phoneRuntimeChevron",
+                        )
                         Row(
                             Modifier
                                 .fillMaxWidth()
@@ -938,8 +966,8 @@ private fun PhoneOptionsCard(ui: PickerUi) {
                         }
                         AnimatedVisibility(
                             visible = runtimeExpanded,
-                            enter = expandVertically(tween(180)) + fadeIn(tween(140)),
-                            exit = shrinkVertically(tween(160)) + fadeOut(tween(100)),
+                            enter = if (animationsOff) EnterTransition.None else expandVertically(tween(180)) + fadeIn(tween(140)),
+                            exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(160)) + fadeOut(tween(100)),
                         ) {
                             Column(
                                 Modifier
@@ -1326,7 +1354,12 @@ private fun LazyListScope.familyItems(
                     compact = compact,
                     onClick = { pick(shown) },
                 )
-                AnimatedVisibility(multi && expanded, enter = expandVertically(tween(180)) + fadeIn(tween(140)), exit = shrinkVertically(tween(180)) + fadeOut(tween(100))) {
+                val animationsOff = rememberAnimationsOff()
+                AnimatedVisibility(
+                    visible = multi && expanded,
+                    enter = if (animationsOff) EnterTransition.None else expandVertically(tween(180)) + fadeIn(tween(140)),
+                    exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(180)) + fadeOut(tween(100)),
+                ) {
                     FlowRow(Modifier.padding(start = 34.dp, end = 12.dp, top = 2.dp, bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         family.versions.forEachIndexed { vi, v -> VersionChip(family, v, vi == 0 && selectedMember != null && selectedMember != family.latest, v.sameModelAs(selectedMember), enabled, star(v, v.label).starred) { pick(v) } }
                     }
@@ -1537,7 +1570,12 @@ private fun ModelRow(
 @Composable
 private fun VersionPill(pill: VersionPillSpec, selected: Boolean, enabled: Boolean) {
     val c = Tf.colors
-    val rotationState = animateFloatAsState(if (pill.expanded) 180f else 0f, tween(180), label = "versionChevron")
+    val animationsOff = rememberAnimationsOff()
+    val rotationState = animateFloatAsState(
+        targetValue = if (pill.expanded) 180f else 0f,
+        animationSpec = tween(if (animationsOff) 0 else 180),
+        label = "versionChevron",
+    )
     val expandedState = if (pill.expanded) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
     Box(
         Modifier.minimumInteractiveComponentSize().focusRing().handPointer().clickable(role = Role.Button, onClick = pill.toggle).semantics { contentDescription = pill.description; stateDescription = expandedState },

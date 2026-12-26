@@ -753,7 +753,8 @@ private fun CompactCopyButton(
     TfTooltip(label) {
         Box(
             modifier = Modifier
-                .size(26.dp)
+                .minimumInteractiveComponentSize()
+                .size(32.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .handPointer()
                 .clickable(role = Role.Button, onClick = onCopy),
@@ -1350,14 +1351,11 @@ private fun SearchDetailSection(
         }
         val looksLikeCodeSearch = remember(headParsed) { headParsed.take(5).any { it.location != null } }
         if (looksLikeCodeSearch) {
-            var expanded by remember(activity.id) { mutableStateOf(false) }
-            val shown = remember(lines, headParsed, expanded, limit) {
-                if (!expanded || lines.size <= limit) {
-                    headParsed
-                } else {
-                    headParsed + lines.drop(limit).map(::parseCodeSearchLine)
-                }
+            var visibleMatchLimit by remember(activity.id) { mutableIntStateOf(limit) }
+            val shown = remember(lines, visibleMatchLimit) {
+                lines.take(visibleMatchLimit).map(::parseCodeSearchLine)
             }
+            val remainingMatches = (lines.size - visibleMatchLimit).coerceAtLeast(0)
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -1414,7 +1412,36 @@ private fun SearchDetailSection(
                     }
                 }
                 if (lines.size > limit) {
-                    ExpandLinesToggle(expanded = expanded, totalLines = lines.size, onToggle = { expanded = !expanded })
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (remainingMatches > 0) {
+                            val step = minOf(150, remainingMatches)
+                            Text(
+                                text = tr("Show $step more ($remainingMatches left)", "再显示 $step 条（剩余 $remainingMatches 条）"),
+                                style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                                color = c.accent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .handPointer()
+                                    .clickable(role = Role.Button) { visibleMatchLimit += 150 }
+                                    .padding(vertical = 2.dp),
+                            )
+                        }
+                        if (visibleMatchLimit > limit) {
+                            Text(
+                                text = tr("Show less", "收起部分内容"),
+                                style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                                color = c.muted,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .handPointer()
+                                    .clickable(role = Role.Button) { visibleMatchLimit = limit }
+                                    .padding(vertical = 2.dp),
+                            )
+                        }
+                    }
                 }
             }
         } else {
@@ -1662,6 +1689,10 @@ private fun KvFieldList(
     }
 }
 
+private const val MONO_BOX_MAX_EXPANDED_LINES = 500
+private const val MONO_BOX_MAX_EXPANDED_BYTES = 48 * 1024
+private const val MONO_BOX_MAX_LINE_CHARS = 4096
+
 @Composable
 private fun CollapsibleMonoBox(
     text: String,
@@ -1673,12 +1704,38 @@ private fun CollapsibleMonoBox(
     trailingAction: (@Composable () -> Unit)? = null,
 ) {
     val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
     val lines = remember(text) { text.lines() }
-    var expanded by remember(stateKey) { mutableStateOf(false) }
-    val truncated = !expanded && lines.size > maxCollapsedLines
-    val shownText = remember(text, expanded, maxCollapsedLines) {
-        if (truncated) lines.take(maxCollapsedLines).joinToString("\n") else text
+    var visibleLines by remember(stateKey) { mutableIntStateOf(maxCollapsedLines) }
+    var maxBytes by remember(stateKey) { mutableIntStateOf(MONO_BOX_MAX_EXPANDED_BYTES) }
+    val expanded = visibleLines > maxCollapsedLines
+    val lineLimited = remember(lines, visibleLines, maxBytes) {
+        val sb = StringBuilder()
+        var count = 0
+        var truncatedLineCount = 0
+        var byteHit = false
+        val targetLines = minOf(lines.size, visibleLines)
+        for (i in 0 until targetLines) {
+            val rawLine = lines[i]
+            val line = if (rawLine.length > MONO_BOX_MAX_LINE_CHARS) {
+                truncatedLineCount++
+                rawLine.take(MONO_BOX_MAX_LINE_CHARS) + "…"
+            } else {
+                rawLine
+            }
+            if (sb.isNotEmpty()) sb.append('\n')
+            if (sb.length + line.length > maxBytes && count > 0) {
+                byteHit = true
+                break
+            }
+            sb.append(line)
+            count++
+        }
+        Triple(sb.toString(), count < lines.size || byteHit, truncatedLineCount)
     }
+    val shownText = lineLimited.first
+    val hasMore = lineLimited.second
+    val clippedLongLines = lineLimited.third
     val scrollBoxModifier = if (!ultraNarrow) {
         val maxHeight = if (expanded) 520.dp else 260.dp
         Modifier.fillMaxWidth().heightIn(max = maxHeight).verticalScroll(rememberScrollState())
@@ -1696,7 +1753,7 @@ private fun CollapsibleMonoBox(
             SelectionContainer {
                 Box(
                     scrollBoxModifier.then(
-                        if (trailingAction != null) Modifier.padding(end = 30.dp) else Modifier,
+                        if (trailingAction != null) Modifier.padding(end = 36.dp) else Modifier,
                     ),
                 ) {
                     Text(
@@ -1714,8 +1771,60 @@ private fun CollapsibleMonoBox(
                 }
             }
         }
-        if (lines.size > maxCollapsedLines) {
-            ExpandLinesToggle(expanded = expanded, totalLines = lines.size, onToggle = { expanded = !expanded })
+        if (hasMore || expanded || clippedLongLines > 0) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (hasMore) {
+                    val stepLines = minOf(MONO_BOX_MAX_EXPANDED_LINES, (lines.size - visibleLines).coerceAtLeast(MONO_BOX_MAX_EXPANDED_LINES))
+                    Text(
+                        text = if (!expanded) {
+                            tr("Show more ($stepLines / ${lines.size} lines)", "展开更多（再显示 $stepLines 行，共 ${lines.size} 行）")
+                        } else {
+                            tr("Show more", "再展开更多")
+                        },
+                        style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                        color = c.accent,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .handPointer()
+                            .clickable(role = Role.Button) {
+                                visibleLines += MONO_BOX_MAX_EXPANDED_LINES
+                                maxBytes += MONO_BOX_MAX_EXPANDED_BYTES
+                            }
+                            .padding(vertical = 2.dp),
+                    )
+                }
+                if (expanded) {
+                    Text(
+                        text = tr("Show less", "收起部分内容"),
+                        style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                        color = c.muted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .handPointer()
+                            .clickable(role = Role.Button) {
+                                visibleLines = maxCollapsedLines
+                                maxBytes = MONO_BOX_MAX_EXPANDED_BYTES
+                            }
+                            .padding(vertical = 2.dp),
+                    )
+                }
+                if (hasMore || clippedLongLines > 0) {
+                    Text(
+                        text = tr("Copy full", "复制完整内容"),
+                        style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                        color = c.muted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .handPointer()
+                            .clickable(role = Role.Button) { clipboard.setText(AnnotatedString(text)) }
+                            .padding(vertical = 2.dp),
+                    )
+                }
+            }
         }
     }
 }

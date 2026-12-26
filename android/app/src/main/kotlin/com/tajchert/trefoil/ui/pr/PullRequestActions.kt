@@ -43,6 +43,7 @@ import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.tr
 
 /*
  * Actions section of the pull request panel. A button is enabled only by [PrActionsModel], which forwards the session's own rule
@@ -80,10 +81,10 @@ private fun ActionsSectionBody(
         if (pendingText != null) PendingBanner(pendingText)
         if (localError != null) Text(localError, style = TrefoilType.meta, color = c.red)
         if (model.disabledReason != null) Text(model.disabledReason, style = TrefoilType.meta, color = c.muted,)
-        ActionButton("Merge", model.merge && sendOk, primary = true) { confirmMerge = true }
-        ActionButton("Update branch", model.updateBranch && sendOk) { handlers.onRun(PrAction.UpdateBranch, null) }
-        if (model.showReady) ActionButton("Ready for review", model.ready && sendOk) { handlers.onRun(PrAction.Ready, null) }
-        else ActionButton("Convert to draft", model.draft && sendOk) { handlers.onRun(PrAction.Draft, null) }
+        ActionButton(tr("Merge", "合并"), model.merge && sendOk, primary = true) { confirmMerge = true }
+        ActionButton(tr("Update branch", "更新分支"), model.updateBranch && sendOk) { handlers.onRun(PrAction.UpdateBranch, null) }
+        if (model.showReady) ActionButton(tr("Ready for review", "标记为可审阅"), model.ready && sendOk) { handlers.onRun(PrAction.Ready, null) }
+        else ActionButton(tr("Convert to draft", "转为草稿"), model.draft && sendOk) { handlers.onRun(PrAction.Draft, null) }
         CommentComposer(enabled = model.comment && sendOk, pending = pending, onSend = handlers.onComment)
     }
     if (confirmMerge && model.merge) MergeDialog(model, confirmEnabled = sendOk, onDismiss = { confirmMerge = false }) { method -> confirmMerge = false; handlers.onRun(PrAction.Merge, method) }
@@ -122,18 +123,25 @@ private fun CommentComposer(enabled: Boolean, pending: PendingPrAction?, onSend:
     }
     val tooLong = text.length > PR_COMMENT_MAX_CHARS
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text("COMMENT", style = TrefoilType.section, color = c.muted)
+        Text(tr("COMMENT", "评论"), style = TrefoilType.section, color = c.muted)
         OutlinedTextField(
             value = text, onValueChange = { text = it }, enabled = enabled, modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp),
-            placeholder = { Text("Write a comment") }, isError = tooLong, minLines = 3, maxLines = 8,
+            placeholder = { Text(tr("Write a comment", "撰写评论")) }, isError = tooLong, minLines = 3, maxLines = 8,
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
         )
-        if (tooLong) Text("A comment can be at most $PR_COMMENT_MAX_CHARS characters (now ${text.length}).", style = TrefoilType.meta, color = c.red)
+        if (tooLong) Text(
+            tr(
+                "A comment can be at most $PR_COMMENT_MAX_CHARS characters (now ${text.length}).",
+                "评论最多 $PR_COMMENT_MAX_CHARS 个字符（当前 ${text.length} 个）。",
+            ),
+            style = TrefoilType.meta,
+            color = c.red,
+        )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             Button(
                 onClick = { onSend(text) },
                 enabled = enabled && isValidComment(text), modifier = Modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(12.dp),
-            ) { Text("Comment") }
+            ) { Text(tr("Comment", "发表评论")) }
         }
     }
 }
@@ -146,12 +154,26 @@ private fun MergeDialog(model: PrActionsModel, confirmEnabled: Boolean, onDismis
     val method = methods.firstOrNull { it.wire == picked } ?: defaultMergeMethod(methods)
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (model.number != null) "Merge #${model.number}?" else "Merge pull request?") },
+        title = {
+            Text(
+                if (model.number != null) tr("Merge #${model.number}?", "合并 #${model.number}？")
+                else tr("Merge pull request?", "合并拉取请求？"),
+            )
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    if (model.baseRef != null) "This merges the pull request into ${model.baseRef} on the code host. It cannot be undone from here."
-                    else "This merges the pull request on the code host. It cannot be undone from here.",
+                    if (model.baseRef != null) {
+                        tr(
+                            "This merges the pull request into ${model.baseRef} on the code host. It cannot be undone from here.",
+                            "此操作将在代码托管平台上将该拉取请求合并到 ${model.baseRef}，且无法在此撤销。",
+                        )
+                    } else {
+                        tr(
+                            "This merges the pull request on the code host. It cannot be undone from here.",
+                            "此操作将在代码托管平台上合并该拉取请求，且无法在此撤销。",
+                        )
+                    },
                     style = TrefoilType.preview, color = c.text,
                 )
                 Column(Modifier.selectableGroup()) {
@@ -168,7 +190,7 @@ private fun MergeDialog(model: PrActionsModel, confirmEnabled: Boolean, onDismis
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { method?.let(onConfirm) }, enabled = method != null && confirmEnabled) { Text("Merge") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        confirmButton = { TextButton(onClick = { method?.let(onConfirm) }, enabled = method != null && confirmEnabled) { Text(tr("Merge", "合并")) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Cancel", "取消")) } },
     )
 }

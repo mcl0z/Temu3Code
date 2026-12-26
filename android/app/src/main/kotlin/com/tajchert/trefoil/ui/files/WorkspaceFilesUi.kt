@@ -48,6 +48,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -69,6 +70,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -91,6 +94,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -164,7 +168,7 @@ internal fun WorkspaceFilesHost(
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = c.screenBg,
+            color = if (c.hasBackdrop) c.sheet else c.bg,
             contentColor = c.text,
         ) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -480,7 +484,7 @@ private fun EntryRow(
             .handPointer()
             .clickable(onClick = onClick)
             .heightIn(min = 46.dp)
-            .padding(start = 10.dp + 16.dp * depth, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = 10.dp + 16.dp * depth.coerceAtMost(6), end = 12.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -532,7 +536,7 @@ private fun RetryRow(failure: WorkspaceFilesFailure, depth: Int, onRetry: () -> 
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(start = 16.dp + 16.dp * depth, end = 12.dp, top = 4.dp, bottom = 4.dp)
+            .padding(start = 16.dp + 16.dp * depth.coerceAtMost(6), end = 12.dp, top = 4.dp, bottom = 4.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(c.red.copy(alpha = 0.10f))
             .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
@@ -996,7 +1000,7 @@ private fun FileFindBar(
             Row(
                 Modifier
                     .weight(1f)
-                    .height(36.dp)
+                    .heightIn(min = 36.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(c.s2)
                     .border(0.75.dp, c.line.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
@@ -1096,7 +1100,9 @@ private fun SelectedLinesActionPill(
         shadowElevation = 6.dp,
     ) {
         Row(
-            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -1293,6 +1299,8 @@ private data class CodeLayoutMetrics(
     val rows: List<CodeRow>,
     val gutterDigits: Int,
     val maxDisplayColumns: Float,
+    val widestLineText: String = "",
+    val longestLineText: String = "",
 )
 
 private fun isWideCodeChar(ch: Char): Boolean {
@@ -1326,11 +1334,26 @@ private fun buildCodeLayoutMetrics(contents: String): CodeLayoutMetrics {
     val rows = codeRows(contents)
     val gutterDigits = (rows.lastOrNull { it.number != null }?.number ?: 1).toString().length
     var maxCols = 0f
+    var widestLine = ""
+    var longestLine = ""
     for (i in rows.indices) {
-        val cols = codeLineDisplayColumns(rows[i].text)
-        if (cols > maxCols) maxCols = cols
+        val text = rows[i].text
+        val cols = codeLineDisplayColumns(text)
+        if (cols > maxCols) {
+            maxCols = cols
+            widestLine = text
+        }
+        if (text.length > longestLine.length) {
+            longestLine = text
+        }
     }
-    return CodeLayoutMetrics(rows = rows, gutterDigits = gutterDigits, maxDisplayColumns = maxCols)
+    return CodeLayoutMetrics(
+        rows = rows,
+        gutterDigits = gutterDigits,
+        maxDisplayColumns = maxCols,
+        widestLineText = widestLine,
+        longestLineText = longestLine,
+    )
 }
 
 /** 带行号栏的等宽源码视图：支持语法高亮、文件内查找高亮与滚动、点击行号选择连续行范围。 */
@@ -1365,23 +1388,32 @@ private fun CodeLines(
     val gutter = metrics.gutterDigits
     val highlightFile = language != null && contents.length <= FILES_SYNTAX_HIGHLIGHT_MAX_CHARS
     val listState = rememberLazyListState()
-
-    val syncMatches = remember(rows, findQuery, isLarge) {
-        if (isLarge || findQuery.isEmpty()) emptyList() else findMatchingCodeRowIndices(rows, findQuery)
+    var debouncedQuery by remember { mutableStateOf(findQuery) }
+    LaunchedEffect(findQuery) {
+        if (findQuery.isEmpty()) {
+            debouncedQuery = ""
+        } else {
+            delay(120L)
+            debouncedQuery = findQuery
+        }
     }
-    var asyncMatches by remember(rows, findQuery) { mutableStateOf<List<Int>>(emptyList()) }
-    LaunchedEffect(rows, findQuery, isLarge) {
-        if (isLarge && findQuery.isNotEmpty()) {
-            asyncMatches = withContext(Dispatchers.Default) { findMatchingCodeRowIndices(rows, findQuery) }
+
+    val syncMatches = remember(rows, debouncedQuery, isLarge) {
+        if (isLarge || debouncedQuery.isEmpty()) emptyList() else findMatchingCodeRowIndices(rows, debouncedQuery)
+    }
+    var asyncMatches by remember(rows, debouncedQuery) { mutableStateOf<List<Int>>(emptyList()) }
+    LaunchedEffect(rows, debouncedQuery, isLarge) {
+        if (isLarge && debouncedQuery.isNotEmpty()) {
+            asyncMatches = withContext(Dispatchers.Default) { findMatchingCodeRowIndices(rows, debouncedQuery) }
         } else {
             asyncMatches = emptyList()
         }
     }
-    val matchIndices = if (findQuery.isEmpty()) emptyList() else if (isLarge) asyncMatches else syncMatches
+    val matchIndices = if (debouncedQuery.isEmpty()) emptyList() else if (isLarge) asyncMatches else syncMatches
     val matchIndexSet = remember(matchIndices) {
         if (matchIndices.isEmpty()) emptySet() else HashSet(matchIndices)
     }
-    LaunchedEffect(matchIndices.size, findQuery) {
+    LaunchedEffect(matchIndices.size, debouncedQuery) {
         onMatchCountChanged(matchIndices.size)
     }
     val activeMatchRowIndex = if (matchIndices.isNotEmpty()) {
@@ -1389,16 +1421,64 @@ private fun CodeLines(
     } else {
         -1
     }
-    LaunchedEffect(activeMatchRowIndex, findQuery) {
+    LaunchedEffect(activeMatchRowIndex, debouncedQuery) {
         if (activeMatchRowIndex >= 0) {
             listState.animateScrollToItem((activeMatchRowIndex - 2).coerceAtLeast(0))
         }
     }
 
-    val codeSp = TrefoilType.code.fontSize.let { if (it != androidx.compose.ui.unit.TextUnit.Unspecified) it.value else 12.5f }
-    val gutterWidth = with(density) { (gutter * codeSp * 0.62f).sp.toDp() + 18.dp }
-    val maxLineWidthPx = with(density) {
-        (metrics.maxDisplayColumns * 1.05f + 4f) * codeSp.sp.toPx() * 0.62f
+    val textMeasurer = rememberTextMeasurer(cacheSize = 16)
+    val codeStyle = TrefoilType.code
+    val gutterStyle = remember(codeStyle) { codeStyle.copy(fontFeatureSettings = "tnum") }
+    val gutterWidth = remember(textMeasurer, density.density, density.fontScale, gutter, gutterStyle) {
+        val sample = "0".repeat(gutter.coerceAtLeast(1))
+        val measuredPx = textMeasurer.measure(
+            text = AnnotatedString(sample),
+            style = gutterStyle,
+            softWrap = false,
+            maxLines = 1,
+        ).size.width
+        with(density) { measuredPx.toDp() + 18.dp }
+    }
+    val maxLineWidthPx = remember(
+        textMeasurer,
+        density.density,
+        density.fontScale,
+        metrics.widestLineText,
+        metrics.longestLineText,
+        metrics.maxDisplayColumns,
+        codeStyle,
+    ) {
+        val fallbackSp = codeStyle.fontSize.let { if (it != androidx.compose.ui.unit.TextUnit.Unspecified) it.value else 12.5f }
+        val fallbackPx = with(density) { (metrics.maxDisplayColumns * 1.05f + 4f) * fallbackSp.sp.toPx() * 0.62f }
+        val measuredWidest = if (metrics.widestLineText.isNotEmpty()) {
+            textMeasurer.measure(
+                text = AnnotatedString(metrics.widestLineText.take(4096)),
+                style = codeStyle,
+                softWrap = false,
+                maxLines = 1,
+            ).size.width.toFloat()
+        } else {
+            0f
+        }
+        val measuredLongest = if (metrics.longestLineText.isNotEmpty() && metrics.longestLineText != metrics.widestLineText) {
+            textMeasurer.measure(
+                text = AnnotatedString(metrics.longestLineText.take(4096)),
+                style = codeStyle,
+                softWrap = false,
+                maxLines = 1,
+            ).size.width.toFloat()
+        } else {
+            0f
+        }
+        val extraPadPx = with(density) { 20.dp.toPx() }
+        maxOf(fallbackPx, maxOf(measuredWidest, measuredLongest) + extraPadPx)
+    }
+    val highlightCache = remember(language, c, highlightFile) {
+        object : LinkedHashMap<String, AnnotatedString>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AnnotatedString>?): Boolean =
+                size > 256
+        }
     }
     var hOffset by remember(contents) { mutableFloatStateOf(0f) }
     var outerWidthPx by remember { mutableFloatStateOf(0f) }
@@ -1448,16 +1528,18 @@ private fun CodeLines(
                 isMatch -> matchRowBg
                 else -> Color.Transparent
             }
-            val baseAnnotated = remember(row.text, language, c, highlightFile) {
+            val baseAnnotated = remember(row.text, highlightCache, highlightFile) {
                 if (highlightFile && row.text.length <= CODE_LINE_HIGHLIGHT_MAX_CHARS) {
-                    highlightCodeLine(row.text, language, c)
+                    highlightCache[row.text] ?: highlightCodeLine(row.text, language, c).also {
+                        highlightCache[row.text] = it
+                    }
                 } else {
                     AnnotatedString(row.text)
                 }
             }
-            val displayAnnotated = remember(baseAnnotated, findQuery, isMatch, isActiveMatch, c) {
-                if (isMatch && findQuery.isNotEmpty()) {
-                    applyFindHighlights(baseAnnotated, findQuery, isActiveMatch, c)
+            val displayAnnotated = remember(baseAnnotated, debouncedQuery, isMatch, isActiveMatch, c) {
+                if (isMatch && debouncedQuery.isNotEmpty()) {
+                    applyFindHighlights(baseAnnotated, debouncedQuery, isActiveMatch, c)
                 } else {
                     baseAnnotated
                 }
@@ -1465,16 +1547,13 @@ private fun CodeLines(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .height(IntrinsicSize.Min)
-                    .background(rowBg),
+                    .background(rowBg)
+                    .drawBehind {
+                        if (isSelected) {
+                            drawRect(color = c.accent, size = Size(3.dp.toPx(), size.height))
+                        }
+                    },
             ) {
-                // Left selection accent bar for selected line ranges.
-                Box(
-                    Modifier
-                        .width(3.dp)
-                        .fillMaxHeight()
-                        .background(if (isSelected) c.accent else Color.Transparent),
-                )
                 Box(
                     Modifier
                         .width(gutterWidth)
@@ -1490,14 +1569,13 @@ private fun CodeLines(
                                 Modifier
                             },
                         )
-                        .padding(start = 6.dp, end = 8.dp),
+                        .padding(start = 9.dp, end = 8.dp),
                     contentAlignment = Alignment.CenterEnd,
                 ) {
                     Text(
                         text = (lineNumber?.toString() ?: "").padStart(gutter),
-                        style = TrefoilType.code.copy(
+                        style = gutterStyle.copy(
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            fontFeatureSettings = "tnum",
                         ),
                         color = if (isSelected) c.accent else c.muted.copy(alpha = 0.65f),
                         softWrap = false,

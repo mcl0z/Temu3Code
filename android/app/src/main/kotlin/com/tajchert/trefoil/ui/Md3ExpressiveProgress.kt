@@ -1,6 +1,6 @@
 package com.tajchert.trefoil.ui
 
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -21,6 +21,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -113,6 +115,10 @@ private class MorphPathCache {
     var canvasHeight: Float = Float.NaN
 }
 
+private class MorphColorChangeTracker(val initialColor: Color) {
+    var hadColorChange: Boolean = false
+}
+
 /**
  * Material 3 Expressive shape-morphing loading indicator.
  * Works identically on Android, Wear OS, and Compose Desktop with zero extra dependencies.
@@ -126,11 +132,22 @@ internal fun Md3MorphingLoadingIndicator(
     sharedPhase: State<Float>? = null,
 ) {
     val animationsOff = !animated || rememberAnimationsOff()
-    val resolvedColorState = animateColorAsState(
-        targetValue = color,
-        animationSpec = tween(durationMillis = if (animationsOff) 0 else 220),
-        label = "md3-morph-color",
-    )
+    val colorTracker = remember { MorphColorChangeTracker(color) }
+    val animateColor = !animationsOff && (colorTracker.hadColorChange || color != colorTracker.initialColor)
+    SideEffect {
+        if (color != colorTracker.initialColor) {
+            colorTracker.hadColorChange = true
+        }
+    }
+    val colorAnim = if (animateColor) {
+        remember { Animatable(colorTracker.initialColor) }.also { anim ->
+            LaunchedEffect(color) {
+                anim.animateTo(color, animationSpec = tween(durationMillis = 220))
+            }
+        }
+    } else {
+        null
+    }
     val shapeCount = Md3MorphShapeCount
     val effectiveSharedPhase = if (animationsOff) null else (sharedPhase ?: LocalSharedWorkingSpinnerAngle.current)
     val cycleState = if (animationsOff) {
@@ -205,7 +222,7 @@ internal fun Md3MorphingLoadingIndicator(
         // Signature MD3 Expressive motion: stepped +90 deg quarter-turn per morph plus gentle continuous drift.
         val rotationDeg = if (animationsOff) 0f else (idx + morphProgress) * 90f + phase * (360f / shapeCount) * 0.4f
         rotate(degrees = rotationDeg, pivot = Offset(cx, cy)) {
-            drawPath(path = path, color = resolvedColorState.value)
+            drawPath(path = path, color = colorAnim?.value ?: color)
         }
     }
 }

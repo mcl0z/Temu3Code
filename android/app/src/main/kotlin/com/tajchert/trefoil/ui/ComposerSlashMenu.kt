@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
@@ -38,6 +39,7 @@ import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.adaptive.zoomedWindowSizeDp
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import kotlinx.coroutines.delay
 
@@ -419,6 +421,10 @@ internal fun SlashCommandMenu(
         PlatformBackHandler(enabled = true) { onDismiss() }
     }
     val c = Tf.colors
+    val density = LocalDensity.current
+    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
+    val availableHeight = (zoomedWindowSizeDp().height - imeBottomDp).coerceAtLeast(0.dp)
+    val maxMenuHeight = (availableHeight - 150.dp).coerceIn(96.dp, 250.dp)
     val shape = RoundedCornerShape(16.dp)
     val listState = rememberLazyListState()
     val safeSelected = if (items.isEmpty()) -1 else selectedIndex.coerceIn(0, items.lastIndex)
@@ -489,7 +495,7 @@ internal fun SlashCommandMenu(
                     state = listState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = SLASH_MENU_MAX_HEIGHT),
+                        .heightIn(max = maxMenuHeight),
                     contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
                     itemsIndexed(items, key = { _, item -> item.id }) { index, item ->

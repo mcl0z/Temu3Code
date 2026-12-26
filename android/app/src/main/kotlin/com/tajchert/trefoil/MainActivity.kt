@@ -185,6 +185,33 @@ class MainActivity : ComponentActivity() {
         permissionRequests.request()
     }
     private val uiPrefs by lazy { getSharedPreferences("trefoil.ui", MODE_PRIVATE) }
+    private val appUpdatePrefs by lazy { getSharedPreferences("trefoil_app_updates", MODE_PRIVATE) }
+    private val appUpdateController by lazy {
+        val store = object : com.tajchert.trefoil.ui.AppUpdatePrefsStore {
+            override fun readSkippedTag(): String? =
+                appUpdatePrefs.getString("skipped_release_tag", null)?.takeIf { it.isNotBlank() }
+
+            override fun writeSkippedTag(tag: String?) {
+                appUpdatePrefs.edit().apply {
+                    if (tag.isNullOrBlank()) remove("skipped_release_tag")
+                    else putString("skipped_release_tag", tag)
+                }.apply()
+            }
+
+            override fun readLastSeenWhatsNewTag(): String? =
+                appUpdatePrefs.getString("last_seen_whats_new_tag", null)?.takeIf { it.isNotBlank() }
+
+            override fun writeLastSeenWhatsNewTag(tag: String) {
+                appUpdatePrefs.edit().putString("last_seen_whats_new_tag", tag).apply()
+            }
+        }
+        com.tajchert.trefoil.ui.AppUpdateController(
+            scope = lifecycleScope,
+            baseHttp = AppHttp.client,
+            prefs = store,
+            platform = com.tajchert.trefoil.ui.AppUpdatePlatform.Android,
+        )
+    }
     /**
      * Agent notifications are on by default, so on Android 13+ the permission is asked once without a toggle: the first time a
      * machine is connected while the setting is on and the permission is missing. Denial changes nothing else.
@@ -467,7 +494,10 @@ class MainActivity : ComponentActivity() {
             }
         }
         val watchAppearance = remember(appearance) {
-            appearance.copy(fontScale = (appearance.fontScale * 0.84f).coerceIn(0.68f, 1.25f))
+            appearance.copy(
+                fontScale = (appearance.fontScale * 0.84f).coerceIn(0.68f, 1.25f),
+                uiZoom = 1.0f,
+            )
         }
         val openedThread by model.openedThread.collectAsStateWithLifecycle()
         val limitOrder by model.limitOrder.collectAsStateWithLifecycle()
@@ -486,6 +516,7 @@ class MainActivity : ComponentActivity() {
                 darkTheme = if (watchHardware) true else androidx.compose.foundation.isSystemInDarkTheme(),
                 appearance = watchAppearance,
                 allowCustomBackdrop = false,
+                minFontScale = 0.68f,
             ) {
                 androidx.compose.material3.Surface(
                     modifier = androidx.compose.ui.Modifier.fillMaxSize(),
@@ -576,6 +607,9 @@ class MainActivity : ComponentActivity() {
     private fun StandardActivityRoot(
         appearance: com.tajchert.trefoil.ui.settings.ClientAppearanceSettings,
     ) {
+        LaunchedEffect(appUpdateController) {
+            appUpdateController.checkOnLaunch()
+        }
         val state by model.uiState.collectAsStateWithLifecycle()
         val screenViewer by model.screenSessions.state.collectAsStateWithLifecycle()
         val downloads by model.fileDownloads.state.collectAsStateWithLifecycle()
@@ -901,6 +935,7 @@ class MainActivity : ComponentActivity() {
         ProvideWindowFold {
             ProvideStandardLocals(
                 model = model,
+                appUpdateController = appUpdateController,
                 environmentId = state.environment?.id,
                 connection = state.connection,
                 canManageProviders = state.canManageProviders,
@@ -1111,6 +1146,7 @@ internal fun NetworkCapabilities.isPlainCellular(): Boolean =
 @Composable
 private fun ProvideStandardLocals(
     model: TrefoilViewModel,
+    appUpdateController: com.tajchert.trefoil.ui.AppUpdateController,
     environmentId: String?,
     connection: com.tajchert.trefoil.core.model.ConnectionStatus,
     canManageProviders: Boolean,
@@ -1184,7 +1220,9 @@ private fun ProvideStandardLocals(
                                 ProvideMachineExtrasLocal(model) {
                                     ProvidePendingAnswerLocal(model) {
                                         ProvideThreadBrowserLocal(model) {
-                                            ProvideThreadReadLocal(model, content)
+                                            ProvideThreadReadLocal(model) {
+                                                ProvideAppUpdateLocal(appUpdateController, content)
+                                            }
                                         }
                                     }
                                 }
@@ -1407,6 +1445,25 @@ private fun ProvideProviderUpdateLocal(
         ProviderUpdateUi(providerUpdateView, providerUpdateActions)
     }
     CompositionLocalProvider(LocalProviderUpdate provides providerUpdateUi, content = content)
+}
+
+@Composable
+private fun ProvideAppUpdateLocal(
+    controller: com.tajchert.trefoil.ui.AppUpdateController,
+    content: @Composable () -> Unit,
+) {
+    val updateState by controller.state.collectAsStateWithLifecycle()
+    val appUpdateUi = remember(updateState, controller) {
+        com.tajchert.trefoil.ui.AppUpdateUi(
+            state = updateState,
+            onCheckNow = controller::checkNow,
+            onOpenModal = controller::openUpdateOrAnnouncementModal,
+            onOpenHistory = controller::openReleaseHistory,
+            onDismissModal = controller::dismissModal,
+            onSkipVersion = controller::skipVersion,
+        )
+    }
+    CompositionLocalProvider(com.tajchert.trefoil.ui.LocalAppUpdateUi provides appUpdateUi, content = content)
 }
 
 @Composable

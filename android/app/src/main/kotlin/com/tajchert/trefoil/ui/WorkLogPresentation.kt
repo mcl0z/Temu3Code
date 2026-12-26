@@ -352,7 +352,64 @@ private fun shortenBranchPreview(raw: String, maxChars: Int): String? {
     return collapsed.take(cut).trimEnd() + "…"
 }
 
-private fun commandPreviewWord(activity: ToolActivity): String? {
+private const val TOOL_FIELD_CACHE_CAPACITY = 512
+
+private class ToolFieldCacheEntry(
+    val kindRef: String,
+    val titleRef: String,
+    val inputRef: String?,
+    val fileNameRef: String?,
+    val imagesRef: List<RemoteFileReference>,
+    val t3ToolName: String?,
+    val readPath: String?,
+    val editPath: String?,
+    val searchPreviewTerm: String?,
+    val commandPreviewWord: String?,
+)
+
+private object ToolFieldExtractCache {
+    private val lock = Any()
+    private val byId = object : LinkedHashMap<String, ToolFieldCacheEntry>(TOOL_FIELD_CACHE_CAPACITY, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ToolFieldCacheEntry>?): Boolean =
+            size > TOOL_FIELD_CACHE_CAPACITY
+    }
+
+    fun getOrCompute(activity: ToolActivity): ToolFieldCacheEntry {
+        synchronized(lock) {
+            val hit = byId[activity.id]
+            if (hit != null &&
+                hit.kindRef === activity.kind &&
+                hit.titleRef === activity.title &&
+                hit.inputRef === activity.input &&
+                hit.fileNameRef === activity.fileName &&
+                hit.imagesRef === activity.images
+            ) {
+                return hit
+            }
+        }
+        val computed = ToolFieldCacheEntry(
+            kindRef = activity.kind,
+            titleRef = activity.title,
+            inputRef = activity.input,
+            fileNameRef = activity.fileName,
+            imagesRef = activity.images,
+            t3ToolName = computeT3ToolName(activity),
+            readPath = computeReadPath(activity),
+            editPath = computeEditPath(activity),
+            searchPreviewTerm = computeSearchPreviewTerm(activity),
+            commandPreviewWord = computeCommandPreviewWord(activity),
+        )
+        synchronized(lock) {
+            byId[activity.id] = computed
+        }
+        return computed
+    }
+}
+
+private fun commandPreviewWord(activity: ToolActivity): String? =
+    ToolFieldExtractCache.getOrCompute(activity).commandPreviewWord
+
+private fun computeCommandPreviewWord(activity: ToolActivity): String? {
     val rawInput = activity.input?.trim()?.takeIf { it.isNotEmpty() }
     val commandText = rawInput?.let { raw ->
         if (raw.startsWith("{")) jsonStrings(raw, listOf("command", "cmd", "CommandLine", "commandLine")) ?: raw else raw
@@ -380,7 +437,10 @@ private fun commandPreviewWord(activity: ToolActivity): String? {
         ?.let { shortenBranchPreview(it, 20) }
 }
 
-private fun searchPreviewTerm(activity: ToolActivity): String? {
+private fun searchPreviewTerm(activity: ToolActivity): String? =
+    ToolFieldExtractCache.getOrCompute(activity).searchPreviewTerm
+
+private fun computeSearchPreviewTerm(activity: ToolActivity): String? {
     val fromInput = activity.input?.let { input ->
         jsonStrings(input, listOf("pattern", "query", "glob", "search_term"))
             ?: input.trim().takeIf { it.isNotEmpty() && !it.startsWith("{") }
@@ -1215,14 +1275,17 @@ private fun resolveT3ActionToolName(name: String, action: String): String? = whe
     else -> null
 }
 
-private val ToolActivity.t3ToolName: String? get() {
-    if (kind != "dynamic_tool" && kind != "mcp_tool_call" && kind != "tool") return null
+private val ToolActivity.t3ToolName: String? get() =
+    ToolFieldExtractCache.getOrCompute(this).t3ToolName
+
+private fun computeT3ToolName(activity: ToolActivity): String? = with(activity) {
+    if (kind != "dynamic_tool" && kind != "mcp_tool_call" && kind != "tool") return@with null
     val label = normalizeCompactToolLabel(title)
     val name = mcpToolName.find(label)?.let { match -> match.groupValues[2].takeIf { match.groupValues[1].lowercase() in t3ServerAliases } }
         ?: namespacedToolName.find(label)?.groupValues?.get(1)
         ?: label.lowercase().replace(toolNameSeparators, "_")
     val action = input?.let { toolActionRegex.find(it)?.groupValues?.get(1) }
-    return action?.let { resolveT3ActionToolName(name, it) }?.takeIf { it in t3Tools } ?: name.takeIf { it in t3Tools }
+    action?.let { resolveT3ActionToolName(name, it) }?.takeIf { it in t3Tools } ?: name.takeIf { it in t3Tools }
 }
 
 /** T3 `parseT3McpToolName` on the title (Trefoil keeps the raw tool name there when the item has no title). */
@@ -1339,14 +1402,22 @@ private fun searchLabel(activity: ToolActivity): String? {
 
 /** Read target: the server's `Read <path>` title, a `file_path`/`path` input field, or the viewed image path. */
 private val ToolActivity.readPath: String? get() =
+    ToolFieldExtractCache.getOrCompute(this).readPath
+
+private fun computeReadPath(activity: ToolActivity): String? = with(activity) {
     title.takeIf { it.startsWith("Read ") }?.removePrefix("Read ")?.trim()?.takeIf { it.isNotEmpty() }
         ?: input?.let { jsonStrings(it, listOf("file_path", "path", "filePath")) }
         ?: images.firstNotNullOfOrNull { it.path }
+}
 
 /** Edit target: explicit `fileName`, or path extracted from JSON tool input. */
 private val ToolActivity.editPath: String? get() =
+    ToolFieldExtractCache.getOrCompute(this).editPath
+
+private fun computeEditPath(activity: ToolActivity): String? = with(activity) {
     fileName?.takeIf { it.isNotBlank() }
         ?: input?.let { jsonStrings(it, listOf("Path", "file_path", "path", "filePath", "target_file", "targetFile")) }
+}
 
 /** First string under one of [keys] in a JSON object, or the first string of a JSON array (web search patterns). */
 private fun jsonStrings(text: String, keys: List<String>): String? {

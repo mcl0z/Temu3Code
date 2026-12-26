@@ -84,7 +84,7 @@ internal fun ThreadGroupMenu(
             tint = Tf.colors.muted,
             tooltip = tr("Group actions", "分组操作"),
         )
-        DropdownMenu(open, { open = false }) {
+        TfDropdownMenu(open, { open = false }) {
             ThreadGroupMenuItems(
                 actions = actions ?: GroupHeadingMenu(null, null, null),
                 enabled = enabled,

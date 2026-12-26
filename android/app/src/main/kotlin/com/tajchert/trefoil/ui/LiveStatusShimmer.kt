@@ -18,6 +18,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -32,22 +33,16 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
 
 /** 常态流光循环周期（毫秒）。 */
 internal const val LIVE_STATUS_SHIMMER_CYCLE_MS = 1_650
@@ -170,16 +165,6 @@ private fun resolveShimmerOverlayCenterX(
     return shimmerSweepCenterX(widthPx, bandWidthPx, progress)
 }
 
-private fun canDirectDrawText(
-    result: TextLayoutResult?,
-    expectedLabel: String,
-    baseColor: Color,
-): Boolean = result != null &&
-    baseColor != Color.Unspecified &&
-    result.layoutInput.text.text == expectedLabel &&
-    !result.hasVisualOverflow &&
-    result.layoutInput.softWrap
-
 internal fun defaultLiveShimmerHighlight(baseColor: Color, colors: TrefoilColors): Color =
     if (baseColor == colors.muted) (if (colors.isDark) Color.White else colors.text)
     else lerp(baseColor, Color.White, if (colors.isDark) 0.85f else 0.72f)
@@ -189,19 +174,6 @@ private class ShimmerSharedBounds {
 }
 
 private class LiveStatusStateHolder(var value: LiveStatusTransitionState)
-
-private class ShimmerTextLayoutHolder {
-    var result: TextLayoutResult? = null
-    var label: String = ""
-}
-
-private fun hasAnyAsciiDigit(text: String): Boolean {
-    for (i in 0 until text.length) {
-        val ch = text[i]
-        if (ch in '0'..'9') return true
-    }
-    return false
-}
 
 /** Optional shared ambient shimmer clock so multiple live rows share one InfiniteTransition. */
 internal val LocalSharedLiveStatusShimmerProgress = compositionLocalOf<State<Float>?> { null }
@@ -313,7 +285,9 @@ internal fun LiveStatusShimmerRow(
         nextKey = transitionKey,
         animationsOff = false,
     )
-    stateHolder.value = effectiveState
+    SideEffect {
+        stateHolder.value = effectiveState
+    }
 
     val wipeAnim = remember { Animatable(1f) }
     val startedGenerationState = remember { mutableIntStateOf(0) }
@@ -352,108 +326,8 @@ internal fun LiveStatusShimmerRow(
     val hasPrevious = activePrevious != null
     val wipeGeneration = effectiveState.wipeGeneration
     val sharedBounds = remember { ShimmerSharedBounds() }
-    val effectiveBaseColor = if (baseColor != Color.Unspecified) baseColor else style.color
-    val brushCache = remember(effectiveBaseColor, highlightColor) {
-        ShimmerBrushCache(
-            colorStops = buildShimmerColorStops(highlightColor),
-            directColorStops = if (effectiveBaseColor != Color.Unspecified) {
-                buildDirectShimmerColorStops(effectiveBaseColor, highlightColor)
-            } else {
-                null
-            },
-        )
-    }
-    val useDirectTextShimmer = !hasPrevious &&
-        leading == null &&
-        effectiveState.current.icon == null &&
-        (!rollingNumbers || maxLines != 1 || !hasAnyAsciiDigit(effectiveState.current.label))
-    if (useDirectTextShimmer) {
-        val layoutHolder = remember { ShimmerTextLayoutHolder() }
-        val currentLabel = effectiveState.current.label
-        Text(
-            text = currentLabel,
-            modifier = modifier
-                .graphicsLayer {
-                    val result = layoutHolder.result
-                    val canDirect = layoutHolder.label == currentLabel &&
-                        canDirectDrawText(result, currentLabel, effectiveBaseColor)
-                    if (canDirect || result == null) {
-                        compositingStrategy = CompositingStrategy.Auto
-                    } else {
-                        val band = shimmerBandWidthPx(size.width, 72.dp.toPx())
-                        val centerX = resolveShimmerOverlayCenterX(
-                            widthPx = size.width,
-                            bandWidthPx = band,
-                            hasPrevious = false,
-                            wipeProgress = 0f,
-                            ambientProgress = ambientProgressState.value,
-                        )
-                        compositingStrategy = if (!centerX.isNaN()) {
-                            CompositingStrategy.Offscreen
-                        } else {
-                            CompositingStrategy.Auto
-                        }
-                    }
-                }
-                .drawWithCache {
-                    val w = size.width
-                    val h = size.height
-                    val minBandWidthPx = 72.dp.toPx()
-                    val band = shimmerBandWidthPx(w, minBandWidthPx)
-                    onDrawWithContent {
-                        val result = layoutHolder.result
-                        val hasCurrentResult = result != null && layoutHolder.label == currentLabel
-                        if (!hasCurrentResult) {
-                            drawContent()
-                            return@onDrawWithContent
-                        }
-                        val sweepProgress = resolveShimmerSweepProgress(
-                            widthPx = w,
-                            bandWidthPx = band,
-                            hasPrevious = false,
-                            wipeProgress = 0f,
-                            ambientProgress = ambientProgressState.value,
-                        )
-                        if (sweepProgress.isNaN()) {
-                            drawContent()
-                            return@onDrawWithContent
-                        }
-                        if (canDirectDrawText(result, currentLabel, effectiveBaseColor)) {
-                            val directBrush = brushCache.getOrCreateDirectBucket(w, band, h, sweepProgress)
-                            if (directBrush != null) {
-                                // Single-pass drawText with TileMode.Clamp eliminates double-AA thickening and alpha bleed.
-                                drawText(textLayoutResult = result!!, brush = directBrush)
-                            } else {
-                                drawContent()
-                            }
-                        } else {
-                            // Overflowing / non-softWrap text falls back cleanly to Offscreen + SrcAtop.
-                            drawContent()
-                            val centerX = shimmerSweepCenterX(w, band, sweepProgress)
-                            val overlayBrush = brushCache.getOrCreate(band, h)
-                            if (overlayBrush != null) {
-                                translate(left = centerX) {
-                                    drawRect(
-                                        brush = overlayBrush,
-                                        topLeft = Offset(-centerX, 0f),
-                                        size = size,
-                                        blendMode = BlendMode.SrcAtop,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                },
-            style = style,
-            color = baseColor,
-            maxLines = maxLines,
-            overflow = overflow,
-            onTextLayout = { result ->
-                layoutHolder.result = result
-                layoutHolder.label = currentLabel
-            },
-        )
-        return
+    val brushCache = remember(highlightColor) {
+        ShimmerBrushCache(colorStops = buildShimmerColorStops(highlightColor))
     }
     val readWipeProgress: () -> Float = {
         if (hasPrevious && startedGenerationState.intValue != wipeGeneration) 0f else wipeAnim.value
@@ -513,20 +387,10 @@ internal fun LiveStatusShimmerRow(
             }
         },
         modifier = modifier
+            // Keep Offscreen stable across the active shimmer cycle so the GPU does not repeatedly
+            // allocate and tear down an FBO at every 80% ambient rest boundary.
             .graphicsLayer {
-                val band = shimmerBandWidthPx(size.width, 72.dp.toPx())
-                val centerX = resolveShimmerOverlayCenterX(
-                    widthPx = size.width,
-                    bandWidthPx = band,
-                    hasPrevious = hasPrevious,
-                    wipeProgress = if (hasPrevious) readWipeProgress() else 0f,
-                    ambientProgress = if (hasPrevious) 0f else ambientProgressState.value,
-                )
-                compositingStrategy = if (!centerX.isNaN()) {
-                    CompositingStrategy.Offscreen
-                } else {
-                    CompositingStrategy.Auto
-                }
+                compositingStrategy = CompositingStrategy.Offscreen
             }
             .drawWithCache {
                 val w = size.width
@@ -630,34 +494,12 @@ private fun buildShimmerColorStops(highlightColor: Color): Array<Pair<Float, Col
     )
 }
 
-private const val DIRECT_SHIMMER_BUCKETS = 64
-
-private fun buildDirectShimmerColorStops(baseColor: Color, highlightColor: Color): Array<Pair<Float, Color>> {
-    val peakAlpha = highlightColor.alpha
-    fun mix(factor: Float): Color =
-        highlightColor.copy(alpha = (peakAlpha * factor).coerceIn(0f, 1f)).compositeOver(baseColor)
-    return arrayOf(
-        0.00f to baseColor,
-        0.16f to mix(0.22f),
-        0.34f to mix(0.78f),
-        0.50f to mix(1.00f),
-        0.66f to mix(0.78f),
-        0.84f to mix(0.22f),
-        1.00f to baseColor,
-    )
-}
-
 private class ShimmerBrushCache(
     private val colorStops: Array<Pair<Float, Color>>,
-    private val directColorStops: Array<Pair<Float, Color>>?,
 ) {
     private var lastBandWidthPx = Float.NaN
     private var lastContentHeightPx = Float.NaN
     private var lastBrush: Brush? = null
-    private var directWidthPx = Float.NaN
-    private var directBandWidthPx = Float.NaN
-    private var directContentHeightPx = Float.NaN
-    private val directBuckets = arrayOfNulls<Brush>(DIRECT_SHIMMER_BUCKETS)
 
     fun getOrCreate(
         bandWidthPx: Float,
@@ -678,37 +520,6 @@ private class ShimmerBrushCache(
             lastBandWidthPx = bandWidthPx
             lastContentHeightPx = contentHeightPx
             lastBrush = it
-        }
-    }
-
-    fun getOrCreateDirectBucket(
-        widthPx: Float,
-        bandWidthPx: Float,
-        contentHeightPx: Float,
-        sweepProgress: Float,
-    ): Brush? {
-        val stops = directColorStops ?: return null
-        if (widthPx <= 0f || bandWidthPx <= 1f) return null
-        if (widthPx != directWidthPx || bandWidthPx != directBandWidthPx || contentHeightPx != directContentHeightPx) {
-            for (i in 0 until DIRECT_SHIMMER_BUCKETS) directBuckets[i] = null
-            directWidthPx = widthPx
-            directBandWidthPx = bandWidthPx
-            directContentHeightPx = contentHeightPx
-        }
-        val clamped = sweepProgress.coerceIn(0f, 1f)
-        val bucket = (clamped * (DIRECT_SHIMMER_BUCKETS - 1)).roundToInt().coerceIn(0, DIRECT_SHIMMER_BUCKETS - 1)
-        directBuckets[bucket]?.let { return it }
-        val quantizedProgress = bucket.toFloat() / (DIRECT_SHIMMER_BUCKETS - 1).toFloat()
-        val centerX = shimmerSweepCenterX(widthPx, bandWidthPx, quantizedProgress)
-        val halfBand = bandWidthPx * 0.5f
-        val endY = contentHeightPx * 0.18f
-        return Brush.linearGradient(
-            *stops,
-            start = Offset(centerX - halfBand, 0f),
-            end = Offset(centerX + halfBand, endY),
-            tileMode = TileMode.Clamp,
-        ).also {
-            directBuckets[bucket] = it
         }
     }
 }

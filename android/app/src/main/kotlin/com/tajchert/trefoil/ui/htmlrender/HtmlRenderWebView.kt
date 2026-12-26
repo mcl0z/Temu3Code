@@ -561,14 +561,14 @@ internal fun platformOpenMermaidExternal(
 ): Boolean = false
 
 private object MermaidAssetCache {
-    @Volatile private var cachedBytes: ByteArray? = null
+    @Volatile private var cachedBytes: java.lang.ref.SoftReference<ByteArray>? = null
 
     fun get(context: Context): ByteArray? {
-        cachedBytes?.let { return it }
+        cachedBytes?.get()?.let { return it }
         return synchronized(this) {
-            cachedBytes ?: runCatching {
+            cachedBytes?.get() ?: runCatching {
                 context.applicationContext.assets.open("mermaid/mermaid.min.js").use { it.readBytes() }
-            }.getOrNull()?.also { cachedBytes = it }
+            }.getOrNull()?.also { cachedBytes = java.lang.ref.SoftReference(it) }
         }
     }
 }

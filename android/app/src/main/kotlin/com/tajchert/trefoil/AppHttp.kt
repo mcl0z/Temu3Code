@@ -16,9 +16,9 @@ internal object AppHttp {
         OkHttpClient.Builder()
             .dispatcher(Dispatcher().apply {
                 maxRequests = 64
-                maxRequestsPerHost = 12
+                maxRequestsPerHost = 32
             })
-            .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES))
             .build()
     }
 }

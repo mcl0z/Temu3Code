@@ -51,6 +51,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -427,11 +429,11 @@ internal fun SwipeableRow(
             (if (revealed > 0) right else left)?.let { swipe ->
                 val targetStripBg = if (armed) c.accentSoft else c.s2
                 val targetFg = if (armed) c.accent else c.muted
-                val stripBg = if (animationsOff) targetStripBg else animateColorAsState(
+                val stripBgState = if (animationsOff) null else animateColorAsState(
                     targetValue = targetStripBg,
                     animationSpec = tween(110),
                     label = "swipeStripBg",
-                ).value
+                )
                 val fg = if (animationsOff) targetFg else animateColorAsState(
                     targetValue = targetFg,
                     animationSpec = tween(110),
@@ -442,7 +444,12 @@ internal fun SwipeableRow(
                         .matchParentSize()
                         .padding(horizontal = 8.dp, vertical = 2.dp)
                         .clip(SwipeStripShape)
-                        .background(stripBg),
+                        .drawBehind {
+                            drawRoundRect(
+                                color = stripBgState?.value ?: targetStripBg,
+                                cornerRadius = CornerRadius(12.dp.toPx()),
+                            )
+                        },
                     contentAlignment = if (revealed > 0) Alignment.CenterStart else Alignment.CenterEnd,
                 ) {
                     Row(
@@ -487,11 +494,25 @@ internal fun SwipeableRow(
                 }
             }
         }
-        // Solid background only while sliding, keeping group connector lines visible at rest.
+        // Skip graphicsLayer and background entirely at rest so group lines stay visible and idle rows cost zero.
         Box(
-            Modifier
-                .graphicsLayer { translationX = offset }
-                .then(if (revealed != 0) Modifier.background(c.bg) else Modifier),
+            Modifier.then(
+                if (revealed != 0) {
+                    Modifier
+                        .graphicsLayer { translationX = offset }
+                        .drawBehind {
+                            if (c.hasBackdrop) {
+                                val fadeSpan = 48.dp.toPx().coerceAtLeast(1f)
+                                val ratio = (abs(offset) / fadeSpan).coerceIn(0f, 1f)
+                                drawRect(color = c.sheet.copy(alpha = 0.18f + 0.78f * ratio))
+                            } else {
+                                drawRect(color = c.bg)
+                            }
+                        }
+                } else {
+                    Modifier
+                },
+            ),
         ) {
             content()
         }

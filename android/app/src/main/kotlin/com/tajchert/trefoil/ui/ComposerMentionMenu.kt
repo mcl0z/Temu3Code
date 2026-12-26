@@ -11,9 +11,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,6 +37,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
@@ -49,6 +52,7 @@ import com.tajchert.trefoil.core.model.threadReferenceMarker
 import com.tajchert.trefoil.core.session.ProjectEntryMatch
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.adaptive.zoomedWindowSizeDp
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import java.time.Instant
 
@@ -342,6 +346,10 @@ internal fun MentionCompletionMenu(
         PlatformBackHandler(enabled = true) { onDismiss() }
     }
     val c = Tf.colors
+    val density = LocalDensity.current
+    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
+    val availableHeight = (zoomedWindowSizeDp().height - imeBottomDp).coerceAtLeast(0.dp)
+    val maxMenuHeight = (availableHeight - 150.dp).coerceIn(96.dp, 250.dp)
     val shape = RoundedCornerShape(16.dp)
     val listState = rememberLazyListState()
     val displayRows = remember(items) { buildMentionDisplayRows(items) }
@@ -420,7 +428,7 @@ internal fun MentionCompletionMenu(
                         state = listState,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = MENTION_MENU_MAX_HEIGHT),
+                            .heightIn(max = maxMenuHeight),
                         contentPadding = PaddingValues(vertical = 4.dp),
                     ) {
                         items(displayRows, key = { it.key }) { row ->

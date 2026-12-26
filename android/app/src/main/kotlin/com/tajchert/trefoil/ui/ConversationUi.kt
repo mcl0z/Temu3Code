@@ -74,6 +74,7 @@ import androidx.compose.ui.platform.UriHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
@@ -1048,24 +1049,16 @@ internal fun Conversation(
     }
     val lastMessage = state.messages.lastOrNull()
     val lastMessageId = lastMessage?.id
-    val lastMessageTextLength = lastMessage?.text?.length ?: 0
-    val lastMessageStreaming = lastMessage?.streaming == true
     val autoFollowSignals = remember(list) { Channel<Unit>(Channel.CONFLATED) }
     SideEffect {
         if (!deferLazyMount && awaitingRows[0] && entries.isNotEmpty()) {
             awaitingRows[0] = false
             if (followingState.value) {
                 list.requestScrollToItem(endIndex, Int.MAX_VALUE / 2)
+                autoFollowSignals.trySend(Unit)
             }
         }
     }
-    val lastEntryKey = entries.lastOrNull()?.key
-    val requestsSize = state.requests.size
-    val lastRequestId = state.requests.lastOrNull()?.id
-    val orphanSubagentCount = liveTurn.orphanSubagents.size
-    val thinkingShown = liveTurn.thinkingLabel != null
-    val backgroundWorkItemCount = backgroundWork?.items?.size ?: 0
-    val providerStartingShown = providerStartingUi != null
     val optimisticMessageId = optimisticMessage?.id
     // Anchor to the trailing item before measure on the exact frame a new optimistic send appears,
     // avoiding a 1-frame unscrolled flash followed by a late scroll jump.
@@ -1086,40 +1079,12 @@ internal fun Conversation(
             autoFollowSignals.trySend(Unit)
         }
     }
-    // Keyed only on tail signals (including streaming body growth, never total entriesSize), so prepending older
-    // history pages never yanks to the bottom while streaming assistant prose always stays pinned when following.
-    // Skip the very first mounted frame because LazyListState / awaitingRows already lands at the bottom on that measure.
-    val liveHeaderAnchorKey = liveTurn.headerIndex?.let { entries.getOrNull(it)?.key }
-    val initialMountSettled = remember(list) { booleanArrayOf(false) }
-    remember(
-        deferLazyMount,
-        lastEntryKey,
-        lastMessageId,
-        lastMessageTextLength,
-        lastMessageStreaming,
-        requestsSize,
-        lastRequestId,
-        state.activeRunId,
-        liveHeaderAnchorKey,
-        orphanSubagentCount,
-        thinkingShown,
-        backgroundWorkItemCount,
-        providerStartingShown,
-        optimisticMessageId,
-    ) {
-        if (!deferLazyMount) {
-            if (!initialMountSettled[0]) {
-                initialMountSettled[0] = true
-            } else if (followingState.value && !showJumpToLatest && !awaitingRows[0]) {
-                autoFollowSignals.trySend(Unit)
-            }
-        }
-        Unit
-    }
+    // Streaming text/card growth is tracked exclusively by ConversationBottomFollowEffect via dispatchRawDelta;
+    // keep autoFollowSignals strictly for one-shot floor jumps (new optimistic send / initial empty-to-non-empty).
     LaunchedEffect(list) {
         for (signal in autoFollowSignals) {
             if (!followingState.value || showJumpToLatest || list.isScrollInProgress) continue
-            // Let LazyColumn measure new rows or growing prose before scrolling to the trailing anchor.
+            // Let LazyColumn measure newly inserted optimistic rows before anchoring to the end.
             withFrameNanos { }
             if (!followingState.value || showJumpToLatest || list.isScrollInProgress) continue
             val count = list.layoutInfo.totalItemsCount
@@ -1141,15 +1106,16 @@ internal fun Conversation(
         showJumpToLatest = showJumpToLatest,
         programmaticScroll = programmaticScroll,
     )
-    // Once per timeline change instead of a scan of every row for each composed message row.
-    val metadataIdsMemo = remember(currentEnvId, composerKey) { StableSetMemo<String>() }
+    // Once per timeline change instead of a scan of every row for each composed message row,
+    // with an O(1) streaming-tail fast path when only the trailing streaming assistant message text grew.
+    val metadataIdsMemo = remember(currentEnvId, composerKey) { MessageMetadataIdsMemo() }
     val metadataIds = remember(deferSlideTimeline, metadataIdsMemo, entries, state.messages, state.activeRunId) {
         val msgScope = if (deferSlideTimeline && state.messages.size > 16) {
             state.messages.subList(state.messages.size - 16, state.messages.size)
         } else {
             state.messages
         }
-        metadataIdsMemo.stabilize(messageMetadataIds(entries, msgScope, state.activeRunId))
+        metadataIdsMemo.resolve(entries, msgScope, state.activeRunId)
     }
     /** Reveals [TURN_WINDOW_PAGE] more turns and keeps the entry the reader was looking at in place (prepend anchoring). */
     fun loadEarlier() {
@@ -1637,7 +1603,7 @@ internal fun Conversation(
                         autoHideConnection?.let { withKeyboardDismiss.nestedScroll(it) } ?: withKeyboardDismiss
                     }
                     val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 60.dp else 72.dp)
-                    val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 50.dp else 42.dp) else 4.dp
+                    val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 64.dp else 56.dp) else 18.dp
                     val unifiedLiveStatus = remember(
                         compactionUi.isCompacting,
                         turnEnded,
@@ -1738,9 +1704,28 @@ internal fun Conversation(
                     val canInteractRequests = !readOnly && rawState.canWriteThreads
                     val connectedNow = state.connection == ConnectionStatus.Connected
                     val offlineEmptyNow = conversationOfflineEmpty(state, isDraft = draft != null)
-                    // Keep a single stable LazyColumn key across preallocation (`activeRunId == null`) and live run
-                    // handover (`activeRunId != null`) so LazyColumn never tears down and replays WorkingTurnHeader.
-                    val headerKeyBase = if (headerAt != null) "working-header" else null
+                    // Prefer `workingHeaderKey(activeRunId)` (`"run:$activeRunId"`) so the live header hands off
+                    // seamlessly into the settled fold's LazyColumn key when the turn ends.
+                    val headerKeyBase = if (headerAt != null) {
+                        state.activeRunId?.let(::workingHeaderKey) ?: "working-header"
+                    } else null
+                    val liveThreadScope = "$currentEnvId:$composerKey"
+                    val workingHeaderEntranceKey = remember(liveThreadScope, state.activeRunId) {
+                        "$liveThreadScope:working-header:${state.activeRunId ?: "pending"}"
+                    }
+                    val thinkingEntranceKey = remember(liveThreadScope, state.activeRunId) {
+                        "$liveThreadScope:thinking:${state.activeRunId ?: "pending"}"
+                    }
+                    val lastThinkingStatus = remember(currentEnvId, composerKey) { mutableStateOf<LiveStatusSnapshot?>(null) }
+                    if (unifiedLiveStatus != null) {
+                        lastThinkingStatus.value = unifiedLiveStatus
+                    }
+                    val thinkingVisibleState = remember(currentEnvId, composerKey) {
+                        androidx.compose.animation.core.MutableTransitionState(unifiedLiveStatus != null)
+                    }
+                    thinkingVisibleState.targetState = unifiedLiveStatus != null
+                    val showThinkingItem = (thinkingVisibleState.currentState || thinkingVisibleState.targetState) &&
+                        lastThinkingStatus.value != null
                     val uniqueKeys = rememberTimelineUniqueKeys(
                         enabled = true,
                         shownBefore = shownBefore,
@@ -1951,7 +1936,18 @@ internal fun Conversation(
                             val headerBottom = if (hasVisibleAfter || optimisticPostTurn != null || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || unifiedLiveStatus != null || backgroundWork != null || state.requests.isNotEmpty()) 14.dp else 0.dp
                             // Keep WorkingTurnHeader as a calm "Working…" -> "Working for 0s" divider; provider-starting
                             // branding lives exclusively in the ThinkingRow directly below, preventing duplicate labels & flips.
-                            item(key = headerKey, contentType = "working-header") { Box(Modifier.padding(top = headerTop, bottom = headerBottom)) { ProseBlock { WorkingTurnHeader(turnStartedAt, startingLabel = null, lowPower = isWatchMode) } } }
+                            item(key = headerKey, contentType = "working-header") {
+                                Box(Modifier.padding(top = headerTop, bottom = headerBottom)) {
+                                    ProseBlock {
+                                        WorkingTurnHeader(
+                                            startedAt = turnStartedAt,
+                                            startingLabel = null,
+                                            lowPower = isWatchMode,
+                                            entranceKey = workingHeaderEntranceKey,
+                                        )
+                                    }
+                                }
+                            }
                             itemsIndexed(shownAfter, key = { idx, _ -> uniqueKeys.after[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
                                 if (entry is ConversationEntry.Message) {
                                     val isAssistant = entry.message.role == "assistant"
@@ -2063,7 +2059,8 @@ internal fun Conversation(
                                 )
                             }
                         }
-                        unifiedLiveStatus?.let { status ->
+                        if (showThinkingItem) {
+                            val status = unifiedLiveStatus ?: lastThinkingStatus.value!!
                             val thinkingTop = when {
                                 liveTurn.orphanSubagents.isNotEmpty() -> 12.dp
                                 optimisticPostTurn != null || hasVisibleAfter -> 16.dp
@@ -2072,14 +2069,29 @@ internal fun Conversation(
                                 else -> 0.dp
                             }
                             item(key = "thinking", contentType = "thinking") {
-                                Box(if (thinkingTop > 0.dp) Modifier.padding(top = thinkingTop) else Modifier) {
-                                    ProseBlock { ThinkingRow(status.label, icon = status.icon ?: TfIcons.Reasoning, accent = streaming, providerDriver = status.providerDriver, lowPower = isWatchMode) }
+                                AnimatedVisibility(
+                                    visibleState = thinkingVisibleState,
+                                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140, easing = ComposerEmphasizedDecelerate)) + expandVertically(tween(160, easing = ComposerEmphasizedDecelerate)),
+                                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(140, easing = ComposerEmphasizedAccelerate)) + shrinkVertically(tween(160, easing = ComposerEmphasizedAccelerate)),
+                                ) {
+                                    Box(if (thinkingTop > 0.dp) Modifier.padding(top = thinkingTop) else Modifier) {
+                                        ProseBlock {
+                                            ThinkingRow(
+                                                label = status.label,
+                                                icon = status.icon ?: TfIcons.Reasoning,
+                                                accent = streaming,
+                                                providerDriver = status.providerDriver,
+                                                lowPower = isWatchMode,
+                                                entranceKey = thinkingEntranceKey,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                         backgroundWork?.let { work ->
                             val bgTop = when {
-                                liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || optimisticPostTurn != null || hasVisibleAfter -> 16.dp
+                                unifiedLiveStatus != null || liveTurn.orphanSubagents.isNotEmpty() || optimisticPostTurn != null || hasVisibleAfter -> 16.dp
                                 headerAt != null -> 2.dp // WorkingTurnHeader bottom (14.dp) + 2.dp = 16.dp
                                 hasAnyAboveTail -> 18.dp
                                 else -> 0.dp
@@ -2092,7 +2104,7 @@ internal fun Conversation(
                         }
                         itemsIndexed(state.requests, key = { idx, _ -> uniqueKeys.requests[idx] }, contentType = { _, _ -> "request" }) { index, request ->
                             val reqTop = when {
-                                index > 0 || backgroundWork != null || liveTurn.thinkingLabel != null || liveTurn.orphanSubagents.isNotEmpty() || optimisticPostTurn != null || hasVisibleAfter -> 18.dp
+                                index > 0 || backgroundWork != null || unifiedLiveStatus != null || liveTurn.orphanSubagents.isNotEmpty() || optimisticPostTurn != null || hasVisibleAfter -> 18.dp
                                 headerAt != null -> 4.dp // WorkingTurnHeader bottom (14.dp) + 4.dp = 18.dp
                                 hasAnyAboveTail -> 18.dp
                                 else -> 0.dp
@@ -2116,7 +2128,6 @@ internal fun Conversation(
                                 }
                             }
                         }
-                        item(key = "bottom", contentType = "bottom") { Spacer(Modifier.height(14.dp)) }
                     }
                     val pillEnter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) +
                         scaleIn(TfMotion.SpatialSpring, initialScale = 0.88f) +
@@ -2618,13 +2629,25 @@ private fun ConversationHeader(
         headerWidth >= 720.dp -> 240.dp
         headerWidth >= 560.dp -> 180.dp
         wide -> HeaderTitleMinWidth
+        headerWidth < 300.dp -> 64.dp
+        headerWidth < 340.dp -> 84.dp
+        else -> PhoneHeaderTitleMinWidth
+    }
+    val effectiveHeaderTitleMinWidth = when {
+        wide -> HeaderTitleMinWidth
+        headerWidth < 300.dp -> 64.dp
+        headerWidth < 340.dp -> 84.dp
         else -> PhoneHeaderTitleMinWidth
     }
     val navReserve = if (leading) 54.dp else 4.dp
     val horizontalPad = if (wide) 28.dp else 24.dp
-    val contextReserve = if (showContextRing) pillHeight + 2.dp else 0.dp
-    val trailingReserve = (if (moreMenuItems != null) pillHeight + 2.dp else 44.dp) + contextReserve
-    var remainingWidth = (headerWidth - horizontalPad - navReserve - titleFloor - trailingReserve).coerceAtLeast(0.dp)
+    val moreReserve = if (moreMenuItems != null) pillHeight + 2.dp else 44.dp
+    val budgetBeforeContext = (headerWidth - horizontalPad - navReserve - titleFloor - moreReserve).coerceAtLeast(0.dp)
+    // On ultra-narrow logical widths (e.g. 360dp @ 1.4x = 257dp), defer ContextRing into the `⋮` overflow menu
+    // so the leading Back button and trailing `⋮` button are never clipped off-screen.
+    val showContextRingInline = showContextRing && (moreMenuItems == null || budgetBeforeContext >= pillHeight + 2.dp)
+    val contextReserve = if (showContextRingInline) pillHeight + 2.dp else 0.dp
+    var remainingWidth = (budgetBeforeContext - contextReserve).coerceAtLeast(0.dp)
 
     val visibleQuickActions = if (moreMenuItems != null) {
         val picked = ArrayList<HeaderQuickAction>(maxQuickActions)
@@ -2632,13 +2655,12 @@ private fun ConversationHeader(
             if (picked.size >= maxQuickActions) break
             val hasBadge = candidate.badgeCount != null || !candidate.badgeText.isNullOrEmpty()
             val estWidth = if (hasBadge) pillHeight + 26.dp + 2.dp else pillHeight + 2.dp
-            // Always keep the highest-priority primary pill (Artifacts/Files) even on very narrow phones.
-            if (picked.isEmpty() && candidate.priority <= 10) {
-                picked += candidate
-                remainingWidth = (remainingWidth - estWidth).coerceAtLeast(0.dp)
-            } else if (remainingWidth >= estWidth) {
+            if (remainingWidth >= estWidth) {
                 picked += candidate
                 remainingWidth -= estWidth
+            } else if (picked.isEmpty() && candidate.priority <= 10 && headerWidth >= 320.dp) {
+                picked += candidate
+                remainingWidth = (remainingWidth - estWidth).coerceAtLeast(0.dp)
             }
         }
         picked.sortedBy { it.displayOrder }
@@ -2658,7 +2680,7 @@ private fun ConversationHeader(
                     top = if (compact) 6.dp else 10.dp,
                     bottom = if (compact) 2.dp else 4.dp,
                 ),
-            titleMinWidth = if (wide) HeaderTitleMinWidth else PhoneHeaderTitleMinWidth,
+            titleMinWidth = effectiveHeaderTitleMinWidth,
             navigation = {
                 if (navigationIcon != null) {
                     Surface(
@@ -2758,10 +2780,10 @@ private fun ConversationHeader(
                 }
             },
             actions = {
-                val contextOffset = if (showContextRing) 1 else 0
+                val contextOffset = if (showContextRingInline) 1 else 0
                 val totalSegments = contextOffset + visibleQuickActions.size + 1
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (showContextRing && contextUsage != null) {
+                    if (showContextRingInline && contextUsage != null) {
                         Box {
                             HeaderContextRingSegment(
                                 usage = contextUsage,
@@ -2898,7 +2920,7 @@ private fun ConversationHeader(
                                     }
                                 }
                             }
-                            DropdownMenu(
+                            TfDropdownMenu(
                                 expanded = moreMenuOpen,
                                 onDismissRequest = { moreMenuOpen = false },
                             ) {
@@ -3009,11 +3031,32 @@ private fun ConversationHeader(
                                     }
                                     HorizontalDivider(thickness = 0.5.dp, color = c.line)
                                 }
+                                val showContextInMenu = showContextRing && !showContextRingInline && contextUsage != null
                                 val showFindInMenu = hasFindAction && "find" !in visibleActionIds
                                 val showFilesInMenu = hasFilesAction && "files" !in visibleActionIds
                                 val showArtifactsInMenu = hasArtifactsAction && "artifacts" !in visibleActionIds
                                 val showExportInMenu = !isDraft && onExportMarkdown != null
-                                val hasBuiltInTools = showFindInMenu || showFilesInMenu || showArtifactsInMenu || showExportInMenu
+                                val hasBuiltInTools = showContextInMenu || showFindInMenu || showFilesInMenu || showArtifactsInMenu || showExportInMenu
+                                if (showContextInMenu && contextUsage != null) {
+                                    val summary = contextWindowSummaryLabel(contextUsage)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (canCompactContext && onCompactContext != null) {
+                                                    tr("Context window ($summary) · Compact", "上下文窗口 ($summary) · 压缩")
+                                                } else {
+                                                    tr("Context window ($summary)", "上下文窗口 ($summary)")
+                                                },
+                                            )
+                                        },
+                                        leadingIcon = { Icon(TfIcons.Gauge, null, Modifier.size(18.dp), tint = c.muted) },
+                                        enabled = !compactingContext && canCompactContext && onCompactContext != null,
+                                        onClick = {
+                                            moreMenuOpen = false
+                                            onCompactContext?.invoke()
+                                        },
+                                    )
+                                }
                                 if (showFindInMenu) {
                                     DropdownMenuItem(
                                         text = { Text(findLabel) },
@@ -3899,7 +3942,7 @@ internal fun ConversationComposer(
                         AnimatedVisibility(
                             visible = !composerExpanded,
                             enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring),
-                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(80)) + shrinkHorizontally(TfMotion.ComposerStageSizeSpring),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(65)),
                         ) {
                             Box(Modifier.padding(end = 2.dp)) {
                                 ComposerAttachButton(
@@ -3990,7 +4033,7 @@ internal fun ConversationComposer(
                         AnimatedVisibility(
                             visible = !composerExpanded,
                             enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring),
-                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(80)) + shrinkHorizontally(TfMotion.ComposerStageSizeSpring),
+                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(65)),
                         ) {
                             val compactModel = if (draft != null) draft.model else state.selectedModel
                             val compactShown = catalogModel(compactModel, state.models)
@@ -4076,70 +4119,90 @@ internal fun ConversationComposer(
                                 toolbarHasFocus = false
                             }
                         }
-                        Row(
+                        BoxWithConstraints(
                             Modifier
                                 .fillMaxWidth()
                                 .onFocusChanged { toolbarHasFocus = it.hasFocus }
                                 .then(expandedToolbarPressGuard)
                                 .padding(start = 10.dp, end = 6.dp, top = if (layout.wide) 2.dp else 4.dp, bottom = if (layout.wide) 4.dp else 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            ComposerAttachButton(
-                                onAddUris = onAddAttachmentUris,
-                                enabled = state.canWrite && !state.busy && !waiting,
-                                modifier = Modifier.size(if (layout.wide) 40.dp else 36.dp),
-                                onPickFiles = pickAttachments,
-                                onMenuOpenChange = { attachMenuOpen = it },
-                            )
-                            ComposerPickers(
-                                state,
-                                draft,
-                                onSetRuntimeMode,
-                                onSetModel,
-                                onSetModelOption,
-                                onSetModelFavorite,
-                                modelOpen = modelOpen,
-                                onModelOpenChange = { modelOpen = it },
-                                modifier = Modifier.weight(1f),
-                                registerModelPickerShortcut = false,
-                                onPopupOpenChange = { pickerPopupOpen = it },
-                            )
-                            // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
-                            androidx.compose.animation.AnimatedVisibility(
-                                visible = layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments),
-                                enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring),
-                                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(90)) + shrinkHorizontally(TfMotion.ComposerStageSizeSpring),
-                                label = "composer-follow-up-choice",
-                            ) {
-                                FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send)
-                            }
+                            val toolbarWidth = maxWidth
+                            val wantsFollowUpInline = layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments)
+                            val showFollowUpInline = wantsFollowUpInline && toolbarWidth >= 360.dp
+                            val compactFollowUp = showFollowUpInline && toolbarWidth < 450.dp
                             val showAuxStopExpanded = showsAuxiliaryStopButton(state, draft != null, button.action)
-                            AnimatedVisibility(
-                                visible = showAuxStopExpanded,
-                                enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + scaleIn(TfMotion.SpatialSpring, initialScale = 0.86f),
-                                exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(90)) + scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.86f),
+                            val collapseSecondaryPickers = when {
+                                showFollowUpInline && toolbarWidth < 450.dp -> true
+                                draft != null && toolbarWidth < 290.dp -> true
+                                showAuxStopExpanded && toolbarWidth < 300.dp -> true
+                                toolbarWidth < 260.dp -> true
+                                else -> false
+                            }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                AuxiliaryStopButton(
-                                    enabled = state.canWrite && !stopPending,
-                                    buttonSize = if (layout.wide) 48.dp else 44.dp,
+                                ComposerAttachButton(
+                                    onAddUris = onAddAttachmentUris,
+                                    enabled = state.canWrite && !state.busy && !waiting,
+                                    modifier = Modifier.size(if (layout.wide) 40.dp else 36.dp),
+                                    onPickFiles = pickAttachments,
+                                    onMenuOpenChange = { attachMenuOpen = it },
+                                )
+                                ComposerPickers(
+                                    state,
+                                    draft,
+                                    onSetRuntimeMode,
+                                    onSetModel,
+                                    onSetModelOption,
+                                    onSetModelFavorite,
+                                    modelOpen = modelOpen,
+                                    onModelOpenChange = { modelOpen = it },
+                                    modifier = Modifier.weight(1f),
+                                    registerModelPickerShortcut = false,
+                                    onPopupOpenChange = { pickerPopupOpen = it },
+                                    collapseSecondary = collapseSecondaryPickers,
+                                )
+                                // Wide: the two follow-up deliveries are visible next to the button instead of behind its long press.
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = showFollowUpInline,
+                                    enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring),
+                                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(90)) + shrinkHorizontally(TfMotion.ComposerStageSizeSpring),
+                                    label = "composer-follow-up-choice",
+                                ) {
+                                    FollowUpChoice(button.action, state.canSteer && !compacting, button.enabled, send, compact = compactFollowUp)
+                                }
+                                AnimatedVisibility(
+                                    visible = showAuxStopExpanded,
+                                    enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + scaleIn(TfMotion.SpatialSpring, initialScale = 0.86f),
+                                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(90)) + scaleOut(TfMotion.ComposerStageFloatSpring, targetScale = 0.86f),
+                                ) {
+                                    AuxiliaryStopButton(
+                                        enabled = state.canWrite && !stopPending,
+                                        buttonSize = if (layout.wide) 48.dp else 44.dp,
+                                        stop = stop,
+                                    )
+                                }
+                                PrimaryComposerButton(
+                                    button = button,
+                                    canSteer = state.canSteer,
                                     stop = stop,
+                                    onSend = send,
+                                    onResume = { onResume?.invoke() },
+                                    onSendAndMoveOn = if (sideQuestion == null && !forkTyped) onSendAndMoveOn else null,
                                 )
                             }
-                            PrimaryComposerButton(
-                                button = button,
-                                canSteer = state.canSteer,
-                                stop = stop,
-                                onSend = send,
-                                onResume = { onResume?.invoke() },
-                                onSendAndMoveOn = if (sideQuestion == null && !forkTyped) onSendAndMoveOn else null,
-                            )
                         }
                     }
                 }
             }
             ComposerBorderPillsOverlay(
-                modifier = Modifier.align(Alignment.TopStart).padding(start = 18.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 18.dp, end = 16.dp)
+                    .offset(y = (-6).dp)
+                    .horizontalScroll(rememberScrollState()),
                 reducedMotion = reducedMotion,
                 showWorkTimerPill = showWorkTimerPill,
                 lastWorkStartedAt = pillSnapshot.workStartedAt,
@@ -4232,27 +4295,68 @@ private fun ComposerBorderPillsOverlay(
  * agent cannot be steered right now (then only Queue remains). Every segment is a 48dp touch target around a 32dp pill.
  */
 @Composable
-private fun FollowUpChoice(selected: ComposerPrimary, canSteer: Boolean, enabled: Boolean, onSend: (FollowUpMode?) -> Unit) {
+private fun FollowUpChoice(
+    selected: ComposerPrimary,
+    canSteer: Boolean,
+    enabled: Boolean,
+    onSend: (FollowUpMode?) -> Unit,
+    compact: Boolean = false,
+) {
     Row(Modifier.testTag("follow-up-choice")) {
-        if (canSteer) FollowUpSegment(tr("Steer", "转向引导"), TfIcons.Steer, selected == ComposerPrimary.Steer, enabled,
-            RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp)) { onSend(FollowUpMode.Steer) }
-        FollowUpSegment(tr("Queue", "排队发送"), TfIcons.Queue, selected == ComposerPrimary.Queue || !canSteer, enabled,
-            if (canSteer) RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp) else RoundedCornerShape(16.dp)) { onSend(FollowUpMode.Queue) }
+        if (canSteer) FollowUpSegment(
+            label = tr("Steer", "转向引导"),
+            icon = TfIcons.Steer,
+            selected = selected == ComposerPrimary.Steer,
+            enabled = enabled,
+            shape = RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp),
+            compact = compact,
+        ) { onSend(FollowUpMode.Steer) }
+        FollowUpSegment(
+            label = tr("Queue", "排队发送"),
+            icon = TfIcons.Queue,
+            selected = selected == ComposerPrimary.Queue || !canSteer,
+            enabled = enabled,
+            shape = if (canSteer) RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp) else RoundedCornerShape(16.dp),
+            compact = compact,
+        ) { onSend(FollowUpMode.Queue) }
     }
 }
 
 @Composable
-private fun FollowUpSegment(label: String, icon: ImageVector, selected: Boolean, enabled: Boolean, shape: Shape, onClick: () -> Unit) {
+private fun FollowUpSegment(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    enabled: Boolean,
+    shape: Shape,
+    compact: Boolean = false,
+    onClick: () -> Unit,
+) {
     val c = Tf.colors
     val reducedMotion = rememberAnimationsOff()
     val colorSpec = remember(reducedMotion) { tween<androidx.compose.ui.graphics.Color>(if (reducedMotion) 0 else 160, easing = ComposerEmphasizedDecelerate) }
     val bgColor by animateColorAsState(if (selected) c.text else c.s2, colorSpec, label = "followup-seg-bg")
     val iconColor by animateColorAsState(if (selected) c.bg else c.muted, colorSpec, label = "followup-seg-icon")
     val textColor by animateColorAsState(if (selected) c.bg else c.text, colorSpec, label = "followup-seg-text")
-    Box(Modifier.minimumInteractiveComponentSize().graphicsLayer { alpha = if (enabled) 1f else .4f }.focusRing().handPointer(enabled).clickable(enabled = enabled, role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
-        Row(Modifier.height(32.dp).clip(shape).background(bgColor).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+    Box(
+        Modifier
+            .minimumInteractiveComponentSize()
+            .graphicsLayer { alpha = if (enabled) 1f else .4f }
+            .focusRing()
+            .handPointer(enabled)
+            .semantics { contentDescription = label }
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            Modifier.heightIn(min = 32.dp).clip(shape).background(bgColor).padding(horizontal = if (compact) 8.dp else 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
             Icon(icon, null, Modifier.size(14.dp), tint = iconColor)
-            Text(label, style = TrefoilType.meta, color = textColor, maxLines = 1)
+            if (!compact) {
+                Text(label, style = TrefoilType.meta, color = textColor, maxLines = 1)
+            }
         }
     }
 }
@@ -4322,11 +4426,12 @@ private fun PrimaryComposerButton(
     val sendLift = remember { Animatable(0f) }
     val interaction = remember { MutableInteractionSource() }
     val isPressed by interaction.collectIsPressedAsState()
-    val touchPressScale by animateFloatAsState(
+    val touchPressScaleState = animateFloatAsState(
         targetValue = if (isPressed && !reducedMotion) 0.92f else 1f,
         animationSpec = if (isPressed) TfMotion.PressDownSpring else TfMotion.TactileSpring,
         label = "composer-btn-touch-scale",
     )
+    val latestAction by rememberUpdatedState(button.action)
     var menu by remember { mutableStateOf(false) }
     val (container, content) = when (button.action) {
         ComposerPrimary.Stop -> c.text to c.bg
@@ -4367,7 +4472,7 @@ private fun PrimaryComposerButton(
         Surface(shape = CircleShape, color = animatedContainer, contentColor = animatedContent,
             modifier = Modifier.size(buttonSize)
                 .graphicsLayer {
-                    val combinedScale = pressScale.value * touchPressScale
+                    val combinedScale = pressScale.value * touchPressScaleState.value
                     scaleX = combinedScale
                     scaleY = combinedScale
                     alpha = buttonAlpha
@@ -4385,25 +4490,30 @@ private fun PrimaryComposerButton(
                             onExpandFocus?.invoke()
                             return@combinedClickable
                         }
-                        if (!reducedMotion && button.action != ComposerPrimary.Stop) {
+                        val clickedAction = button.action
+                        if (!reducedMotion && clickedAction != ComposerPrimary.Stop) {
                             scope.launch {
-                                pressScale.snapTo(if (button.action == ComposerPrimary.Resume) 0.88f else 0.86f)
+                                pressScale.snapTo(if (clickedAction == ComposerPrimary.Resume) 0.88f else 0.86f)
                                 pressScale.animateTo(1f, spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium))
                             }
-                            if (button.action != ComposerPrimary.Resume) {
+                            if (clickedAction != ComposerPrimary.Resume) {
                                 scope.launch {
-                                    // Rocket-launch impulse upward through the top of the circle; if the button stays in
-                                    // Send/Queue state instead of morphing into Stop, a fresh arrow glides up from below.
+                                    // Rocket-launch impulse upward through the top of the circle; skip the +0.48 snap-back
+                                    // when Send is about to morph into Stop so the old arrow never ghosts in from below.
                                     sendLift.animateTo(-buttonSizePx * 0.72f, tween(115, easing = ComposerEmphasizedAccelerate))
-                                    sendLift.snapTo(buttonSizePx * 0.48f)
-                                    sendLift.animateTo(0f, spring(dampingRatio = 0.78f, stiffness = 460f))
+                                    if (clickedAction == ComposerPrimary.Send || latestAction == ComposerPrimary.Stop) {
+                                        sendLift.snapTo(0f)
+                                    } else {
+                                        sendLift.snapTo(buttonSizePx * 0.48f)
+                                        sendLift.animateTo(0f, spring(dampingRatio = 0.78f, stiffness = 460f))
+                                    }
                                 }
                             }
                         }
-                        when (button.action) {
+                        when (clickedAction) {
                             ComposerPrimary.Stop -> stop()
                             ComposerPrimary.Resume -> onResume()
-                            else -> onSend(button.action.followUp)
+                            else -> onSend(clickedAction.followUp)
                         }
                     },
                 )) {
@@ -4452,12 +4562,17 @@ private fun PrimaryComposerButton(
                         ComposerPrimary.Send -> TfIcons.Send
                         ComposerPrimary.Resume -> TfIcons.Play
                     }
-                    val liftY = if (action == ComposerPrimary.Stop) 0f else sendLift.value
-                    Icon(actionIcon, null, Modifier.size(22.dp).graphicsLayer { translationY = liftY })
+                    Icon(
+                        actionIcon,
+                        null,
+                        Modifier.size(22.dp).graphicsLayer {
+                            translationY = if (action == ComposerPrimary.Stop) 0f else sendLift.value
+                        },
+                    )
                 }
             }
         }
-        DropdownMenu(menu && hasLongPressMenu, { menu = false }) {
+        TfDropdownMenu(menu && hasLongPressMenu, { menu = false }) {
             if (button.offersAlternate) {
                 DropdownMenuItem(text = { Column { Text(tr("Steer message", "转向引导消息")); Text(if (canSteer) tr("Redirect the running turn now", "立即引导当前运行轮次") else tr("Not supported by this agent right now", "当前代理暂不支持此操作"), style = MaterialTheme.typography.labelSmall, color = c.muted) } },
                     leadingIcon = { Icon(TfIcons.Steer, null, Modifier.size(18.dp), tint = c.muted) }, enabled = canSteer,
@@ -4524,31 +4639,79 @@ internal fun QueuedMessagesStrip(
                 Text(tr("Queue paused", "队列已暂停"), Modifier.weight(1f), style = TrefoilType.meta, color = c.amber)
                 TextButton(onClick = onResume, enabled = canResume && state.canResumeThread) { Text(tr("Resume", "恢复")) }
             }
-            Column(Modifier.heightIn(max = QUEUE_STRIP_MAX_HEIGHT).verticalScroll(rememberScrollState())) {
-                state.queuedMessages.forEachIndexed { index, queued ->
-                    key(queued.runId) {
-                    val moves = queuedRunMoves(state.queuedMessages, index)
-                    Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TelegramDeliveryTicks(UserMessageDeliveryStatus.SentToServer)
-                        Text(pastedSecretReferencesToNames(assistantCitationsToPlainText(queued.text)), Modifier.weight(1f).padding(horizontal = 8.dp), style = TrefoilType.preview, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (moves != QueuedMoves.None) {
-                            TfIconButton(TfIcons.ChevronUp, tr("Move queued message up", "上移排队消息"), { moves.up?.let { onReorder(queued.runId, it.beforeRunId) } }, Modifier.size(32.dp), enabled = canWrite && moves.up != null, iconSize = 16.dp)
-                            TfIconButton(TfIcons.ChevronDown, tr("Move queued message down", "下移排队消息"), { moves.down?.let { onReorder(queued.runId, it.beforeRunId) } }, Modifier.size(32.dp), enabled = canWrite && moves.down != null, iconSize = 16.dp)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val twoLineRow = maxWidth < 380.dp || LocalDensity.current.fontScale >= 1.25f
+                Column(Modifier.heightIn(max = QUEUE_STRIP_MAX_HEIGHT).verticalScroll(rememberScrollState())) {
+                    state.queuedMessages.forEachIndexed { index, queued ->
+                        key(queued.runId) {
+                            val moves = queuedRunMoves(state.queuedMessages, index)
+                            val previewText = pastedSecretReferencesToNames(assistantCitationsToPlainText(queued.text))
+                            if (twoLineRow) {
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 2.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        TelegramDeliveryTicks(UserMessageDeliveryStatus.SentToServer)
+                                        Text(
+                                            previewText,
+                                            Modifier.weight(1f).padding(start = 8.dp, end = 8.dp),
+                                            style = TrefoilType.preview,
+                                            color = c.text,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Row(
+                                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.End,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (moves != QueuedMoves.None) {
+                                            TfIconButton(TfIcons.ChevronUp, tr("Move queued message up", "上移排队消息"), { moves.up?.let { onReorder(queued.runId, it.beforeRunId) } }, Modifier.size(32.dp), enabled = canWrite && moves.up != null, iconSize = 16.dp)
+                                            TfIconButton(TfIcons.ChevronDown, tr("Move queued message down", "下移排队消息"), { moves.down?.let { onReorder(queued.runId, it.beforeRunId) } }, Modifier.size(32.dp), enabled = canWrite && moves.down != null, iconSize = 16.dp)
+                                        }
+                                        TextButton(onClick = { onSteer(queued.runId) }, enabled = canSendNow && queued.canSendNow) { Text(tr("Send now", "立即发送")) }
+                                        if (onEdit != null) {
+                                            TfIconButton(
+                                                Icons.Default.Edit,
+                                                tr("Edit queued message", "编辑排队消息"),
+                                                { editingQueued = queued },
+                                                Modifier.size(36.dp).testTag("edit-queued-${queued.runId}"),
+                                                enabled = canWrite,
+                                                iconSize = 16.dp,
+                                                tint = c.muted,
+                                            )
+                                        }
+                                        TfIconButton(TfIcons.Close, tr("Remove queued message", "移除排队消息"), { onCancel(queued.runId) }, Modifier.size(40.dp), enabled = canWrite, iconSize = 18.dp)
+                                    }
+                                }
+                            } else {
+                                Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    TelegramDeliveryTicks(UserMessageDeliveryStatus.SentToServer)
+                                    Text(previewText, Modifier.weight(1f).padding(horizontal = 8.dp), style = TrefoilType.preview, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (moves != QueuedMoves.None) {
+                                        TfIconButton(TfIcons.ChevronUp, tr("Move queued message up", "上移排队消息"), { moves.up?.let { onReorder(queued.runId, it.beforeRunId) } }, Modifier.size(32.dp), enabled = canWrite && moves.up != null, iconSize = 16.dp)
+                                        TfIconButton(TfIcons.ChevronDown, tr("Move queued message down", "下移排队消息"), { moves.down?.let { onReorder(queued.runId, it.beforeRunId) } }, Modifier.size(32.dp), enabled = canWrite && moves.down != null, iconSize = 16.dp)
+                                    }
+                                    TextButton(onClick = { onSteer(queued.runId) }, enabled = canSendNow && queued.canSendNow) { Text(tr("Send now", "立即发送")) }
+                                    if (onEdit != null) {
+                                        TfIconButton(
+                                            Icons.Default.Edit,
+                                            tr("Edit queued message", "编辑排队消息"),
+                                            { editingQueued = queued },
+                                            Modifier.size(36.dp).testTag("edit-queued-${queued.runId}"),
+                                            enabled = canWrite,
+                                            iconSize = 16.dp,
+                                            tint = c.muted,
+                                        )
+                                    }
+                                    TfIconButton(TfIcons.Close, tr("Remove queued message", "移除排队消息"), { onCancel(queued.runId) }, Modifier.size(40.dp), enabled = canWrite, iconSize = 18.dp)
+                                }
+                            }
                         }
-                        TextButton(onClick = { onSteer(queued.runId) }, enabled = canSendNow && queued.canSendNow) { Text(tr("Send now", "立即发送")) }
-                        if (onEdit != null) {
-                            TfIconButton(
-                                Icons.Default.Edit,
-                                tr("Edit queued message", "编辑排队消息"),
-                                { editingQueued = queued },
-                                Modifier.size(36.dp).testTag("edit-queued-${queued.runId}"),
-                                enabled = canWrite,
-                                iconSize = 16.dp,
-                                tint = c.muted,
-                            )
-                        }
-                        TfIconButton(TfIcons.Close, tr("Remove queued message", "移除排队消息"), { onCancel(queued.runId) }, Modifier.size(40.dp), enabled = canWrite, iconSize = 18.dp)
-                    }
                     }
                 }
             }
@@ -4648,6 +4811,7 @@ private fun ComposerPickers(
     modifier: Modifier = Modifier,
     registerModelPickerShortcut: Boolean = true,
     onPopupOpenChange: (Boolean) -> Unit = {},
+    collapseSecondary: Boolean = false,
 ) {
     LocalRecompositionProbe.current?.invoke("ComposerPickers")
     val c = Tf.colors
@@ -4656,8 +4820,9 @@ private fun ComposerPickers(
     val enabled = state.canWrite && !state.busy
     var modeOpen by remember { mutableStateOf(false) }
     var envOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(modeOpen, envOpen) {
-        onPopupOpenChange(modeOpen || envOpen)
+    var moreOptionsOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(modeOpen, envOpen, moreOptionsOpen) {
+        onPopupOpenChange(modeOpen || envOpen || moreOptionsOpen)
     }
     // Ctrl+Shift+L opens the picker of the conversation on screen, under the model pill's own enabled rule (and not again while it is open).
     if (registerModelPickerShortcut) {
@@ -4666,8 +4831,14 @@ private fun ComposerPickers(
     // The pills are Material Surfaces with onClick: each already has a 48dp touch area around its 32dp look (see ConversationTargetsTest).
     val shown = remember(model, state.models) { catalogModel(model, state.models) }
     val explicit = if (draft != null) draft.modelOptions else state.selectedModelOptions
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Box(Modifier.weight(1f, fill = false)) {
+    val effort = remember(shown, explicit, draft == null) {
+        reasoningChoice(shown, explicit, threadSelection = draft == null)
+    }
+    val reasoning = shown?.reasoning
+    val hasReasoningPill = reasoning != null && effort != null
+    val hasSecondaryOptions = hasReasoningPill || draft != null
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f, fill = false).widthIn(min = 68.dp)) {
             val loading = modelPickerLoading(state.models, state.connection)
             val pillLabel = remember(shown, explicit, loading) { modelPillLabel(shown, explicit, loading) }
             val activeInstanceId = shown?.instanceId ?: model?.instanceId
@@ -4702,42 +4873,114 @@ private fun ComposerPickers(
                 loading = loading, runtimeMode = mode, onSetRuntimeMode = onSetRuntimeMode,
             )
         }
-        val effort = remember(shown, explicit, draft == null) {
-            reasoningChoice(shown, explicit, threadSelection = draft == null)
-        }
-        val reasoning = shown?.reasoning
-        if (reasoning != null && effort != null) {
-            val choices = reasoning.selectableChoices
-            val effortSeparator = tr(": ", "：")
-            val fallbackReasoning = tr("Reasoning", "推理")
-            TfIconPill(TfIcons.effort(effortBarCount(choices.indexOfFirst { it.id == effort.id }, choices.size)), { onModelOpenChange(true) },
-                enabled = enabled && state.models.isNotEmpty(), contentDescription = "${reasoning.label.ifBlank { fallbackReasoning }}$effortSeparator${effort.label}")
-        }
-        if (draft != null) {
+        if (collapseSecondary && hasSecondaryOptions) {
             val onSetEnvMode = LocalThreadEnvModeUi.current.onSetEnvMode
             Box {
-                TfIconPill(mode?.icon ?: TfIcons.Shield, { modeOpen = true }, enabled = enabled, contentDescription = tr("Runtime mode: ${mode?.label ?: "not set"}", "运行模式：${mode?.label ?: "未设置"}"))
-                DropdownMenu(modeOpen, { modeOpen = false }) {
-                    allowedRuntimeModes(model).forEach { option ->
-                        DropdownMenuItem(text = { Column { Text(option.label); Text(option.description, style = MaterialTheme.typography.labelSmall, color = c.muted) } },
-                            leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
-                            onClick = { modeOpen = false; onSetRuntimeMode(option) },
-                            trailingIcon = { if (option == mode) Icon(TfIcons.Check, tr("Selected", "已选择"), Modifier.size(18.dp)) })
+                TfIconPill(
+                    icon = TfIcons.More,
+                    onClick = { moreOptionsOpen = true },
+                    contentDescription = tr("More options", "更多配置"),
+                    modifier = Modifier.testTag("composer-more-options-pill"),
+                    enabled = enabled,
+                )
+                TfDropdownMenu(moreOptionsOpen, { moreOptionsOpen = false }) {
+                    if (hasReasoningPill && reasoning != null && effort != null) {
+                        val choices = reasoning.selectableChoices
+                        val fallbackReasoning = tr("Reasoning", "推理")
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(reasoning.label.ifBlank { fallbackReasoning })
+                                    Text(effort.label, style = MaterialTheme.typography.labelSmall, color = c.muted)
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    TfIcons.effort(effortBarCount(choices.indexOfFirst { it.id == effort.id }, choices.size)),
+                                    null,
+                                    Modifier.size(18.dp),
+                                    tint = c.muted,
+                                )
+                            },
+                            enabled = enabled && state.models.isNotEmpty(),
+                            onClick = {
+                                moreOptionsOpen = false
+                                onModelOpenChange(true)
+                            },
+                        )
+                    }
+                    if (draft != null) {
+                        if (hasReasoningPill) HorizontalDivider(color = c.line)
+                        allowedRuntimeModes(model).forEach { option ->
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(option.label)
+                                        Text(option.description, style = MaterialTheme.typography.labelSmall, color = c.muted)
+                                    }
+                                },
+                                leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
+                                onClick = {
+                                    moreOptionsOpen = false
+                                    onSetRuntimeMode(option)
+                                },
+                                trailingIcon = { if (option == mode) Icon(TfIcons.Check, tr("Selected", "已选择"), Modifier.size(18.dp)) },
+                            )
+                        }
+                        HorizontalDivider(color = c.line)
+                        ThreadEnvMode.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(option.localizedLabel())
+                                        Text(option.localizedDescription(), style = MaterialTheme.typography.labelSmall, color = c.muted)
+                                    }
+                                },
+                                leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
+                                onClick = {
+                                    moreOptionsOpen = false
+                                    onSetEnvMode(option)
+                                },
+                                trailingIcon = { if (option == draft.envMode) Icon(TfIcons.Check, tr("Selected", "已选择"), Modifier.size(18.dp)) },
+                            )
+                        }
                     }
                 }
             }
-            // Only an unlaunched draft chooses where the thread runs; a launched thread keeps its workspace.
-            Box {
-                val envLabel = draft.envMode.localizedLabel()
-                TfIconPill(draft.envMode.icon, { envOpen = true }, enabled = enabled, contentDescription = tr("Workspace: $envLabel", "工作区：$envLabel"))
-                DropdownMenu(envOpen, { envOpen = false }) {
-                    ThreadEnvMode.entries.forEach { option ->
-                        DropdownMenuItem(
-                            text = { Column { Text(option.localizedLabel()); Text(option.localizedDescription(), style = MaterialTheme.typography.labelSmall, color = c.muted) } },
-                            leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
-                            onClick = { envOpen = false; onSetEnvMode(option) },
-                            trailingIcon = { if (option == draft.envMode) Icon(TfIcons.Check, tr("Selected", "已选择"), Modifier.size(18.dp)) },
-                        )
+        } else {
+            if (hasReasoningPill && reasoning != null && effort != null) {
+                val choices = reasoning.selectableChoices
+                val effortSeparator = tr(": ", "：")
+                val fallbackReasoning = tr("Reasoning", "推理")
+                TfIconPill(TfIcons.effort(effortBarCount(choices.indexOfFirst { it.id == effort.id }, choices.size)), { onModelOpenChange(true) },
+                    enabled = enabled && state.models.isNotEmpty(), contentDescription = "${reasoning.label.ifBlank { fallbackReasoning }}$effortSeparator${effort.label}")
+            }
+            if (draft != null) {
+                val onSetEnvMode = LocalThreadEnvModeUi.current.onSetEnvMode
+                Box {
+                    TfIconPill(mode?.icon ?: TfIcons.Shield, { modeOpen = true }, enabled = enabled, contentDescription = tr("Runtime mode: ${mode?.label ?: "not set"}", "运行模式：${mode?.label ?: "未设置"}"))
+                    TfDropdownMenu(modeOpen, { modeOpen = false }) {
+                        allowedRuntimeModes(model).forEach { option ->
+                            DropdownMenuItem(text = { Column { Text(option.label); Text(option.description, style = MaterialTheme.typography.labelSmall, color = c.muted) } },
+                                leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
+                                onClick = { modeOpen = false; onSetRuntimeMode(option) },
+                                trailingIcon = { if (option == mode) Icon(TfIcons.Check, tr("Selected", "已选择"), Modifier.size(18.dp)) })
+                        }
+                    }
+                }
+                // Only an unlaunched draft chooses where the thread runs; a launched thread keeps its workspace.
+                Box {
+                    val envLabel = draft.envMode.localizedLabel()
+                    TfIconPill(draft.envMode.icon, { envOpen = true }, enabled = enabled, contentDescription = tr("Workspace: $envLabel", "工作区：$envLabel"))
+                    TfDropdownMenu(envOpen, { envOpen = false }) {
+                        ThreadEnvMode.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Column { Text(option.localizedLabel()); Text(option.localizedDescription(), style = MaterialTheme.typography.labelSmall, color = c.muted) } },
+                                leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
+                                onClick = { envOpen = false; onSetEnvMode(option) },
+                                trailingIcon = { if (option == draft.envMode) Icon(TfIcons.Check, tr("Selected", "已选择"), Modifier.size(18.dp)) },
+                            )
+                        }
                     }
                 }
             }
@@ -5998,15 +6241,22 @@ private fun ConversationBottomDock(
                                 onReplaceAttachment = onComposerReplaceAttachment,
                                 onSendAndMoveOn = onComposerSendAndMoveOn,
                                 fusedTopHeader = if (fuseTodoWithComposer && dockedTodoList != null) ({
-                                    val pillClearance by animateDpAsState(
+                                    val pillClearanceState = animateDpAsState(
                                         targetValue = if (showTodoWorkTimer || showTodoAgents) 8.dp else 0.dp,
                                         animationSpec = if (reducedMotion) tween(0) else TfMotion.ComposerStageDpSpring,
                                         label = "fused-todo-pill-clearance",
                                     )
-                                    Column(Modifier.fillMaxWidth()) {
-                                        if (pillClearance > 0.dp) {
-                                            Spacer(Modifier.height(pillClearance))
-                                        }
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .layout { measurable, constraints ->
+                                                val topPx = pillClearanceState.value.roundToPx().coerceAtLeast(0)
+                                                val placeable = measurable.measure(constraints.offset(vertical = -topPx))
+                                                layout(placeable.width, constraints.constrainHeight(placeable.height + topPx)) {
+                                                    placeable.placeRelative(0, topPx)
+                                                }
+                                            },
+                                    ) {
                                         DockedTodoProgressBar(
                                             todoList = dockedTodoList,
                                             onTuck = { setTodoTucked(true) },
@@ -6964,8 +7214,46 @@ private class ActiveRunStartOrdinalMemo {
 }
 
 /**
- * Tracks assistant message count across streaming text deltas using an identity fast-path and a
- * rolling structural hash over every item's `(id, role, ordinal)` so mid-list replacements never hit stale cache.
+ * Memoizes [messageMetadataIds] with an O(1) streaming-tail fast path:
+ * when only the trailing streaming assistant message's text grew and its ID/role/runId did not change,
+ * the metadata ID set cannot change, so we reuse the exact previous [Set] instance without scanning.
+ */
+private class MessageMetadataIdsMemo {
+    private val setMemo = StableSetMemo<String>()
+    private var lastEntries: List<ConversationEntry>? = null
+    private var lastMessages: List<ConversationMessage>? = null
+    private var lastActiveRunId: String? = null
+    private var cached: Set<String> = emptySet()
+
+    fun resolve(
+        entries: List<ConversationEntry>,
+        messages: List<ConversationMessage>,
+        activeRunId: String?,
+    ): Set<String> {
+        val prevEntries = lastEntries
+        val prevMessages = lastMessages
+        if (prevEntries != null && prevMessages != null && activeRunId == lastActiveRunId) {
+            val entriesTailOnly = prevEntries === entries || isStreamingAssistantEntryTailOnlyChange(prevEntries, entries)
+            val messagesTailOnly = prevMessages === messages || isStreamingAssistantTailTextOnlyChange(prevMessages, messages)
+            if (entriesTailOnly && messagesTailOnly) {
+                lastEntries = entries
+                lastMessages = messages
+                return cached
+            }
+        }
+        val next = setMemo.stabilize(messageMetadataIds(entries, messages, activeRunId))
+        lastEntries = entries
+        lastMessages = messages
+        lastActiveRunId = activeRunId
+        cached = next
+        return next
+    }
+}
+
+/**
+ * Tracks assistant message count across streaming text deltas using an identity fast-path, an O(1)
+ * 3-point prefix streaming-tail guard, and a rolling structural hash fallback over every item's
+ * `(id, role, ordinal)` so mid-list replacements never hit stale cache.
  */
 private class AssistantMessageCountMemo {
     private var lastMessages: List<ConversationMessage>? = null
@@ -6974,7 +7262,8 @@ private class AssistantMessageCountMemo {
     private var cachedCount: Int = 0
 
     fun resolve(messages: List<ConversationMessage>): Int {
-        if (messages === lastMessages) return cachedCount
+        val prev = lastMessages
+        if (messages === prev) return cachedCount
         val size = messages.size
         if (size == 0) {
             lastMessages = messages
@@ -6982,6 +7271,14 @@ private class AssistantMessageCountMemo {
             lastHash = 0
             cachedCount = 0
             return 0
+        }
+        if (prev != null && isSameListPrefixByThreePointSample(prev, messages)) {
+            val prevLast = prev.last()
+            val nextLast = messages.last()
+            if (prevLast.id == nextLast.id && prevLast.role == nextLast.role && prevLast.ordinal == nextLast.ordinal) {
+                lastMessages = messages
+                return cachedCount
+            }
         }
         var hash = size
         var count = 0
@@ -7030,7 +7327,8 @@ private class UserMessagesFingerprintMemo {
     private var cached: UserMessagesFingerprint = UserMessagesFingerprint(null, null, null)
 
     fun resolve(messages: List<ConversationMessage>): UserMessagesFingerprint {
-        if (messages === lastMessages) return cached
+        val prev = lastMessages
+        if (messages === prev) return cached
         val size = messages.size
         if (size == 0) {
             lastMessages = messages
@@ -7040,6 +7338,18 @@ private class UserMessagesFingerprintMemo {
                 cached = UserMessagesFingerprint(null, null, null)
             }
             return cached
+        }
+        if (prev != null && isSameListPrefixByThreePointSample(prev, messages)) {
+            val prevLast = prev.last()
+            val nextLast = messages.last()
+            if (prevLast.role != "user" && nextLast.role != "user" &&
+                prevLast.id == nextLast.id &&
+                prevLast.role == nextLast.role &&
+                prevLast.ordinal == nextLast.ordinal
+            ) {
+                lastMessages = messages
+                return cached
+            }
         }
         var hash = size
         var lastUser: ConversationMessage? = null
@@ -7242,7 +7552,9 @@ private fun rememberSharedConversationAnimations(
     } else {
         rememberSharedWorkingSpinnerAngle(hasActiveSpinners)
     }
-    val shimmerProgress = if (!inForeground) {
+    val shimmerProgress = if (isWatchMode) {
+        null
+    } else if (!inForeground) {
         PausedZeroAnimationState
     } else {
         LocalSharedLiveStatusShimmerProgress.current ?: rememberSharedLiveStatusShimmerProgress(shimmerActive)
@@ -7286,6 +7598,7 @@ private fun ConversationBottomFollowEffect(
     LaunchedEffect(list) {
         var lastHeight = -1
         var wasAtEnd = true
+        var imeShrinkingUntilMillis = 0L
         snapshotFlow {
             val info = list.layoutInfo
             val height = info.viewportSize.height
@@ -7308,12 +7621,19 @@ private fun ConversationBottomFollowEffect(
                 canFollow = canFollow,
             )
         }.collect { sample ->
-            val shrinking = sample.height < lastHeight && lastHeight > 0
+            val nowMs = System.currentTimeMillis()
+            val shrinkingNow = sample.height < lastHeight && lastHeight > 0
+            if (shrinkingNow) {
+                // Keep shrink state sticky for ~120ms so 120Hz display frames sitting between 60Hz IME animation
+                // steps (`sample.height == lastHeight`) never overwrite `wasAtEnd` to false and break follow.
+                imeShrinkingUntilMillis = nowMs + 120L
+            }
+            val inImeShrinkWindow = shrinkingNow || nowMs < imeShrinkingUntilMillis
             val shouldFollow = sample.canFollow &&
                 !sample.atEnd &&
                 sample.total > 0 &&
                 sample.overflow != 0 &&
-                (!shrinking || wasAtEnd)
+                (!inImeShrinkWindow || wasAtEnd)
             if (shouldFollow) {
                 if (sample.overflow > 0) {
                     list.dispatchRawDelta(sample.overflow.toFloat())
@@ -7328,10 +7648,10 @@ private fun ConversationBottomFollowEffect(
                         }
                     }
                 }
-                if (!shrinking) {
+                if (!inImeShrinkWindow) {
                     wasAtEnd = !list.canScrollForward
                 }
-            } else if (!shrinking) {
+            } else if (!inImeShrinkWindow) {
                 wasAtEnd = sample.atEnd
             }
             lastHeight = sample.height
@@ -7499,24 +7819,40 @@ private fun allocateUniqueTimelineKey(base: String, used: MutableSet<String>): S
 
 private val EmptyTimelineUniqueKeys = TimelineUniqueKeys(emptyList(), emptyList(), emptyList(), null, null)
 
-/** Precomputes globally unique, stable LazyColumn item keys so duplicate backend IDs can never crash LazyColumn. */
-@Composable
-private fun rememberTimelineUniqueKeys(
-    enabled: Boolean = true,
-    shownBefore: List<ConversationEntry>,
-    shownAfter: List<ConversationEntry>,
-    requests: List<RuntimeRequest>,
-    headerKeyBase: String?,
-    optimisticKeyBase: String?,
-): TimelineUniqueKeys {
-    if (!enabled) return EmptyTimelineUniqueKeys
-    return remember(shownBefore, shownAfter, requests, headerKeyBase, optimisticKeyBase) {
-        val used = HashSet<String>(shownBefore.size + shownAfter.size + requests.size + TIMELINE_RESERVED_KEYS.size + 4)
-        used.addAll(TIMELINE_RESERVED_KEYS)
-        val before = ArrayList<String>(shownBefore.size)
-        for (i in shownBefore.indices) {
-            before.add(allocateUniqueTimelineKey(shownBefore[i].key, used))
+private class BeforeTimelineUniqueKeysCache(
+    val keys: List<String>,
+    val used: Set<String>,
+)
+
+private class TimelineUniqueKeysTailMemo {
+    private var lastBeforeCache: BeforeTimelineUniqueKeysCache? = null
+    private var lastAfter: List<ConversationEntry>? = null
+    private var lastRequests: List<RuntimeRequest>? = null
+    private var lastHeaderKeyBase: String? = null
+    private var lastOptimisticKeyBase: String? = null
+    private var cached: TimelineUniqueKeys = EmptyTimelineUniqueKeys
+
+    fun resolve(
+        beforeCache: BeforeTimelineUniqueKeysCache,
+        shownAfter: List<ConversationEntry>,
+        requests: List<RuntimeRequest>,
+        headerKeyBase: String?,
+        optimisticKeyBase: String?,
+    ): TimelineUniqueKeys {
+        val prevAfter = lastAfter
+        if (lastBeforeCache === beforeCache &&
+            lastRequests === requests &&
+            lastHeaderKeyBase == headerKeyBase &&
+            lastOptimisticKeyBase == optimisticKeyBase &&
+            prevAfter != null &&
+            (prevAfter === shownAfter ||
+                (isSameListPrefixByThreePointSample(prevAfter, shownAfter) && prevAfter.last().key == shownAfter.last().key))
+        ) {
+            lastAfter = shownAfter
+            return cached
         }
+        val used = HashSet<String>(beforeCache.used.size + shownAfter.size + requests.size + 4)
+        used.addAll(beforeCache.used)
         val header = headerKeyBase?.let { allocateUniqueTimelineKey(it, used) }
         val after = ArrayList<String>(shownAfter.size)
         for (i in shownAfter.indices) {
@@ -7527,7 +7863,58 @@ private fun rememberTimelineUniqueKeys(
         for (i in requests.indices) {
             reqKeys.add(allocateUniqueTimelineKey("request:${requests[i].id}", used))
         }
-        TimelineUniqueKeys(before, after, reqKeys, header, optimistic)
+        val next = TimelineUniqueKeys(beforeCache.keys, after, reqKeys, header, optimistic)
+        lastBeforeCache = beforeCache
+        lastAfter = shownAfter
+        lastRequests = requests
+        lastHeaderKeyBase = headerKeyBase
+        lastOptimisticKeyBase = optimisticKeyBase
+        cached = next
+        return next
+    }
+}
+
+/** Precomputes globally unique, stable LazyColumn item keys so duplicate backend IDs can never crash LazyColumn. */
+@Composable
+private fun rememberTimelineUniqueKeys(
+    enabled: Boolean = true,
+    shownBefore: List<ConversationEntry>,
+    shownAfter: List<ConversationEntry>,
+    requests: List<RuntimeRequest>,
+    headerKeyBase: String?,
+    optimisticKeyBase: String?,
+): TimelineUniqueKeys {
+    val beforeMemo = remember {
+        object {
+            var lastBefore: List<ConversationEntry>? = null
+            var cached: BeforeTimelineUniqueKeysCache = BeforeTimelineUniqueKeysCache(emptyList(), TIMELINE_RESERVED_KEYS)
+            fun resolve(entries: List<ConversationEntry>): BeforeTimelineUniqueKeysCache {
+                val prev = lastBefore
+                if (prev != null &&
+                    (prev === entries ||
+                        (isSameListPrefixByThreePointSample(prev, entries) && prev.last().key == entries.last().key))
+                ) {
+                    lastBefore = entries
+                    return cached
+                }
+                val used = HashSet<String>(entries.size + TIMELINE_RESERVED_KEYS.size + 4)
+                used.addAll(TIMELINE_RESERVED_KEYS)
+                val beforeKeys = ArrayList<String>(entries.size)
+                for (i in entries.indices) {
+                    beforeKeys.add(allocateUniqueTimelineKey(entries[i].key, used))
+                }
+                val next = BeforeTimelineUniqueKeysCache(beforeKeys, used)
+                lastBefore = entries
+                cached = next
+                return next
+            }
+        }
+    }
+    val tailMemo = remember { TimelineUniqueKeysTailMemo() }
+    if (!enabled) return EmptyTimelineUniqueKeys
+    val beforeCache = remember(beforeMemo, shownBefore) { beforeMemo.resolve(shownBefore) }
+    return remember(tailMemo, beforeCache, shownAfter, requests, headerKeyBase, optimisticKeyBase) {
+        tailMemo.resolve(beforeCache, shownAfter, requests, headerKeyBase, optimisticKeyBase)
     }
 }
 

@@ -212,9 +212,74 @@ internal fun compareUnsignedDigitStrings(a: String, b: String): Int {
 }
 
 private class RollingNumericHistory {
-    var prevSlots: List<String> = emptyList()
-    var prevDirections: BooleanArray = BooleanArray(0)
-    var maxSeenDigitsPerSlot: IntArray = IntArray(0)
+    var prevSlotsByKey: Map<String, String> = emptyMap()
+    var prevDirectionsByKey: Map<String, Boolean> = emptyMap()
+    var maxSeenDigitsByKey: Map<String, Int> = emptyMap()
+}
+
+private fun extractTrailingSlotUnit(nextStaticText: String?): String? {
+    if (nextStaticText.isNullOrEmpty()) return null
+    val s = nextStaticText
+    fun boundaryAfter(len: Int): Boolean =
+        len >= s.length || !(s[len] in 'a'..'z' || s[len] in 'A'..'Z')
+    return when {
+        s.startsWith("ms") && boundaryAfter(2) -> "ms"
+        s.startsWith("小时") -> "h"
+        s.startsWith("时") -> "h"
+        s.startsWith("分") -> "m"
+        s.startsWith("秒") -> "s"
+        s.startsWith("天") -> "d"
+        s[0] == '%' -> "%"
+        (s[0] == 'h' || s[0] == 'm' || s[0] == 's' || s[0] == 'd') && boundaryAfter(1) -> s[0].toString()
+        else -> null
+    }
+}
+
+/**
+ * Anchors each numeric slot by its trailing unit (e.g. `h`, `m`, `s`, `%`) or right-to-left index
+ * so prepending a higher unit (e.g. `59s -> 1m 00s`, `59m 59s -> 1h 0m 0s`) keeps the seconds slot
+ * stably keyed while the newly added minute/hour slot slides in cleanly without reversing `59 -> 1`.
+ */
+internal fun resolveRollingSlotKeys(tokens: List<RollingNumericToken>): List<String> {
+    val digitPositions = ArrayList<Int>(4)
+    for (i in tokens.indices) {
+        if (tokens[i] is RollingNumericToken.Digits) {
+            digitPositions.add(i)
+        }
+    }
+    val count = digitPositions.size
+    if (count == 0) return emptyList()
+
+    val units = arrayOfNulls<String>(count)
+    val unitTotals = HashMap<String, Int>(4)
+    for (slotIdx in 0 until count) {
+        val nextToken = tokens.getOrNull(digitPositions[slotIdx] + 1) as? RollingNumericToken.Static
+        val unit = extractTrailingSlotUnit(nextToken?.text)
+        units[slotIdx] = unit
+        if (unit != null) {
+            unitTotals[unit] = (unitTotals[unit] ?: 0) + 1
+        }
+    }
+
+    val unitFromRightSeen = HashMap<String, Int>(4)
+    val keys = arrayOfNulls<String>(count)
+    for (slotIdx in count - 1 downTo 0) {
+        val idxFromRight = count - 1 - slotIdx
+        val unit = units[slotIdx]
+        keys[slotIdx] = if (unit != null) {
+            val total = unitTotals[unit] ?: 1
+            if (total == 1) {
+                "slot-unit-$unit"
+            } else {
+                val occ = unitFromRightSeen[unit] ?: 0
+                unitFromRightSeen[unit] = occ + 1
+                "slot-unit-$unit-r$occ"
+            }
+        } else {
+            "slot-r$idxFromRight"
+        }
+    }
+    return List(count) { keys[it]!! }
 }
 
 /**
@@ -262,6 +327,53 @@ internal fun resolveRollingSlotDirections(
             val sep = precedingSeparator[i]
             val linkedToPrevious = i > 0 && isCarrySeparator(sep)
             directions[i] = if (linkedToPrevious) (changedDirection[i - 1] ?: directions[i - 1]) else true
+        }
+    }
+    return directions
+}
+
+private fun resolveRollingSlotDirectionsByKey(
+    tokens: List<RollingNumericToken>,
+    slotKeys: List<String>,
+    prevSlotsByKey: Map<String, String>,
+    prevDirectionsByKey: Map<String, Boolean>,
+): BooleanArray {
+    val digitTokens = tokens.filterIsInstance<RollingNumericToken.Digits>()
+    val count = digitTokens.size
+    val directions = BooleanArray(count) { idx -> prevDirectionsByKey[slotKeys[idx]] ?: true }
+    if (prevSlotsByKey.isEmpty()) return directions
+
+    val precedingSeparator = arrayOfNulls<String>(count)
+    for (i in tokens.indices) {
+        val token = tokens[i]
+        if (token is RollingNumericToken.Digits && i > 0) {
+            val prev = tokens[i - 1]
+            if (prev is RollingNumericToken.Static) {
+                precedingSeparator[token.slotIndex] = prev.text
+            }
+        }
+    }
+
+    val changedDirection = arrayOfNulls<Boolean>(count)
+    for (i in 0 until count) {
+        val key = slotKeys[i]
+        val curr = digitTokens[i].digits
+        val prev = prevSlotsByKey[key]
+        val sep = precedingSeparator[i]
+        val linkedToPrevious = i > 0 && isCarrySeparator(sep)
+        if (prev != null && prev != curr) {
+            val cmp = compareUnsignedDigitStrings(curr, prev)
+            val naturalDir = cmp >= 0
+            val carryDir = if (linkedToPrevious) changedDirection[i - 1] else null
+            val resolved = carryDir ?: naturalDir
+            directions[i] = resolved
+            changedDirection[i] = resolved
+        } else if (prev == null) {
+            // A newly prepended higher-order unit (e.g. `1m` appearing before `00s`) rolls upward
+            // and propagates carry direction so `59s -> 00s` rolls forward instead of backward.
+            val resolved = if (linkedToPrevious) (changedDirection[i - 1] ?: directions[i - 1]) else true
+            directions[i] = resolved
+            changedDirection[i] = resolved
         }
     }
     return directions
@@ -321,27 +433,31 @@ internal fun RollingNumericText(
     }
 
     val history = remember { RollingNumericHistory() }
+    val slotKeys = remember(tokens) { resolveRollingSlotKeys(tokens) }
     val currentDigitSlots = remember(tokens) {
         tokens.filterIsInstance<RollingNumericToken.Digits>().map { it.digits }
     }
+    val hadPreviousRender = remember(tokens) { history.prevSlotsByKey.isNotEmpty() }
     val directions = remember(tokens) {
-        resolveRollingSlotDirections(tokens, history.prevSlots, history.prevDirections)
+        resolveRollingSlotDirectionsByKey(tokens, slotKeys, history.prevSlotsByKey, history.prevDirectionsByKey)
     }
-    val prevMaxDigitsSnapshot = remember(tokens) { history.maxSeenDigitsPerSlot }
+    val prevMaxDigitsSnapshot = remember(tokens) { history.maxSeenDigitsByKey }
 
     SideEffect {
-        history.prevSlots = currentDigitSlots
-        history.prevDirections = directions
-        val existingMax = history.maxSeenDigitsPerSlot
-        val needsMaxUpdate = existingMax.size != currentDigitSlots.size ||
-            currentDigitSlots.indices.any { idx -> currentDigitSlots[idx].length > existingMax[idx] }
-        if (needsMaxUpdate) {
-            history.maxSeenDigitsPerSlot = IntArray(currentDigitSlots.size) { idx ->
-                val currLen = currentDigitSlots[idx].length
-                val prevMax = existingMax.getOrElse(idx) { currLen }
-                maxOf(prevMax, currLen)
-            }
+        val nextPrevSlots = HashMap<String, String>(currentDigitSlots.size)
+        val nextPrevDirs = HashMap<String, Boolean>(currentDigitSlots.size)
+        val nextMaxDigits = HashMap<String, Int>(currentDigitSlots.size)
+        for (idx in currentDigitSlots.indices) {
+            val k = slotKeys[idx]
+            val currLen = currentDigitSlots[idx].length
+            nextPrevSlots[k] = currentDigitSlots[idx]
+            nextPrevDirs[k] = directions[idx]
+            val prevMax = history.maxSeenDigitsByKey[k] ?: currLen
+            nextMaxDigits[k] = maxOf(prevMax, currLen)
         }
+        history.prevSlotsByKey = nextPrevSlots
+        history.prevDirectionsByKey = nextPrevDirs
+        history.maxSeenDigitsByKey = nextMaxDigits
     }
 
     val lastTokenIndex = tokens.lastIndex
@@ -371,11 +487,12 @@ internal fun RollingNumericText(
 
                 is RollingNumericToken.Digits -> {
                     val slotIdx = token.slotIndex
+                    val slotKey = slotKeys[slotIdx]
                     val slotIncreasing = rememberUpdatedState(directions.getOrElse(slotIdx) { true })
-                    val prevMaxDigits = prevMaxDigitsSnapshot.getOrElse(slotIdx) { token.digits.length }
+                    val prevMaxDigits = prevMaxDigitsSnapshot[slotKey] ?: if (hadPreviousRender) 0 else token.digits.length
                     val digits = token.digits
                     val len = digits.length
-                    key("slot-$slotIdx") {
+                    key(slotKey) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             for (i in 0 until len) {
                                 val digitChar = digits[i]

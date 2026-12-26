@@ -270,7 +270,7 @@ internal fun SelectionMore(
         if (single != null) {
             ThreadActionsDropdown(state, single, onAction, open, { open = it }, leadingItems = groupItems)
         } else {
-            DropdownMenu(open, { open = false }) {
+            TfDropdownMenu(open, { open = false }) {
                 groupItems?.invoke(this) { open = false }
             }
         }

@@ -45,7 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -460,7 +460,7 @@ private fun InboxMachineCard(
         contentColor = c.text,
         border = BorderStroke(1.dp, if (selected) c.accent else c.line),
         modifier = Modifier
-            .widthIn(min = 216.dp, max = 280.dp)
+            .widthIn(min = 180.dp, max = 280.dp)
             .focusRing(shape)
             .handPointer(),
     ) {
@@ -729,34 +729,39 @@ private fun LazyListScope.inboxGroupSection(
                 .fillMaxWidth()
                 .clip(shape)
                 .background(c.s1)
-                .drawWithContent {
-                    drawContent()
-                    val stroke = 1.dp.toPx()
-                    val half = stroke / 2f
+                .drawWithCache {
+                    val strokePx = 1.dp.toPx()
+                    val half = strokePx / 2f
                     val radius = 16.dp.toPx()
-                    if (isFirst && isLast) {
-                        drawRoundRect(
-                            color = borderColor,
-                            topLeft = Offset(half, half),
-                            size = Size(size.width - stroke, size.height - stroke),
-                            cornerRadius = CornerRadius(radius, radius),
-                            style = Stroke(width = stroke),
-                        )
-                    } else {
-                        // Left & right card borders
-                        drawLine(borderColor, Offset(half, 0f), Offset(half, size.height), strokeWidth = stroke)
-                        drawLine(borderColor, Offset(size.width - half, 0f), Offset(size.width - half, size.height), strokeWidth = stroke)
-                        if (isFirst) {
-                            drawLine(borderColor, Offset(radius, half), Offset(size.width - radius, half), strokeWidth = stroke)
-                            drawArc(borderColor, 180f, 90f, false, Offset(half, half), Size(radius * 2, radius * 2), style = Stroke(stroke))
-                            drawArc(borderColor, 270f, 90f, false, Offset(size.width - radius * 2 - half, half), Size(radius * 2, radius * 2), style = Stroke(stroke))
+                    val stroke = Stroke(width = strokePx)
+                    val cornerSize = Size(radius * 2, radius * 2)
+                    val roundRectSize = Size(size.width - strokePx, size.height - strokePx)
+                    onDrawWithContent {
+                        drawContent()
+                        if (isFirst && isLast) {
+                            drawRoundRect(
+                                color = borderColor,
+                                topLeft = Offset(half, half),
+                                size = roundRectSize,
+                                cornerRadius = CornerRadius(radius, radius),
+                                style = stroke,
+                            )
                         } else {
-                            drawLine(dividerColor, Offset(0f, half), Offset(size.width, half), strokeWidth = stroke)
-                        }
-                        if (isLast) {
-                            drawLine(borderColor, Offset(radius, size.height - half), Offset(size.width - radius, size.height - half), strokeWidth = stroke)
-                            drawArc(borderColor, 90f, 90f, false, Offset(half, size.height - radius * 2 - half), Size(radius * 2, radius * 2), style = Stroke(stroke))
-                            drawArc(borderColor, 0f, 90f, false, Offset(size.width - radius * 2 - half, size.height - radius * 2 - half), Size(radius * 2, radius * 2), style = Stroke(stroke))
+                            // Left & right card borders
+                            drawLine(borderColor, Offset(half, 0f), Offset(half, size.height), strokeWidth = strokePx)
+                            drawLine(borderColor, Offset(size.width - half, 0f), Offset(size.width - half, size.height), strokeWidth = strokePx)
+                            if (isFirst) {
+                                drawLine(borderColor, Offset(radius, half), Offset(size.width - radius, half), strokeWidth = strokePx)
+                                drawArc(borderColor, 180f, 90f, false, Offset(half, half), cornerSize, style = stroke)
+                                drawArc(borderColor, 270f, 90f, false, Offset(size.width - radius * 2 - half, half), cornerSize, style = stroke)
+                            } else {
+                                drawLine(dividerColor, Offset(0f, half), Offset(size.width, half), strokeWidth = strokePx)
+                            }
+                            if (isLast) {
+                                drawLine(borderColor, Offset(radius, size.height - half), Offset(size.width - radius, size.height - half), strokeWidth = strokePx)
+                                drawArc(borderColor, 90f, 90f, false, Offset(half, size.height - radius * 2 - half), cornerSize, style = stroke)
+                                drawArc(borderColor, 0f, 90f, false, Offset(size.width - radius * 2 - half, size.height - radius * 2 - half), cornerSize, style = stroke)
+                            }
                         }
                     }
                 },

@@ -268,7 +268,7 @@ fun StreamWebView(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(c.bg)
+            .background(c.screenBg)
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {

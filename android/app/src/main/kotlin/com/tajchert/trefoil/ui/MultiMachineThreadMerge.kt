@@ -185,8 +185,50 @@ internal fun mergeMultiMachineThreads(
     nowMillis: Long,
     currentRefreshing: Boolean = false,
     parseEpoch: (String?) -> Long? = ::parsedTimestamp,
+): MultiMachineMergedList = mergeMultiMachineThreads(
+    currentEnvironment = currentSlice.environment,
+    currentConnection = currentSlice.connection,
+    currentShellLive = currentSlice.shellLive,
+    currentShellLoaded = currentSlice.shellLoaded,
+    currentProjects = currentSlice.projects,
+    currentThreads = currentSlice.threads,
+    currentRowProviders = currentSlice.rowProviders,
+    effectiveScopeIds = effectiveScopeIds,
+    savedEnvironments = savedEnvironments,
+    aggregation = aggregation,
+    selectedProjectKey = selectedProjectKey,
+    query = query,
+    filter = filter,
+    nowMillis = nowMillis,
+    currentRefreshing = currentRefreshing,
+    currentSyncing = threadListSyncing(currentSlice, currentRefreshing),
+    parseEpoch = parseEpoch,
+)
+
+/**
+ * Narrow-dependency overload avoiding capturing the entire [ThreadListStateSlice] (such as hostPressure,
+ * olderSettled, or archived state) inside Compose remember/cache keys.
+ */
+internal fun mergeMultiMachineThreads(
+    currentEnvironment: SavedEnvironment?,
+    currentConnection: ConnectionStatus,
+    currentShellLive: Boolean,
+    currentShellLoaded: Boolean,
+    currentProjects: List<Project>,
+    currentThreads: List<ThreadSummary>,
+    currentRowProviders: List<ProviderInstance>,
+    effectiveScopeIds: Set<String>,
+    savedEnvironments: List<SavedEnvironment>,
+    aggregation: InboxAggregationResult,
+    selectedProjectKey: String?,
+    query: String,
+    filter: ThreadFilter,
+    nowMillis: Long,
+    currentRefreshing: Boolean = false,
+    currentSyncing: Boolean = false,
+    parseEpoch: (String?) -> Long? = ::parsedTimestamp,
 ): MultiMachineMergedList {
-    val currentEnvId = currentSlice.environment?.id
+    val currentEnvId = currentEnvironment?.id
     val snapshotById = aggregation.snapshots.associateBy { it.environmentId }
     val statusById = aggregation.machines.associateBy { it.environmentId }
     val savedById = savedEnvironments.associateBy { it.id }
@@ -207,17 +249,17 @@ internal fun mergeMultiMachineThreads(
 
     for (envId in orderedIds) {
         val isCurrent = envId == currentEnvId
-        val saved = savedById[envId] ?: currentSlice.environment?.takeIf { it.id == envId }
+        val saved = savedById[envId] ?: currentEnvironment?.takeIf { it.id == envId }
         val snap: InboxMachineSnapshot? = snapshotById[envId]
         val status: InboxMachineStatus? = statusById[envId]
         val envName = saved?.name ?: snap?.environmentName ?: status?.environmentName ?: envId
         val isSsh = saved?.ssh != null || snap?.isSsh == true || status?.isSsh == true
         val syncState = when {
-            isCurrent && (currentRefreshing || threadListSyncing(currentSlice, currentRefreshing)) ->
+            isCurrent && (currentRefreshing || currentSyncing) ->
                 InboxMachineSyncState.Refreshing
-            isCurrent && currentSlice.connection == ConnectionStatus.Connected && (currentSlice.shellLive || currentSlice.shellLoaded) ->
+            isCurrent && currentConnection == ConnectionStatus.Connected && (currentShellLive || currentShellLoaded) ->
                 InboxMachineSyncState.Live
-            isCurrent && currentSlice.connection == ConnectionStatus.Error ->
+            isCurrent && currentConnection == ConnectionStatus.Error ->
                 InboxMachineSyncState.Error
             isCurrent ->
                 InboxMachineSyncState.Cached
@@ -228,13 +270,13 @@ internal fun mergeMultiMachineThreads(
         }
 
         val machineProjects: List<Project> = if (isCurrent) {
-            if (currentSlice.projects.isNotEmpty() || currentSlice.shellLoaded) currentSlice.projects
+            if (currentProjects.isNotEmpty() || currentShellLoaded) currentProjects
             else snap?.projects.orEmpty()
         } else {
             snap?.projects.orEmpty()
         }
         val machineThreads: List<ThreadSummary> = if (isCurrent) {
-            if (currentSlice.threads.isNotEmpty() || currentSlice.shellLoaded) currentSlice.threads
+            if (currentThreads.isNotEmpty() || currentShellLoaded) currentThreads
             else snap?.threads.orEmpty()
         } else {
             snap?.threads.orEmpty()
@@ -246,7 +288,7 @@ internal fun mergeMultiMachineThreads(
         }
 
         val machineProviders = if (isCurrent) {
-            currentSlice.rowProviders
+            currentRowProviders
         } else {
             cachedStableProvidersForChrome(envId, snap?.providers.orEmpty())
         }

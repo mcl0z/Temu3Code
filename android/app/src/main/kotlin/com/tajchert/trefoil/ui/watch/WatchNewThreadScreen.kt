@@ -419,7 +419,7 @@ internal fun WatchNewThreadScreen(
                         Surface(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(34.dp)
+                                .heightIn(min = 34.dp)
                                 .tactileSpringPress(enabled = !launchingProject, pressedScale = 0.93f)
                                 .clip(RoundedCornerShape(16.dp))
                                 .clickable(enabled = !launchingProject) { chosenEnvWire = option.wire },

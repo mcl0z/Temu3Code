@@ -1,5 +1,10 @@
 package com.tajchert.trefoil.ui.adaptive
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.absolutePadding
@@ -28,6 +33,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.currentCompositeKeyHashCode
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -37,6 +43,7 @@ import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -51,16 +58,54 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.tajchert.trefoil.ui.LocalUnscaledDensity
 import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.platform.platformScreenHeightDp
+import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
+import com.tajchert.trefoil.ui.rememberAnimationsOff
+import kotlinx.coroutines.launch
 
 /** True when a sheet should open as a centred dialog: the window (not the pane) is at least [AdaptiveSpec.DialogMinWindowWidth] wide. */
 internal fun usesDialog(windowWidthDp: Float): Boolean = windowWidthDp >= AdaptiveSpec.DialogMinWindowWidth
 
-/** Current window size in unscaled dp (zero before the window is measured, which picks the sheet). */
+/** Current window size in unscaled physical dp (zero before the window is measured, which picks the sheet). */
 @Composable
 internal fun windowSizeDp(): DpSize {
     val size = LocalWindowInfo.current.containerSize
     val density = LocalUnscaledDensity.current ?: LocalDensity.current
     return with(density) { DpSize(size.width.toDp(), size.height.toDp()) }
+}
+
+/**
+ * Current window size in the active [LocalDensity] (uiZoom-adjusted logical dp).
+ * Falls back to scaled platform screen bounds if [LocalWindowInfo.containerSize] has not been measured yet.
+ * Always use this (never raw [windowSizeDp] or raw [platformScreenHeightDp]) when clamping child modifiers inside zoomed compositions.
+ */
+@Composable
+internal fun zoomedWindowSizeDp(): DpSize {
+    val currentDensity = LocalDensity.current
+    val unscaledDensity = LocalUnscaledDensity.current ?: currentDensity
+    val zoomScale = if (currentDensity.density > 0f) unscaledDensity.density / currentDensity.density else 1f
+    val container = LocalWindowInfo.current.containerSize
+    return if (container.width > 0 && container.height > 0) {
+        with(currentDensity) { DpSize(container.width.toDp(), container.height.toDp()) }
+    } else {
+        DpSize(
+            (platformScreenWidthDp() * zoomScale).dp,
+            (platformScreenHeightDp() * zoomScale).dp,
+        )
+    }
+}
+
+/**
+ * Converts a physical unscaled [Fold] (from [LocalFold]) into the active [LocalDensity] logical coordinate space
+ * so it matches `BoxWithConstraints.maxWidth` / `maxHeight` under `uiZoom != 1.0f`.
+ */
+@Composable
+internal fun zoomedFold(fold: Fold? = LocalFold.current): Fold? {
+    val raw = fold ?: return null
+    val currentDensity = LocalDensity.current
+    val unscaledDensity = LocalUnscaledDensity.current ?: currentDensity
+    val zoomScale = if (currentDensity.density > 0f) unscaledDensity.density / currentDensity.density else 1f
+    return if (zoomScale == 1f) raw else raw.copy(start = raw.start * zoomScale, end = raw.end * zoomScale)
 }
 
 /**
@@ -134,11 +179,36 @@ internal fun TfAdaptiveSheet(
         )
         // The region's Box covers the window, so outside taps arrive here (the window's own outside-tap never fires); taps on the dialog are consumed below.
         .pointerInput(onDismiss) { detectTapGestures { onDismiss() } }
+    val animationsOff = rememberAnimationsOff()
+    val enterProgress = remember { Animatable(if (animationsOff) 1f else 0f) }
+    LaunchedEffect(animationsOff) {
+        if (animationsOff) {
+            enterProgress.snapTo(1f)
+        } else if (enterProgress.value < 1f) {
+            launch {
+                enterProgress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow),
+                )
+            }
+        }
+    }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(outer, contentAlignment = Alignment.Center) {
             Surface(
-                modifier.padding(horizontal = 24.dp).widthIn(max = maxWidth).fillMaxWidth().heightIn(max = maxHeight)
-                    .then(if (imeAware) Modifier.imePadding() else Modifier)
+                modifier
+                    .graphicsLayer {
+                        val p = enterProgress.value
+                        alpha = p.coerceIn(0f, 1f)
+                        val s = 0.94f + 0.06f * p
+                        scaleX = s
+                        scaleY = s
+                    }
+                    .padding(horizontal = 24.dp)
+                    .widthIn(max = maxWidth)
+                    .fillMaxWidth()
+                    .heightIn(max = maxHeight)
+                    .then(if (imeAware && insetContent) Modifier.imePadding() else Modifier)
                     .then(if (region == null) Modifier else Modifier.pointerInput(Unit) { detectTapGestures { } })
                     .onPreviewKeyEvent { if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) { onDismiss(); true } else false },
                 shape = RoundedCornerShape(28.dp), color = c.sheet, contentColor = c.text, tonalElevation = 0.dp,

@@ -21,6 +21,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -428,12 +429,24 @@ internal fun applyBackgroundAppearance(
             themeBg = base.bg,
         )
         if (base.isDark) {
+            val adjustedMuted = if (appearance.backgroundTone == AppBackgroundTone.CustomGray) {
+                val lum = bg.luminance()
+                if (lum > 0.08f) {
+                    val lift = ((lum - 0.08f) * 0.9f).coerceIn(0f, 0.28f)
+                    lerp(base.muted, Color.White, lift)
+                } else {
+                    base.muted
+                }
+            } else {
+                base.muted
+            }
             base.copy(
                 bg = bg,
                 s1 = shiftRgb(bg, +0.045f, minChannel = 0.08f, maxChannel = 0.45f),
                 s2 = shiftRgb(bg, +0.092f, minChannel = 0.11f, maxChannel = 0.52f),
                 s3 = shiftRgb(bg, +0.145f, minChannel = 0.15f, maxChannel = 0.58f),
                 line = shiftRgb(bg, +0.135f, minChannel = 0.14f, maxChannel = 0.56f),
+                muted = adjustedMuted,
                 sheet = shiftRgb(bg, +0.058f, minChannel = 0.09f, maxChannel = 0.48f),
                 rail = shiftRgb(bg, -0.022f, minChannel = 0.045f, maxChannel = 0.36f),
                 screenBg = bg,
@@ -453,19 +466,19 @@ internal fun applyBackgroundAppearance(
         }
     }
     if (!hasBackdropImage) return toned.copy(hasBackdrop = false, screenBg = toned.bg)
-    val cardAlpha = if (toned.isDark) 0.74f else 0.80f
-    val raisedAlpha = if (toned.isDark) 0.68f else 0.74f
-    val railAlpha = if (toned.isDark) 0.72f else 0.78f
+    val cardAlpha = if (toned.isDark) 0.72f else 0.78f
+    val raisedAlpha = if (toned.isDark) 0.82f else 0.88f
+    val railAlpha = if (toned.isDark) 0.76f else 0.82f
     val sheetAlpha = if (toned.isDark) 0.92f else 0.95f
     val lineColor = if (toned.isDark) {
-        lerp(toned.line, Color.White, 0.12f).copy(alpha = 0.52f)
+        lerp(toned.line, Color.White, 0.16f).copy(alpha = 0.62f)
     } else {
-        lerp(toned.line, Color.Black, 0.08f).copy(alpha = 0.45f)
+        lerp(toned.line, Color.Black, 0.10f).copy(alpha = 0.54f)
     }
     return toned.copy(
         s1 = toned.s1.copy(alpha = cardAlpha),
         s2 = toned.s2.copy(alpha = raisedAlpha),
-        s3 = toned.s3.copy(alpha = (cardAlpha + 0.05f).coerceAtMost(0.90f)),
+        s3 = toned.s3.copy(alpha = (raisedAlpha + 0.05f).coerceAtMost(0.94f)),
         line = lineColor,
         sheet = toned.sheet.copy(alpha = sheetAlpha),
         rail = toned.rail.copy(alpha = railAlpha),
@@ -776,6 +789,7 @@ fun TrefoilTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     appearance: ClientAppearanceSettings = ClientAppearanceSettings(),
     allowCustomBackdrop: Boolean = true,
+    minFontScale: Float = MIN_UI_FONT_SCALE,
     content: @Composable () -> Unit,
 ) {
     if (appearance.uiFont == AppUiFont.Custom) {
@@ -808,7 +822,7 @@ fun TrefoilTheme(
         fontWeightOffset = fontWeightOffset,
         textLocaleList = textLocaleList,
     )
-    val uiScale = appearance.fontScale.coerceIn(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+    val uiScale = appearance.fontScale.coerceIn(minFontScale, MAX_UI_FONT_SCALE)
     val uiZoom = normalizeUiZoom(appearance.uiZoom)
     val baseDensity = LocalUnscaledDensity.current ?: LocalDensity.current
     val scaledDensity = remember(baseDensity.density, baseDensity.fontScale, uiScale, uiZoom) {

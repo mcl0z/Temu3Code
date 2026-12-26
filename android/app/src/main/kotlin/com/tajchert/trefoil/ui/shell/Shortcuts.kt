@@ -131,9 +131,9 @@ internal val ShortcutTable: List<ShortcutEntry>
         ShortcutEntry(ShortcutId.OpenSettings, l10n("Open settings", "打开设置"), GroupGeneral, listOf(ctrl(Key.Comma, ","))),
         ShortcutEntry(ShortcutId.Dismiss, l10n("Close or go back", "关闭或返回"), GroupGeneral, listOf(Chord(Key.Escape, "Esc"))),
         ShortcutEntry(ShortcutId.Refresh, l10n("Refresh", "刷新"), GroupGeneral, listOf(ctrl(Key.R, "R"), Chord(Key.F5, "F5"))),
-        ShortcutEntry(ShortcutId.ZoomIn, l10n("Zoom in", "放大界面"), GroupGeneral, listOf(ctrl(Key.Equals, "+"))),
-        ShortcutEntry(ShortcutId.ZoomOut, l10n("Zoom out", "缩小界面"), GroupGeneral, listOf(ctrl(Key.Minus, "-"))),
-        ShortcutEntry(ShortcutId.ZoomReset, l10n("Reset zoom", "重置缩放"), GroupGeneral, listOf(ctrl(Key.Zero, "0"))),
+        ShortcutEntry(ShortcutId.ZoomIn, l10n("Zoom in", "放大界面"), GroupGeneral, listOf(ctrl(Key.Equals, "+"), ctrl(Key.Plus, "+"), ctrl(Key.NumPadAdd, "+"))),
+        ShortcutEntry(ShortcutId.ZoomOut, l10n("Zoom out", "缩小界面"), GroupGeneral, listOf(ctrl(Key.Minus, "-"), ctrl(Key.NumPadSubtract, "-"))),
+        ShortcutEntry(ShortcutId.ZoomReset, l10n("Reset zoom", "重置缩放"), GroupGeneral, listOf(ctrl(Key.Zero, "0"), ctrl(Key.NumPad0, "0"))),
 
         ShortcutEntry(ShortcutId.NewThread, l10n("New thread", "新建对话"), GroupThreads, listOf(ctrl(Key.N, "N"))),
         ShortcutEntry(ShortcutId.FindInThread, l10n("Find in conversation", "在对话中查找"), GroupThreads, listOf(ctrl(Key.F, "F"))),
@@ -259,7 +259,7 @@ internal class ShortcutHost {
 
 /** Entries of the table as the system Keyboard Shortcut Helper shows them: one group per [ShortcutGroups] entry, one info per chord. */
 internal fun keyboardShortcutGroups(): List<KeyboardShortcutGroup> = ShortcutGroups.mapNotNull { group ->
-    val infos = ShortcutTable.filter { it.group == group }.flatMap { entry -> entry.chords.map { KeyboardShortcutInfo(entry.label, it.key.nativeKeyCode, it.modifiers) } }
+    val infos = ShortcutTable.filter { it.group == group }.flatMap { entry -> entry.chords.distinctBy { it.label }.map { KeyboardShortcutInfo(entry.label, it.key.nativeKeyCode, it.modifiers) } }
     infos.takeIf { it.isNotEmpty() }?.let { KeyboardShortcutGroup(group, it) }
 }
 
@@ -348,11 +348,12 @@ private fun ColumnScope.ShortcutGroupBlock(group: String) {
     val orSep = tr(" or ", " 或 ")
     val plusSep = tr(" plus ", " 加 ")
     ShortcutTable.filter { it.group == group }.forEach { entry ->
-        Row(Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(vertical = 4.dp).semantics(mergeDescendants = true) { contentDescription = "${entry.label}: ${entry.chords.joinToString(orSep) { it.label.replace("+", plusSep) }}" },
+        val displayChords = entry.chords.distinctBy { it.label }
+        Row(Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(vertical = 4.dp).semantics(mergeDescendants = true) { contentDescription = "${entry.label}: ${displayChords.joinToString(orSep) { it.label.replace("+", plusSep) }}" },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(entry.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = c.text)
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                entry.chords.forEach { chord ->
+                displayChords.forEach { chord ->
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) { chord.parts.forEach { KeyCap(it) } }
                 }
             }

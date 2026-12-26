@@ -52,25 +52,25 @@ class ConnectionKeepAliveService : Service() {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         } catch (_: RuntimeException) {
         }
+        ConnectionKeepAlive.serviceDestroyed()
         stopSelf()
     }
 
     /**
      * Non-exported broadcast receiver for the notification's Disconnect action: avoids background service starts
-     * (Android 14/15/16 BackgroundServiceStartNotAllowedException) and immediately tears down the service and
-     * notification even if the ViewModel has already been destroyed.
+     * (Android 14/15/16 BackgroundServiceStartNotAllowedException) and stops the service through [ConnectionKeepAlive.stop]
+     * so a pending startForeground is never violated.
      */
     class DisconnectReceiver : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
             if (intent?.action != ACTION_DISCONNECT) return
             ConnectionKeepAlive.requestDisconnect()
-            try {
-                context.stopService(baseIntent(context))
-            } catch (_: RuntimeException) {
-            }
-            try {
-                context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
-            } catch (_: RuntimeException) {
+            ConnectionKeepAlive.stop(context)
+            if (!ConnectionKeepAlive.starting.value) {
+                try {
+                    context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
+                } catch (_: RuntimeException) {
+                }
             }
         }
     }

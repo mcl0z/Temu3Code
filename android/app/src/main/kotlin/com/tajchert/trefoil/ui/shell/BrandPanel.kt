@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TrefoilMark
 import com.tajchert.trefoil.ui.TrefoilType
+import com.tajchert.trefoil.ui.tr
 
 /**
  * Start region of a split window while no machine is connected (first run, machine chooser): there is no thread list to show, so the
@@ -27,6 +28,6 @@ internal fun BrandPanel(modifier: Modifier = Modifier) {
     Column(modifier.background(c.s1).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
         TrefoilMark(Modifier.size(48.dp))
         Text("Temu3Code", style = TrefoilType.rowTitle, color = c.text, modifier = Modifier.semantics { heading() })
-        Text("Connect a machine to start", style = TrefoilType.meta, color = c.muted, textAlign = TextAlign.Center)
+        Text(tr("Connect a machine to start", "连接设备以开始"), style = TrefoilType.meta, color = c.muted, textAlign = TextAlign.Center)
     }
 }

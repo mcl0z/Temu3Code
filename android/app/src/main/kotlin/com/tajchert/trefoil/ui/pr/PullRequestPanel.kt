@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -25,6 +27,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
@@ -271,12 +274,15 @@ internal fun PullRequestPanel(
         live = live, nowMillis = nowMillis, actions = actionsModel, files = loader.state, viewed = viewedLoader.state, hideViewed = hideViewed, canMarkViewed = canMarkViewedFiles(state),
         artifacts = artifactsLoader.state, checksSupported = state.pullRequestChecksSupported, localError = errors[key], busy = key in busyKeys,
     )
+    val onRefresh: (() -> Unit)? = remember(ui, key, scope, live) {
+        if (live) ({ scope.launch { runCatching { ui.refresh(key) } }; Unit }) else null
+    }
     PullRequestPanelContent(
         link = link, panel = panel, env = env, section = current, onSection = { section = it.name }, handlers = handlers,
         onLoadMore = loader::loadMore, onRetryFiles = loader::retry, onToggleViewed = viewedLoader::toggle, onHideViewedChange = ui.onHideViewedChange,
         onArtifactsPage = artifactsLoader::goTo, onToggleArtifact = artifactsLoader::toggle, onRetryArtifacts = artifactsLoader::retry,
         onPreviewHtml = ui.onPreviewHtml, others = links, selectedIndex = selected.coerceIn(0, links.lastIndex),
-        onSelectLink = { selected = it }, onClose = onClose, modifier = modifier,
+        onSelectLink = { selected = it }, onClose = onClose, modifier = modifier, onRefresh = onRefresh,
     )
 }
 
@@ -330,6 +336,7 @@ internal fun PullRequestPanelContent(
     onPreviewHtml: ((title: String, html: String) -> Unit)? = null,
     others: List<ThreadPullRequest> = emptyList(), selectedIndex: Int = 0, onSelectLink: (Int) -> Unit = {}, onClose: (() -> Unit)? = null,
     onOpenUrl: (String) -> Unit = {},
+    onRefresh: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     val uriHandler = LocalUriHandler.current
@@ -340,17 +347,17 @@ internal fun PullRequestPanelContent(
     val url = panel.detail?.url ?: link?.url
     var wrap by rememberSaveable { mutableStateOf(false) }
     Column(modifier.fillMaxWidth().background(c.screenBg)) {
-        Header(link?.key?.number, overview, url, onClose) { url?.let(open) }
+        Header(link?.key?.number, overview, url, onClose, onRefresh = onRefresh, refreshing = panel.refreshing) { url?.let(open) }
         if (others.size > 1) LinkSwitcher(others, selectedIndex, onSelectLink)
         val unavailable = panel.unavailableReason
         if (unavailable != null) {
             UnavailableBody(unavailable, Modifier.weight(1f))
         } else if (overview == null) {
-            LoadingOrError(panel, env, Modifier.weight(1f))
+            LoadingOrError(panel, env, Modifier.weight(1f), onRetry = onRefresh)
         } else {
             SectionTabs(section, onSection, panel, env)
             HorizontalDivider(color = c.line)
-            Notices(panel, env)
+            Notices(panel, env, onRetry = onRefresh)
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when (section) {
                     PrSection.Overview -> OverviewSection(overview, panel, env, open, onSection)
@@ -383,7 +390,15 @@ internal fun PullRequestPanelContent(
 }
 
 @Composable
-private fun Header(number: Int?, overview: PrOverview?, url: String?, onClose: (() -> Unit)?, onOpen: () -> Unit) {
+private fun Header(
+    number: Int?,
+    overview: PrOverview?,
+    url: String?,
+    onClose: (() -> Unit)?,
+    onRefresh: (() -> Unit)? = null,
+    refreshing: Boolean = false,
+    onOpen: () -> Unit,
+) {
     val c = Tf.colors
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
@@ -394,6 +409,17 @@ private fun Header(number: Int?, overview: PrOverview?, url: String?, onClose: (
                     RollingNumberText(value = number, prefix = "#", style = TrefoilType.mono, color = c.muted)
                 }
             }
+        }
+        if (onRefresh != null) {
+            TfIconButton(
+                icon = TfIcons.Refresh,
+                label = tr("Refresh pull request", "刷新拉取请求"),
+                onClick = onRefresh,
+                enabled = !refreshing,
+                modifier = Modifier.size(48.dp),
+                iconSize = 20.dp,
+                tooltip = tr("Refresh", "刷新"),
+            )
         }
         if (isOpenableUrl(url)) TfIconButton(TfIcons.Link, tr("Open pull request in browser", "在浏览器中打开拉取请求"), onOpen, Modifier.size(48.dp), iconSize = 22.dp, tooltip = tr("Open in browser", "在浏览器中打开"))
         if (onClose != null) TfIconButton(TfIcons.Close, tr("Close pull request", "关闭拉取请求面板"), onClose, Modifier.size(48.dp), iconSize = 22.dp, tooltip = tr("Close", "关闭"))
@@ -476,15 +502,26 @@ private fun SectionTabs(section: PrSection, onSection: (PrSection) -> Unit, pane
 
 /** Stale, offline and refresh-failure notes above the section. */
 @Composable
-private fun Notices(panel: PrPanelState, env: PrPanelEnv) {
+private fun Notices(panel: PrPanelState, env: PrPanelEnv, onRetry: (() -> Unit)? = null) {
     val c = Tf.colors
     val stale = lastUpdatedLabel(panel, env.live, env.nowMillis)
     val error = panel.error
     if (stale == null && error == null && !panel.refreshing) return
-    Column(Modifier.fillMaxWidth().background(c.s2).padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        if (stale != null) Text(tr("$stale. Offline: showing the last known state.", "$stale。当前离线：显示上次已知状态。"), style = TrefoilType.meta, color = c.muted)
-        if (error != null) Text(tr("Could not refresh: $error", "刷新失败：$error"), style = TrefoilType.meta, color = c.amber)
-        if (panel.refreshing && stale == null && error == null) Text(tr("Refreshing…", "正在刷新…"), style = TrefoilType.meta, color = c.muted)
+    Row(
+        Modifier.fillMaxWidth().background(c.s2).padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (stale != null) Text(tr("$stale. Offline: showing the last known state.", "$stale。当前离线：显示上次已知状态。"), style = TrefoilType.meta, color = c.muted)
+            if (error != null) Text(tr("Could not refresh: $error", "刷新失败：$error"), style = TrefoilType.meta, color = c.amber)
+            if (panel.refreshing && stale == null && error == null) Text(tr("Refreshing…", "正在刷新…"), style = TrefoilType.meta, color = c.muted)
+        }
+        if (error != null && onRetry != null && env.live) {
+            TextButton(onClick = onRetry, enabled = !panel.refreshing) {
+                Text(tr("Retry", "重试"), style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold), color = c.accent)
+            }
+        }
     }
 }
 
@@ -501,7 +538,7 @@ private fun UnavailableBody(reason: com.tajchert.trefoil.core.model.PrUnavailabl
 
 /** Nothing to paint yet: a spinner while the first read is out, the failure otherwise. */
 @Composable
-private fun LoadingOrError(panel: PrPanelState, env: PrPanelEnv, modifier: Modifier) {
+private fun LoadingOrError(panel: PrPanelState, env: PrPanelEnv, modifier: Modifier, onRetry: (() -> Unit)? = null) {
     val c = Tf.colors
     val error = panel.error
     Column(modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
@@ -510,6 +547,12 @@ private fun LoadingOrError(panel: PrPanelState, env: PrPanelEnv, modifier: Modif
                 Text(tr("Could not load the pull request", "无法加载拉取请求"), style = TrefoilType.rowTitle, color = c.text, textAlign = TextAlign.Center)
                 Spacer(Modifier.size(8.dp))
                 Text(error, style = TrefoilType.preview, color = c.muted, textAlign = TextAlign.Center)
+                if (onRetry != null && env.live) {
+                    Spacer(Modifier.size(12.dp))
+                    TextButton(onClick = onRetry, enabled = !panel.refreshing) {
+                        Text(tr("Retry", "重试"), style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold), color = c.accent)
+                    }
+                }
             }
             !env.live && !panel.answered -> Text(tr("Offline. Reconnect to load this pull request.", "当前离线，重新连接后可加载此拉取请求。"), style = TrefoilType.preview, color = c.muted, textAlign = TextAlign.Center)
             else -> {
@@ -594,7 +637,7 @@ private fun Fact(label: String, onClick: (() -> Unit)? = null, content: @Composa
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        Text(label.uppercase(), Modifier.width(88.dp).padding(top = 3.dp), style = TrefoilType.section, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(label.uppercase(), Modifier.widthIn(min = 88.dp).padding(top = 3.dp, end = 8.dp), style = TrefoilType.section, color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Box(Modifier.weight(1f)) { content() }
     }
 }

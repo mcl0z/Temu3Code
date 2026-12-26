@@ -45,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -178,7 +179,12 @@ internal fun resolveProviderStartingUi(
  * of a generic "Working…".
  */
 @Composable
-internal fun WorkingTurnHeader(startedAt: Long?, startingLabel: String? = null, lowPower: Boolean = false) {
+internal fun WorkingTurnHeader(
+    startedAt: Long?,
+    startingLabel: String? = null,
+    lowPower: Boolean = false,
+    entranceKey: String? = null,
+) {
     val c = Tf.colors
     val animateEntrance = !lowPower && LocalWatchConversationChrome.current == null && !rememberAnimationsOff()
     // Never key on `startedAt`: when `startedAt` transitions from `null` to an epoch timestamp ~180ms after send,
@@ -186,7 +192,13 @@ internal fun WorkingTurnHeader(startedAt: Long?, startingLabel: String? = null, 
     Column(
         Modifier
             .fillMaxWidth()
-            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 4.dp, durationMs = 200, startScale = 1f)
+            .riseFromBottomEntrance(
+                enabled = animateEntrance,
+                offsetDp = 4.dp,
+                durationMs = 200,
+                startScale = 1f,
+                entranceKey = entranceKey,
+            )
             .testTag("working-header"),
     ) {
         Row(Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -217,7 +229,7 @@ private fun WorkingTurnHeaderLabel(startedAt: Long?, startingLabel: String?, low
         style = WorkRowText.copy(fontFeatureSettings = "tnum"),
         baseColor = c.muted,
         highlightColor = c.text.copy(alpha = 0.85f),
-        enabled = true,
+        enabled = !disableEffects,
         transitionKey = workingHeaderTransitionKey(enLabel),
         rollingNumbers = !disableEffects,
     )
@@ -234,6 +246,7 @@ internal fun ThinkingRow(
     accent: Boolean = false,
     providerDriver: String? = null,
     lowPower: Boolean = false,
+    entranceKey: String? = null,
 ) {
     val c = Tf.colors
     val disableEffects = lowPower || LocalWatchConversationChrome.current != null
@@ -245,7 +258,13 @@ internal fun ThinkingRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 32.dp)
-            .riseFromBottomEntrance(enabled = animateEntrance, offsetDp = 4.dp, durationMs = 200, startScale = 1f)
+            .riseFromBottomEntrance(
+                enabled = animateEntrance,
+                offsetDp = 4.dp,
+                durationMs = 200,
+                startScale = 1f,
+                entranceKey = entranceKey,
+            )
             .testTag("thinking-row")
             .semantics(mergeDescendants = true) {}
             .padding(vertical = 4.dp),
@@ -259,7 +278,7 @@ internal fun ThinkingRow(
             baseColor = baseColor,
             highlightColor = highlightColor,
             iconTint = tint,
-            enabled = true,
+            enabled = !disableEffects,
             rollingNumbers = !disableEffects,
             leading = { snap ->
                 val driver = snap.providerDriver
@@ -283,29 +302,35 @@ internal fun ComposerWorkTimerPill(
 ) {
     val c = Tf.colors
     val dotAlphaState: State<Float>? = rememberSharedWorkingPulse(active = true)
-    Surface(
-        modifier = modifier
-            .testTag("composer-work-timer-pill")
-            .semantics(mergeDescendants = true) {},
-        shape = CircleShape,
-        color = c.s2,
-        contentColor = c.text,
-        border = BorderStroke(1.dp, c.line),
-        shadowElevation = 1.dp,
+    val pillBg = if (c.hasBackdrop) c.sheet else c.s2
+    Box(
+        modifier = modifier.padding(vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Row(
-            Modifier.height(20.dp).padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        Surface(
+            modifier = Modifier
+                .testTag("composer-work-timer-pill")
+                .semantics(mergeDescendants = true) {},
+            shape = CircleShape,
+            color = pillBg,
+            contentColor = c.text,
+            border = BorderStroke(1.dp, c.line),
+            shadowElevation = 1.dp,
         ) {
-            Box(
-                Modifier
-                    .size(5.5.dp)
-                    .graphicsLayer { alpha = dotAlphaState?.value ?: 0.9f }
-                    .clip(CircleShape)
-                    .background(c.accent),
-            )
-            ComposerWorkTimerLeaf(startedAt = startedAt)
+            Row(
+                Modifier.heightIn(min = 22.dp).padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(
+                    Modifier
+                        .size(5.5.dp)
+                        .graphicsLayer { alpha = dotAlphaState?.value ?: 0.9f }
+                        .clip(CircleShape)
+                        .background(c.accent),
+                )
+                ComposerWorkTimerLeaf(startedAt = startedAt)
+            }
         }
     }
 }
@@ -377,12 +402,17 @@ internal fun ComposerAgentsPill(
     val needsAttention = pill.attentionCount > 0
     val dotAlphaState: State<Float>? = rememberSharedWorkingPulse(active = running || needsAttention)
     val displayLabel = localizedSubagentPillLabel(pill.label)
-    Surface(
+    val pillBg = when {
+        needsAttention && c.hasBackdrop -> c.amberSoft.compositeOver(c.sheet)
+        needsAttention -> c.amberSoft
+        c.hasBackdrop -> c.sheet
+        else -> c.s2
+    }
+    Box(
         modifier = modifier
             .testTag("composer-agents-pill")
             .focusRing(CircleShape)
             .handPointer()
-            .clip(CircleShape)
             .clickable(
                 role = Role.Button,
                 onClickLabel = pill.accessibilityLabel,
@@ -390,59 +420,64 @@ internal fun ComposerAgentsPill(
             )
             .semantics(mergeDescendants = true) {
                 contentDescription = pill.accessibilityLabel
-            },
-        shape = CircleShape,
-        color = if (needsAttention) c.amberSoft else c.s2,
-        contentColor = if (needsAttention) c.amber else c.text,
-        border = BorderStroke(1.dp, if (needsAttention) c.amber.copy(alpha = 0.55f) else c.line),
-        shadowElevation = 1.dp,
+            }
+            .padding(vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Row(
-            Modifier.height(20.dp).padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        Surface(
+            shape = CircleShape,
+            color = pillBg,
+            contentColor = if (needsAttention) c.amber else c.text,
+            border = BorderStroke(1.dp, if (needsAttention) c.amber.copy(alpha = 0.55f) else c.line),
+            shadowElevation = 1.dp,
         ) {
-            if (needsAttention) {
-                if (pill.hasSecretRequest) {
-                    Icon(
-                        imageVector = TfIcons.Lock,
-                        contentDescription = null,
-                        modifier = Modifier.size(10.dp),
-                        tint = c.amber,
-                    )
-                } else {
+            Row(
+                Modifier.heightIn(min = 22.dp).padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (needsAttention) {
+                    if (pill.hasSecretRequest) {
+                        Icon(
+                            imageVector = TfIcons.Lock,
+                            contentDescription = null,
+                            modifier = Modifier.size(10.dp),
+                            tint = c.amber,
+                        )
+                    } else {
+                        Box(
+                            Modifier
+                                .size(5.dp)
+                                .graphicsLayer { alpha = dotAlphaState?.value ?: 0.9f }
+                                .clip(CircleShape)
+                                .background(c.amber),
+                        )
+                    }
+                } else if (running) {
                     Box(
                         Modifier
                             .size(5.dp)
                             .graphicsLayer { alpha = dotAlphaState?.value ?: 0.9f }
                             .clip(CircleShape)
-                            .background(c.amber),
+                            .background(c.blue),
                     )
                 }
-            } else if (running) {
-                Box(
-                    Modifier
-                        .size(5.dp)
-                        .graphicsLayer { alpha = dotAlphaState?.value ?: 0.9f }
-                        .clip(CircleShape)
-                        .background(c.blue),
+                Icon(
+                    TfIcons.Agents,
+                    contentDescription = null,
+                    modifier = Modifier.size(12.dp),
+                    tint = if (running) c.blue else c.muted,
+                )
+                RollingNumericText(
+                    text = displayLabel,
+                    style = TrefoilType.meta.copy(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = c.text.copy(alpha = 0.86f),
                 )
             }
-            Icon(
-                TfIcons.Agents,
-                contentDescription = null,
-                modifier = Modifier.size(12.dp),
-                tint = if (running) c.blue else c.muted,
-            )
-            RollingNumericText(
-                text = displayLabel,
-                style = TrefoilType.meta.copy(
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    fontFeatureSettings = "tnum",
-                ),
-                color = c.text.copy(alpha = 0.86f),
-            )
         }
     }
 }
@@ -1320,6 +1355,8 @@ internal fun SubagentGroupRows(
 @Composable
 private fun SubagentAvatarStack(agents: List<Subagent>, ringColor: androidx.compose.ui.graphics.Color) {
     val c = Tf.colors
+    // Over frosted-glass wallpaper backdrops, avoid punching harsh opaque c.bg halos around avatars.
+    val resolvedRingColor = if (c.hasBackdrop && ringColor == c.bg) Color.Transparent else ringColor
     val shown = agents.take(3)
     val overflow = (agents.size - shown.size).coerceAtLeast(0)
     val itemCount = shown.size + if (overflow > 0) 1 else 0
@@ -1333,7 +1370,7 @@ private fun SubagentAvatarStack(agents: List<Subagent>, ringColor: androidx.comp
                 Modifier
                     .offset(x = step * index)
                     .size(diameter)
-                    .background(ringColor, CircleShape)
+                    .background(resolvedRingColor, CircleShape)
                     .padding(2.dp)
                     .background(if (needsAttention) c.amberSoft else c.s2, CircleShape)
                     .border(1.dp, if (needsAttention) c.amber else c.line, CircleShape),
@@ -1347,7 +1384,7 @@ private fun SubagentAvatarStack(agents: List<Subagent>, ringColor: androidx.comp
                 Modifier
                     .offset(x = step * shown.size)
                     .size(diameter)
-                    .background(ringColor, CircleShape)
+                    .background(resolvedRingColor, CircleShape)
                     .padding(2.dp)
                     .background(c.s3, CircleShape)
                     .border(1.dp, c.line, CircleShape),

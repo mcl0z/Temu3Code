@@ -34,9 +34,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -68,6 +70,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
@@ -432,6 +435,10 @@ internal fun MessageRow(
             defer = deferArtifacts,
             overrideFiles = overrideArtifactFiles,
         )
+        val seenStreaming = remember(message.id) { booleanArrayOf(message.streaming) }
+        if (message.streaming) {
+            seenStreaming[0] = true
+        }
         if (message.streaming && showStreamingIndicator) {
             val animationsOff = rememberAnimationsOff()
             LiveStatusShimmerRow(
@@ -454,7 +461,7 @@ internal fun MessageRow(
                             Icons.Default.History,
                             tr("Rewind and edit", "回滚并编辑"),
                             { onRewind?.invoke(message) },
-                            Modifier.size(32.dp).testTag("rewind-message-${message.id}"),
+                            Modifier.size(44.dp).testTag("rewind-message-${message.id}"),
                             iconSize = 15.dp,
                             tint = c.muted,
                             tooltip = tr("Rewind and edit", "回滚并编辑"),
@@ -481,6 +488,7 @@ internal fun MessageRow(
                         message = message,
                         suggestedTitle = resolvedShareTitle,
                         offsetForWide = layout.wide && time == null,
+                        animateReveal = seenStreaming[0],
                     )
                 }
             }
@@ -499,6 +507,7 @@ private fun AssistantMessageActionBar(
     message: ConversationMessage,
     suggestedTitle: String?,
     offsetForWide: Boolean,
+    animateReveal: Boolean = false,
 ) {
     val c = Tf.colors
     val clipboard = LocalClipboardManager.current
@@ -522,6 +531,16 @@ private fun AssistantMessageActionBar(
     }
 
     val animationsOff = rememberAnimationsOff()
+    val shouldReveal = animateReveal && !animationsOff
+    val revealProgress = remember(message.id) { Animatable(if (shouldReveal) 0f else 1f) }
+    val revealOffsetPx = with(LocalDensity.current) { 5.dp.toPx() }
+    LaunchedEffect(message.id, shouldReveal) {
+        if (shouldReveal && revealProgress.value < 1f) {
+            revealProgress.animateTo(1f, tween(durationMillis = 180, easing = ComposerEmphasizedDecelerate))
+        } else if (!shouldReveal && revealProgress.value < 1f) {
+            revealProgress.snapTo(1f)
+        }
+    }
     val copyLabel = tr("Copy response", "复制回复")
     val copyTooltip = if (copied) tr("Copied", "已复制") else copyLabel
     val copyTint by animateColorAsState(
@@ -530,8 +549,18 @@ private fun AssistantMessageActionBar(
         label = "assistant-copy-tint",
     )
 
-    Box(if (offsetForWide) Modifier.offset(x = (-16).dp) else Modifier) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    Box(
+        (if (offsetForWide) Modifier.offset(x = (-16).dp) else Modifier)
+            .graphicsLayer {
+                val p = revealProgress.value
+                alpha = p
+                translationY = (1f - p) * revealOffsetPx
+            },
+    ) {
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             TfTooltip(copyTooltip) {
                 IconButton(
                     onClick = {
@@ -579,7 +608,7 @@ private fun AssistantMessageActionBar(
                         tooltip = tr("Share response", "分享回复"),
                     )
                     if (saveMarkdown != null && shareMenuOpen) {
-                        DropdownMenu(
+                        TfDropdownMenu(
                             expanded = true,
                             onDismissRequest = { shareMenuOpen = false },
                         ) {
@@ -1365,8 +1394,9 @@ private class BranchTickerSlot(
 ) {
     var targetIndex by mutableIntStateOf(targetIndex)
     var exiting by mutableStateOf(exiting)
-    var targetX by mutableFloatStateOf(0f)
-    var xInitialized by mutableStateOf(false)
+    // Non-snapshot layout targets so measuring in Layout never writes snapshot state and triggers secondary recomposition.
+    @Volatile var targetX: Float = 0f
+    @Volatile var xInitialized: Boolean = false
     val xAnim = Animatable(initialX)
     val alphaAnim = Animatable(if (animateEnter) 0f else 1f)
     val scaleAnim = Animatable(if (animateEnter) 0.92f else 1f)
@@ -1463,47 +1493,55 @@ private fun BranchPreviewTicker(
     }
 
     val overflowRef = remember { booleanArrayOf(false) }
+    val layoutTargetSignals = remember { Channel<Unit>(Channel.CONFLATED) }
 
-    // Drive enter/shift/exit animations per slot in LaunchedEffect without mutating state in measure.
-    for (slot in displaySlots) {
-        key(slot.item.id) {
-            LaunchedEffect(slot, slot.exiting, slot.xInitialized, slot.targetX, animationsOff) {
+    // Drive enter/shift/exit animations per slot in LaunchedEffect without writing snapshot state during measure.
+    LaunchedEffect(displaySlots, animationsOff) {
+        fun syncSlotAnimations() {
+            for (slot in displaySlots) {
                 if (animationsOff) {
-                    slot.xAnim.snapTo(slot.targetX)
-                    slot.alphaAnim.snapTo(1f)
-                    slot.scaleAnim.snapTo(1f)
-                    return@LaunchedEffect
-                }
-                if (slot.exiting) {
-                    val slideJob = launch {
-                        slot.xAnim.animateTo(
-                            targetValue = slot.xAnim.value + exitShiftPx,
-                            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-                        )
-                    }
-                    slot.alphaAnim.animateTo(0f, tween(durationMillis = 160, easing = FastOutSlowInEasing))
-                    slideJob.join()
-                    animatedSlots = animatedSlots.filterNot { it === slot }
-                } else if (slot.xInitialized) {
-                    if (!slot.animateEnter && slot.xAnim.value == 0f && slot.targetX != 0f && slot.alphaAnim.value == 1f) {
+                    launch {
                         slot.xAnim.snapTo(slot.targetX)
-                    } else if (slot.xAnim.value != slot.targetX) {
+                        slot.alphaAnim.snapTo(1f)
+                        slot.scaleAnim.snapTo(1f)
+                    }
+                } else if (slot.exiting) {
+                    launch {
+                        val slideJob = launch {
+                            slot.xAnim.animateTo(
+                                targetValue = slot.xAnim.value + exitShiftPx,
+                                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                            )
+                        }
+                        slot.alphaAnim.animateTo(0f, tween(durationMillis = 160, easing = FastOutSlowInEasing))
+                        slideJob.join()
+                        animatedSlots = animatedSlots.filterNot { it === slot }
+                    }
+                } else if (slot.xInitialized) {
+                    val destX = slot.targetX
+                    if (!slot.animateEnter && slot.xAnim.value == 0f && destX != 0f && slot.alphaAnim.value == 1f) {
+                        launch { slot.xAnim.snapTo(destX) }
+                    } else if (slot.xAnim.targetValue != destX) {
                         launch {
-                            slot.xAnim.animateTo(slot.targetX, spring(dampingRatio = 0.84f, stiffness = 520f))
+                            slot.xAnim.animateTo(destX, spring(dampingRatio = 0.84f, stiffness = 520f))
                         }
                     }
-                    if (slot.alphaAnim.value < 1f) {
+                    if (slot.alphaAnim.targetValue < 1f) {
                         launch {
                             slot.alphaAnim.animateTo(1f, tween(durationMillis = 190, easing = ComposerEmphasizedDecelerate))
                         }
                     }
-                    if (slot.scaleAnim.value < 1f) {
+                    if (slot.scaleAnim.targetValue < 1f) {
                         launch {
                             slot.scaleAnim.animateTo(1f, spring(dampingRatio = 0.82f, stiffness = 560f))
                         }
                     }
                 }
             }
+        }
+        syncSlotAnimations()
+        for (signal in layoutTargetSignals) {
+            syncSlotAnimations()
         }
     }
 
@@ -1513,18 +1551,23 @@ private fun BranchPreviewTicker(
         .graphicsLayer {
             compositingStrategy = if (overflowRef[0]) CompositingStrategy.Offscreen else CompositingStrategy.Auto
         }
-        .drawWithContent {
-            drawContent()
-            if (overflowRef[0]) {
-                val w = size.width
-                if (w > fadeEdgePx) {
+        .drawWithCache {
+            val w = size.width
+            val fadeBrush = if (w > fadeEdgePx) {
+                Brush.horizontalGradient(
+                    colors = listOf(Color.Black, Color.Transparent),
+                    startX = w - fadeEdgePx,
+                    endX = w,
+                )
+            } else {
+                null
+            }
+            onDrawWithContent {
+                drawContent()
+                if (overflowRef[0] && fadeBrush != null) {
                     drawRect(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(Color.Black, Color.Transparent),
-                            startX = w - fadeEdgePx,
-                            endX = w,
-                        ),
-                        topLeft = Offset(w - fadeEdgePx, 0f),
+                        brush = fadeBrush,
+                        topLeft = Offset(size.width - fadeEdgePx, 0f),
                         size = Size(fadeEdgePx, size.height),
                         blendMode = BlendMode.DstIn,
                     )
@@ -1543,7 +1586,7 @@ private fun BranchPreviewTicker(
                         1 -> 0.50f
                         else -> 0.34f
                     }
-                    val animatedTierAlpha by animateFloatAsState(
+                    val animatedTierAlphaState = animateFloatAsState(
                         targetValue = tierAlpha,
                         animationSpec = if (animationsOff) tween(0) else tween(200, easing = FastOutSlowInEasing),
                         label = "branchPreviewTierAlpha",
@@ -1553,17 +1596,20 @@ private fun BranchPreviewTicker(
                         Text(
                             text = slot.item.label,
                             style = style,
-                            color = c.muted.copy(alpha = animatedTierAlpha),
+                            color = c.muted,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = chipMaxWidth),
+                            modifier = Modifier
+                                .widthIn(max = chipMaxWidth)
+                                .graphicsLayer { alpha = animatedTierAlphaState.value },
                         )
                         if (showComma) {
                             Text(
                                 text = ",",
                                 style = style,
-                                color = c.muted.copy(alpha = animatedTierAlpha * 0.75f),
+                                color = c.muted,
                                 maxLines = 1,
+                                modifier = Modifier.graphicsLayer { alpha = animatedTierAlphaState.value * 0.75f },
                             )
                         }
                     }
@@ -1586,8 +1632,9 @@ private fun BranchPreviewTicker(
         val maxH = placeables.maxOfOrNull { it.height } ?: 0
         val count = minOf(placeables.size, displaySlots.size)
 
-        // Compute target X for active slots in newest-first order.
+        // Compute target X for active slots in newest-first order without mutating snapshot state.
         var cursorX = 0f
+        var layoutChanged = false
         for (i in 0 until count) {
             val slot = displaySlots[i]
             val p = placeables[i]
@@ -1596,9 +1643,13 @@ private fun BranchPreviewTicker(
                 if (!slot.xInitialized || slot.targetX != nextX) {
                     slot.targetX = nextX
                     slot.xInitialized = true
+                    layoutChanged = true
                 }
                 cursorX += p.width + gapPx
             }
+        }
+        if (layoutChanged) {
+            layoutTargetSignals.trySend(Unit)
         }
         val activeContentWidth = if (cursorX > 0f) cursorX - gapPx else 0f
         overflowRef[0] = activeContentWidth > availableWidth.toFloat() + 1f

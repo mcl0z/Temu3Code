@@ -52,9 +52,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
@@ -280,6 +283,8 @@ private data class DiffLayoutScan(
     val numberDigits: Int,
     val maxChars: Int,
     val maxDisplayColumns: Float,
+    val widestLineText: String = "",
+    val longestLineText: String = "",
 )
 
 private fun decimalDigits(n: Int): Int = when {
@@ -301,6 +306,8 @@ private fun scanDiffLayoutMetrics(document: DiffDocument, maxRows: Int = documen
     var maxLineNumber = 0
     var maxChars = 0
     var bestCols = 0f
+    var widestLine = ""
+    var longestLine = ""
     for (i in 0 until limit) {
         val row = rows[i]
         if (row !is DiffRow.Line) continue
@@ -310,9 +317,15 @@ private fun scanDiffLayoutMetrics(document: DiffDocument, maxRows: Int = documen
         if (newNum > maxLineNumber) maxLineNumber = newNum
         val text = row.text
         val cappedLen = minOf(text.length, DIFF_MAX_RENDER_CHARS)
-        if (cappedLen > maxChars) maxChars = cappedLen
+        if (cappedLen > maxChars) {
+            maxChars = cappedLen
+            longestLine = if (text.length > cappedLen) text.take(cappedLen) else text
+        }
         val cols = diffLineDisplayColumns(text, bestCols)
-        if (cols > bestCols) bestCols = cols
+        if (cols > bestCols) {
+            bestCols = cols
+            widestLine = if (text.length > DIFF_MAX_RENDER_CHARS) text.take(DIFF_MAX_RENDER_CHARS) else text
+        }
     }
     val rawDigits = decimalDigits(maxLineNumber)
     val numberDigits = maxOf(2, rawDigits)
@@ -320,11 +333,13 @@ private fun scanDiffLayoutMetrics(document: DiffDocument, maxRows: Int = documen
         numberDigits = numberDigits,
         maxChars = maxChars,
         maxDisplayColumns = bestCols,
+        widestLineText = widestLine,
+        longestLineText = longestLine,
     )
 }
 
 @Immutable
-private class DiffDims(density: Density, scan: DiffLayoutScan) {
+private class DiffDims(density: Density, scan: DiffLayoutScan, textMeasurer: TextMeasurer? = null) {
     val numberWidth: Dp
     val gutterWidth: Dp
     val markerWidth: Dp
@@ -335,14 +350,56 @@ private class DiffDims(density: Density, scan: DiffLayoutScan) {
 
     init {
         with(density) {
-            numberWidth = (scan.numberDigits * GutterSp.value * MonoAdvance).sp.toDp()
-            markerWidth = (CodeSp.value * MonoAdvance).sp.toDp()
+            val approxNumberWidth = (scan.numberDigits * GutterSp.value * MonoAdvance).sp.toDp()
+            val measuredNumberWidth = textMeasurer?.measure(
+                text = AnnotatedString("0".repeat(scan.numberDigits.coerceAtLeast(2))),
+                style = GutterStyle,
+                softWrap = false,
+                maxLines = 1,
+            )?.size?.width?.toDp() ?: 0.dp
+            numberWidth = maxOf(approxNumberWidth, measuredNumberWidth)
+
+            val approxMarkerWidth = (CodeSp.value * MonoAdvance).sp.toDp()
+            val measuredMarkerWidth = textMeasurer?.measure(
+                text = AnnotatedString("+"),
+                style = CodeStyle,
+                softWrap = false,
+                maxLines = 1,
+            )?.size?.width?.toDp() ?: 0.dp
+            markerWidth = maxOf(approxMarkerWidth, measuredMarkerWidth)
+
             gutterWidth = EdgePad + numberWidth + GutterGap + numberWidth + GutterGap + markerWidth + GutterGap
             gutterPx = gutterWidth.toPx()
             sideGutterPx = (EdgePad + numberWidth + GutterGap).toPx()
             // Account for tab expansion, full-width CJK glyphs, and non-monospace code fonts.
             val cols = minOf(maxOf(scan.maxChars.toFloat(), scan.maxDisplayColumns), DIFF_MAX_RENDER_CHARS * 2f)
-            contentPx = (cols * 1.05f + 8f) * CodeSp.toPx() * MonoAdvance + EdgePad.toPx()
+            val approxContentPx = (cols * 1.05f + 8f) * CodeSp.toPx() * MonoAdvance + EdgePad.toPx()
+            val measuredWidestPx = if (textMeasurer != null && scan.widestLineText.isNotEmpty()) {
+                textMeasurer.measure(
+                    text = AnnotatedString(scan.widestLineText),
+                    style = CodeStyle,
+                    softWrap = false,
+                    maxLines = 1,
+                ).size.width.toFloat()
+            } else {
+                0f
+            }
+            val measuredLongestPx = if (textMeasurer != null && scan.longestLineText.isNotEmpty() && scan.longestLineText != scan.widestLineText) {
+                textMeasurer.measure(
+                    text = AnnotatedString(scan.longestLineText),
+                    style = CodeStyle,
+                    softWrap = false,
+                    maxLines = 1,
+                ).size.width.toFloat()
+            } else {
+                0f
+            }
+            val measuredTotalPx = maxOf(measuredWidestPx, measuredLongestPx)
+            contentPx = if (measuredTotalPx > 0f) {
+                maxOf(approxContentPx, measuredTotalPx + EdgePad.toPx() + 16.dp.toPx())
+            } else {
+                approxContentPx
+            }
         }
     }
 }
@@ -370,7 +427,8 @@ fun DiffViewer(
         }
     }
     val density = LocalDensity.current
-    val dims = remember(density.density, density.fontScale, layoutScan) { DiffDims(density, layoutScan) }
+    val textMeasurer = rememberTextMeasurer(cacheSize = 16)
+    val dims = remember(textMeasurer, density.density, density.fontScale, layoutScan) { DiffDims(density, layoutScan, textMeasurer) }
     val visible by remember(document, collapseState) { derivedStateOf { buildVisibleDiffRows(document, collapseState::isCollapsed) } }
     val unifiedFileHeaders by remember(visible) { derivedStateOf { collectUnifiedFileHeaderIndices(visible) } }
     val hScroll = remember(document) { DiffHorizontalScroll() }

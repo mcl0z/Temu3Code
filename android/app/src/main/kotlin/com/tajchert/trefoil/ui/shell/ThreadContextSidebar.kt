@@ -19,6 +19,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,14 +27,15 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -52,13 +54,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.ContextWindowUsage
@@ -80,11 +86,13 @@ import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
 import com.tajchert.trefoil.ui.ProjectTile
 import com.tajchert.trefoil.ui.ProviderAccountMark
 import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.TfDropdownMenu
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.adaptive.zoomedWindowSizeDp
 import com.tajchert.trefoil.ui.contextWindowCompactAvailable
 import com.tajchert.trefoil.ui.contextWindowTone
 import com.tajchert.trefoil.ui.formatSubagentDisplayTitle
@@ -249,6 +257,95 @@ private data class ThreadContextSidebarSlice(
 )
 
 /**
+ * Floating top-end popover variant of [ThreadContextSidebar] used when the window is too narrow
+ * (< 1060dp) or a heavy right-hand [SidePanel] is already docked, so clicking the thread overview
+ * toggle always reveals thread metadata, relations, and context meter cleanly.
+ */
+@Composable
+internal fun ThreadContextSidebarPopover(
+    state: ClientState,
+    thread: ThreadSummary?,
+    project: Project?,
+    backParent: ThreadSummary?,
+    threadServers: List<DiscoveredLocalServer>,
+    actions: ThreadContextSidebarActions,
+    onDismiss: () -> Unit,
+) {
+    val c = Tf.colors
+    val windowSize = zoomedWindowSizeDp()
+    val density = LocalDensity.current
+    val popoverWidth = minOf(ThreadContextSidebarWidth + 12.dp, (windowSize.width - 24.dp).coerceAtLeast(240.dp))
+    val popoverMaxHeight = (windowSize.height - 96.dp).coerceAtLeast(240.dp)
+    val offsetPx = remember(density) {
+        with(density) { IntOffset((-12).dp.roundToPx(), 52.dp.roundToPx()) }
+    }
+    Popup(
+        alignment = Alignment.TopEnd,
+        offset = offsetPx,
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = if (c.hasBackdrop) c.sheet.copy(alpha = 0.94f) else c.sheet,
+            contentColor = c.text,
+            border = BorderStroke(1.dp, c.line),
+            shadowElevation = 10.dp,
+            modifier = Modifier
+                .width(popoverWidth)
+                .heightIn(max = popoverMaxHeight)
+                .testTag("thread-context-sidebar-popover"),
+        ) {
+            Column(Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        tr("Thread overview", "对话概览"),
+                        style = TrefoilType.meta.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = c.text,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TfIconButton(
+                        icon = TfIcons.Close,
+                        label = tr("Close", "关闭"),
+                        onClick = onDismiss,
+                        modifier = Modifier.size(34.dp),
+                        iconSize = 16.dp,
+                        tint = c.muted,
+                    )
+                }
+                HorizontalDivider(thickness = 0.75.dp, color = c.line.copy(alpha = 0.7f))
+                ThreadContextSidebar(
+                    state = state,
+                    thread = thread,
+                    project = project,
+                    backParent = backParent,
+                    threadServers = threadServers,
+                    actions = actions.copy(
+                        onOpenChanges = actions.onOpenChanges?.let { cb -> { onDismiss(); cb() } },
+                        onOpenPullRequest = actions.onOpenPullRequest?.let { cb -> { onDismiss(); cb() } },
+                        onOpenServers = actions.onOpenServers?.let { cb -> { onDismiss(); cb() } },
+                        onOpenAgents = actions.onOpenAgents?.let { cb -> { onDismiss(); cb() } },
+                        onOpenThread = { id -> onDismiss(); actions.onOpenThread(id) },
+                        onOpenHandoffThere = actions.onOpenHandoffThere?.let { cb -> { e, t -> onDismiss(); cb(e, t) } },
+                        onContinueElsewhere = actions.onContinueElsewhere?.let { cb -> { onDismiss(); cb() } },
+                        onManagePeerLinks = actions.onManagePeerLinks?.let { cb -> { onDismiss(); cb() } },
+                        onChangeProject = actions.onChangeProject?.let { cb -> { onDismiss(); cb() } },
+                        onClose = onDismiss,
+                    ),
+                    embeddedInPopover = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+/**
  * Official T3 Code desktop-inspired right-hand thread overview rail for desktop & wide/long screens:
  * 1. Environment & workspace path + quick actions / live dev servers
  * 2. Linked PRs + Git branch & checkpoints (Diff shortcut)
@@ -264,6 +361,7 @@ internal fun ThreadContextSidebar(
     threadServers: List<DiscoveredLocalServer>,
     actions: ThreadContextSidebarActions,
     modifier: Modifier = Modifier,
+    embeddedInPopover: Boolean = false,
 ) {
     val currentId = thread?.id
     val childThreads = remember(state.threads, currentId) {
@@ -336,6 +434,7 @@ internal fun ThreadContextSidebar(
         threadServers = threadServers,
         actions = actions,
         modifier = modifier,
+        embeddedInPopover = embeddedInPopover,
     )
 }
 
@@ -348,6 +447,7 @@ private fun ThreadContextSidebarContent(
     threadServers: List<DiscoveredLocalServer>,
     actions: ThreadContextSidebarActions,
     modifier: Modifier = Modifier,
+    embeddedInPopover: Boolean = false,
 ) {
     val c = Tf.colors
     val clipboard = LocalClipboardManager.current
@@ -476,28 +576,44 @@ private fun ThreadContextSidebarContent(
         }
     }
     val handoff: ThreadHandoff? = slice.handoff
-    val cardBg = if (c.hasBackdrop) c.s1.copy(alpha = 0.84f) else c.s1
+    val cardBg = if (embeddedInPopover) Color.Transparent else if (c.hasBackdrop) c.s1.copy(alpha = 0.84f) else c.s1
 
-    Column(
+    BoxWithConstraints(
         modifier = modifier
-            .fillMaxSize()
-            .background(Color.Transparent)
-            .verticalScroll(rememberScrollState())
-            .padding(start = 4.dp, end = 14.dp, top = 12.dp, bottom = 12.dp)
-            .testTag("thread-context-sidebar"),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .then(if (embeddedInPopover) Modifier.fillMaxWidth() else Modifier.fillMaxSize())
+            .background(Color.Transparent),
     ) {
+        val compactVertical = maxHeight < 520.dp
+        val sectionVerticalPad = if (compactVertical) 8.dp else 12.dp
+        val sectionSpacing = if (compactVertical) 5.dp else 7.dp
+        val availableCardWidth = maxWidth
+        val fontScale = LocalDensity.current.fontScale
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (embeddedInPopover) Modifier else Modifier.fillMaxHeight())
+                .verticalScroll(rememberScrollState())
+                .padding(
+                    start = if (embeddedInPopover) 0.dp else 4.dp,
+                    end = if (embeddedInPopover) 0.dp else 14.dp,
+                    top = if (embeddedInPopover) 0.dp else if (compactVertical) 8.dp else 12.dp,
+                    bottom = if (embeddedInPopover) 4.dp else if (compactVertical) 8.dp else 12.dp,
+                )
+                .testTag("thread-context-sidebar"),
+            verticalArrangement = Arrangement.spacedBy(if (compactVertical) 6.dp else 10.dp),
+        ) {
         Surface(
-            shape = RoundedCornerShape(14.dp),
+            shape = if (embeddedInPopover) RoundedCornerShape(0.dp) else RoundedCornerShape(14.dp),
             color = cardBg,
-            border = BorderStroke(1.dp, c.line.copy(alpha = 0.78f)),
+            border = if (embeddedInPopover) null else BorderStroke(1.dp, c.line.copy(alpha = 0.78f)),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.fillMaxWidth()) {
                 // Section 1: Environment & Workspace
                 Column(
-                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = sectionVerticalPad),
+                    verticalArrangement = Arrangement.spacedBy(if (compactVertical) 5.dp else 8.dp),
                 ) {
                     Row(
                         Modifier.fillMaxWidth(),
@@ -527,7 +643,7 @@ private fun ThreadContextSidebarContent(
                                         clipboard.setText(AnnotatedString(workspacePath))
                                         copiedPath = true
                                     },
-                                    modifier = Modifier.size(28.dp),
+                                    modifier = Modifier.size(36.dp),
                                     iconSize = 15.dp,
                                     tint = if (copiedPath) c.green else c.muted,
                                 )
@@ -608,8 +724,8 @@ private fun ThreadContextSidebarContent(
                 val branch = thread?.branch?.takeIf { it.isNotBlank() }
                 val checkpointCount = slice.checkpointCount
                 Column(
-                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = sectionVerticalPad),
+                    verticalArrangement = Arrangement.spacedBy(sectionSpacing),
                 ) {
                     if (prs.isNotEmpty()) {
                         val visiblePrs = if (showAllPrs) prs else prs.take(1)
@@ -691,8 +807,8 @@ private fun ThreadContextSidebarContent(
 
                 // Section 3: Thread relationships (parent, current, subagents, side chats, handoff)
                 Column(
-                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = sectionVerticalPad),
+                    verticalArrangement = Arrangement.spacedBy(sectionSpacing),
                 ) {
                     Row(
                         Modifier.fillMaxWidth(),
@@ -709,11 +825,11 @@ private fun ThreadContextSidebarContent(
                                 icon = TfIcons.More,
                                 label = tr("More thread actions", "更多会话操作"),
                                 onClick = { showRelationsMenu = true },
-                                modifier = Modifier.size(24.dp),
+                                modifier = Modifier.size(34.dp),
                                 iconSize = 15.dp,
                                 tint = c.muted,
                             )
-                            DropdownMenu(
+                            TfDropdownMenu(
                                 expanded = showRelationsMenu,
                                 onDismissRequest = { showRelationsMenu = false },
                             ) {
@@ -954,39 +1070,76 @@ private fun ThreadContextSidebarContent(
                     ContextWindowTone.Critical -> c.red
                 }
                 val dialogUsage = slice.contextWindow
+                val stackContextMeter = fontScale >= 1.25f || availableCardWidth < 236.dp
                 Box(Modifier.fillMaxWidth()) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
-                            .then(
-                                if (usage != null) {
-                                    Modifier.handPointer().clickable(role = Role.Button) { showContextDialog = true }
-                                } else Modifier,
+                    val meterMod = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
+                        .then(
+                            if (usage != null) {
+                                Modifier.handPointer().clickable(role = Role.Button) { showContextDialog = true }
+                            } else Modifier,
+                        )
+                        .padding(horizontal = 14.dp, vertical = sectionVerticalPad)
+                        .testTag("thread-context-sidebar-meter")
+                    if (stackContextMeter) {
+                        Column(
+                            meterMod,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    tr("Context", "上下文"),
+                                    style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                    color = c.muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    ratioText,
+                                    style = TrefoilType.mono.copy(fontSize = 11.5.sp),
+                                    color = if (usage != null) c.text.copy(alpha = 0.86f) else c.muted,
+                                    maxLines = 1,
+                                )
+                            }
+                            ContextSidebarProgressBar(
+                                targetFraction = targetFraction,
+                                barColor = barColor,
+                                trackColor = c.line.copy(alpha = 0.75f),
+                                animationsOff = animationsOff,
+                                modifier = Modifier.fillMaxWidth().widthIn(min = 48.dp),
                             )
-                            .padding(horizontal = 14.dp, vertical = 12.dp)
-                            .testTag("thread-context-sidebar-meter"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            tr("Context", "上下文"),
-                            style = TrefoilType.meta.copy(fontSize = 12.sp),
-                            color = c.muted,
-                        )
-                        ContextSidebarProgressBar(
-                            targetFraction = targetFraction,
-                            barColor = barColor,
-                            trackColor = c.line.copy(alpha = 0.75f),
-                            animationsOff = animationsOff,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            ratioText,
-                            style = TrefoilType.mono.copy(fontSize = 11.5.sp),
-                            color = if (usage != null) c.text.copy(alpha = 0.86f) else c.muted,
-                            maxLines = 1,
-                        )
+                        }
+                    } else {
+                        Row(
+                            meterMod,
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                tr("Context", "上下文"),
+                                style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                color = c.muted,
+                                maxLines = 1,
+                            )
+                            ContextSidebarProgressBar(
+                                targetFraction = targetFraction,
+                                barColor = barColor,
+                                trackColor = c.line.copy(alpha = 0.75f),
+                                animationsOff = animationsOff,
+                                modifier = Modifier.weight(1f).widthIn(min = 48.dp),
+                            )
+                            Text(
+                                ratioText,
+                                style = TrefoilType.mono.copy(fontSize = 11.5.sp),
+                                color = if (usage != null) c.text.copy(alpha = 0.86f) else c.muted,
+                                maxLines = 1,
+                            )
+                        }
                     }
                     if (showContextDialog && dialogUsage != null) {
                         ContextWindowDetailDialog(
@@ -1002,6 +1155,7 @@ private fun ThreadContextSidebarContent(
                     }
                 }
             }
+        }
         }
     }
 }

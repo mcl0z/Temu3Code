@@ -4,6 +4,8 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -30,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,6 +49,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -70,6 +74,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -79,7 +84,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.CompactionInfo
 import com.tajchert.trefoil.core.model.ContextHandoffInfo
@@ -201,9 +209,17 @@ internal fun suppressedTodoActivityIds(
     return suppressed
 }
 
+private fun Modifier.dynamicTopPadding(topState: State<Dp>): Modifier = layout { measurable, constraints ->
+    val topPx = topState.value.roundToPx().coerceAtLeast(0)
+    val placeable = measurable.measure(constraints.offset(vertical = -topPx))
+    layout(placeable.width, constraints.constrainHeight(placeable.height + topPx)) {
+        placeable.placeRelative(0, topPx)
+    }
+}
+
 /**
  * Compact pill perched on the top composer border whenever the docked task progress bar is tucked behind the composer.
- * Matches `ComposerAgentsPill` height (20dp), shape, and surface elevation.
+ * Uses `heightIn(min = 22.dp)` so large font scales never clip text, and an opaque backdrop-safe surface color.
  */
 @Composable
 internal fun ComposerTodoPill(
@@ -216,37 +232,42 @@ internal fun ComposerTodoPill(
     val completedCount = todoList.steps.count { it.status == "completed" }
     val allDone = totalCount > 0 && completedCount == totalCount
     val label = tr("Show task progress ($completedCount/$totalCount)", "展开任务进度 ($completedCount/$totalCount)")
-    Surface(
+    val pillBg = if (c.hasBackdrop) c.sheet else c.s2
+    Box(
         modifier = modifier
             .testTag("composer-todo-pill")
             .focusRing(CircleShape)
             .handPointer()
-            .clip(CircleShape)
             .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
-            .semantics(mergeDescendants = true) { contentDescription = label },
-        shape = CircleShape,
-        color = c.s2,
-        contentColor = c.text,
-        border = BorderStroke(1.dp, c.line),
-        shadowElevation = 1.dp,
+            .semantics(mergeDescendants = true) { contentDescription = label }
+            .padding(vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Row(
-            modifier = Modifier.height(20.dp).padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        Surface(
+            shape = CircleShape,
+            color = pillBg,
+            contentColor = c.text,
+            border = BorderStroke(1.dp, c.line),
+            shadowElevation = 1.dp,
         ) {
-            Icon(
-                imageVector = if (allDone) TfIcons.Check else TfIcons.Checklist,
-                contentDescription = null,
-                modifier = Modifier.size(11.dp),
-                tint = if (allDone) c.green else c.accent,
-            )
-            Text(
-                text = "$completedCount/$totalCount",
-                style = TrefoilType.mono.copy(fontSize = 11.sp, lineHeight = 14.sp),
-                color = if (allDone) c.green else c.text,
-                maxLines = 1,
-            )
+            Row(
+                modifier = Modifier.heightIn(min = 22.dp).padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = if (allDone) TfIcons.Check else TfIcons.Checklist,
+                    contentDescription = null,
+                    modifier = Modifier.size(11.dp),
+                    tint = if (allDone) c.green else c.accent,
+                )
+                Text(
+                    text = "$completedCount/$totalCount",
+                    style = TrefoilType.mono.copy(fontSize = 11.sp, lineHeight = 14.sp),
+                    color = if (allDone) c.green else c.text,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -289,12 +310,12 @@ internal fun DockedTodoProgressBar(
         animationSpec = tween(durationMillis = if (animationsOff) 0 else 180),
         label = "docked-todo-chevron",
     )
-    val pillTopOverhang by animateDpAsState(
+    val pillTopOverhangState = animateDpAsState(
         targetValue = if (hasBorderPills && borderPills != null) 10.dp else 0.dp,
         animationSpec = tween(durationMillis = if (animationsOff) 0 else 180),
         label = "docked-todo-overhang",
     )
-    val headerTopPadding by animateDpAsState(
+    val headerTopPaddingState = animateDpAsState(
         targetValue = if (hasBorderPills && borderPills != null) 13.dp else 7.dp,
         animationSpec = tween(durationMillis = if (animationsOff) 0 else 180),
         label = "docked-todo-header-top",
@@ -480,7 +501,7 @@ internal fun DockedTodoProgressBar(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = pillTopOverhang)
+                .dynamicTopPadding(pillTopOverhangState)
                 .testTag("docked-todo-bar:${todoList.planId}"),
             shape = shape,
             color = c.s1,
@@ -498,7 +519,8 @@ internal fun DockedTodoProgressBar(
                         .handPointer()
                         .clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = !expanded }
                         .semantics { stateDescription = stateDesc }
-                        .padding(start = 13.dp, end = 8.dp, top = headerTopPadding, bottom = 7.dp),
+                        .dynamicTopPadding(headerTopPaddingState)
+                        .padding(start = 13.dp, end = 8.dp, bottom = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
@@ -612,7 +634,11 @@ internal fun DockedTodoProgressBar(
         }
         if (borderPills != null) {
             Row(
-                modifier = Modifier.align(Alignment.TopStart).padding(start = 18.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 18.dp, end = 16.dp)
+                    .offset(y = (-6).dp)
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 content = borderPills,
             )
@@ -689,7 +715,11 @@ internal fun TodoListCard(
                     tint = c.muted,
                 )
             }
-            AnimatedVisibility(visible = expanded) {
+            AnimatedVisibility(
+                visible = expanded,
+                enter = if (animationsOff) EnterTransition.None else expandVertically() + fadeIn(),
+                exit = if (animationsOff) ExitTransition.None else shrinkVertically() + fadeOut(),
+            ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1311,6 +1341,7 @@ private fun ContextDividerPill(
     initiallyExpanded: Boolean = false,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
     var expanded by rememberSaveable(tag, label, summary) { mutableStateOf(initiallyExpanded) }
     val hasSummary = summary != null
     val pillShape = RoundedCornerShape(999.dp)
@@ -1356,6 +1387,7 @@ private fun ContextDividerPill(
                             iconTint = iconTint,
                             iconSize = 13.dp,
                             iconSpacing = 6.dp,
+                            enabled = !animationsOff,
                         )
                     } else {
                         Icon(icon, null, Modifier.size(13.dp), tint = iconTint)
@@ -1380,7 +1412,11 @@ private fun ContextDividerPill(
             }
             HorizontalDivider(Modifier.weight(1f), color = c.line)
         }
-        AnimatedVisibility(visible = expanded && summary != null) {
+        AnimatedVisibility(
+            visible = expanded && summary != null,
+            enter = if (animationsOff) EnterTransition.None else expandVertically() + fadeIn(),
+            exit = if (animationsOff) ExitTransition.None else shrinkVertically() + fadeOut(),
+        ) {
             if (summary != null) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),

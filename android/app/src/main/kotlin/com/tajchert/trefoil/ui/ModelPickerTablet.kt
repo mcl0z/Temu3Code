@@ -36,6 +36,7 @@ import com.tajchert.trefoil.core.model.ProviderInstance
 import com.tajchert.trefoil.core.model.RuntimeMode
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.focusRing
+import com.tajchert.trefoil.ui.adaptive.zoomedWindowSizeDp
 
 // Desktop / wide popover picker: compact provider rail | search + model list | options.
 // Reuses the shared rows, trays, stars and search through [PickerUi].
@@ -56,17 +57,24 @@ internal fun TabletPickerBody(
     onRail: (String) -> Unit,
 ) {
     val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val windowHeight = zoomedWindowSizeDp().height
     val targetHeight = if (popoverMode) {
-        minOf((platformScreenHeightDp() * 0.72f).dp, POPOVER_HEIGHT)
+        minOf(windowHeight * 0.72f, POPOVER_HEIGHT)
     } else {
-        minOf((platformScreenHeightDp() * 0.86f).dp, TABLET_SHEET_HEIGHT)
+        minOf(windowHeight * 0.86f, TABLET_SHEET_HEIGHT)
     }
-    Column(modifier.fillMaxWidth().height(targetHeight)) {
+    Column(modifier.fillMaxWidth().heightIn(max = targetHeight)) {
         if (!popoverMode) {
             PickerTitleRow(closeSheet)
             HorizontalDivider(color = c.line)
         }
-        Crossfade(loading && ui.models.isEmpty(), Modifier.weight(1f).fillMaxWidth(), label = "modelPickerBody") { skeleton ->
+        Crossfade(
+            targetState = loading && ui.models.isEmpty(),
+            modifier = Modifier.weight(1f, fill = false).fillMaxWidth(),
+            animationSpec = tween(if (animationsOff) 0 else 180),
+            label = "modelPickerBody",
+        ) { skeleton ->
             when {
                 skeleton -> TabletSkeleton(popoverMode)
                 ui.models.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -225,7 +233,7 @@ private fun OptionsPane(
     width: Dp,
 ) {
     val c = Tf.colors
-    val paneBg = if (c.isDark) c.s1 else c.bg
+    val paneBg = if (c.hasBackdrop) c.s1 else if (c.isDark) c.s1 else c.bg
     val reasoning = model?.reasoning
     val fast = model?.fastMode?.takeIf { showFast }
     val driver = model?.let { providerDriver(it.instanceId, providers) }

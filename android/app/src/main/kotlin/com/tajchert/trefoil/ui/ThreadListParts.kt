@@ -84,14 +84,22 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.ComposerDraft
 import com.tajchert.trefoil.core.session.ComposerDraftKey
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import com.tajchert.trefoil.ui.shell.ShortcutId
 import com.tajchert.trefoil.ui.shell.tooltipWithShortcut
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
@@ -511,7 +519,7 @@ internal fun ThreadBulkActionBar(
                     onClick = { snoozeMenuOpen = true },
                     modifier = Modifier.fillMaxWidth(),
                 )
-                DropdownMenu(expanded = snoozeMenuOpen, onDismissRequest = { snoozeMenuOpen = false }) {
+                TfDropdownMenu(expanded = snoozeMenuOpen, onDismissRequest = { snoozeMenuOpen = false }) {
                     DropdownMenuItem(
                         text = { Text(tr("For one hour", "1 小时后")) },
                         onClick = { snoozeMenuOpen = false; onSnooze(SnoozePreset.OneHour) },
@@ -825,10 +833,15 @@ internal fun DesktopThreadListChrome(
     onResetToSingleMachine: (() -> Unit)?,
     singleSyncing: Boolean = false,
     singleSyncShortLabel: String? = null,
+    canCreate: Boolean = false,
+    onCreate: (() -> Unit)? = null,
+    groupByProjectFolder: Boolean = false,
+    onToggleGroupByProjectFolder: (() -> Unit)? = null,
 ) {
     LocalRecompositionProbe.current?.invoke("ThreadListHeader")
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
+    val desktopChrome = LocalDesktopWindowChrome.current
     val inboxUi = LocalInboxUi.current
     val effectiveScopeIds = remember(inboxUi.savedEnvironments, slice.environment?.id, inboxUi.scopedMachineIds) {
         resolveEffectiveScopedMachineIds(inboxUi.savedEnvironments, slice.environment?.id, inboxUi.scopedMachineIds)
@@ -861,6 +874,23 @@ internal fun DesktopThreadListChrome(
     val hasActiveFilter = filter != ThreadFilter.All || activeProjectLabel != null
     val needsYouCount = counts[ThreadFilter.NeedsYou] ?: 0
     val workingCount = counts[ThreadFilter.Working] ?: 0
+    val hasOuterDesktopHeader = desktopChrome?.unifiedSingleSidebar == true
+    val embedDesktopControlsHere = desktopChrome != null && !hasOuterDesktopHeader
+    val trafficLightInset = if (embedDesktopControlsHere && !desktopChrome!!.isFullscreen && desktopChrome.trafficLightInsetDp > 0f) {
+        desktopChrome.trafficLightInsetDp.dp
+    } else {
+        0.dp
+    }
+    val row1Height = when {
+        embedDesktopControlsHere -> desktopChrome!!.titleBarHeightDp.dp.coerceAtLeast(36.dp)
+        hasOuterDesktopHeader -> 32.dp
+        compactHeight -> 34.dp
+        else -> 38.dp
+    }
+    val topRowModifier = Modifier
+        .fillMaxWidth()
+        .heightIn(min = row1Height)
+        .let { base -> if (embedDesktopControlsHere) desktopChrome!!.titleBarDragModifier(base) else base }
 
     Column(
         modifier = Modifier
@@ -868,18 +898,61 @@ internal fun DesktopThreadListChrome(
             .padding(
                 start = 10.dp,
                 end = 8.dp,
-                top = if (compactHeight) 4.dp else 6.dp,
+                top = if (hasOuterDesktopHeader) 2.dp else if (compactHeight) 4.dp else 6.dp,
                 bottom = 6.dp,
             )
             .testTag("desktop-thread-list-chrome"),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // Row 1: Quiet machine scope switcher + minimal right controls
+        // Row 1: Quiet machine scope switcher (outer DesktopSidebarHeaderChrome / DesktopWindowTopStrip owns window controls when unifiedSingleSidebar is active)
         Row(
-            Modifier.fillMaxWidth().heightIn(min = if (compactHeight) 34.dp else 38.dp),
+            modifier = topRowModifier,
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
+            if (trafficLightInset > 0.dp) {
+                Spacer(Modifier.width((trafficLightInset - 10.dp).coerceAtLeast(0.dp)))
+            }
+            if (embedDesktopControlsHere) {
+                chrome.onCollapse?.let { collapse ->
+                    val hideLabel = tr("Hide thread list", "隐藏对话列表")
+                    TfIconButton(
+                        TfIcons.PanelLeft,
+                        hideLabel,
+                        collapse,
+                        Modifier.size(28.dp),
+                        iconSize = 16.dp,
+                        tint = c.muted,
+                        tooltip = tooltipWithShortcut(hideLabel, ShortcutId.ToggleThreadList),
+                    )
+                }
+                if (desktopChrome!!.onGoBack != null || desktopChrome.onGoForward != null) {
+                    desktopChrome.onGoBack?.let { goBack ->
+                        TfIconButton(
+                            TfIcons.ChevronLeft,
+                            tr("Back", "后退"),
+                            goBack,
+                            Modifier.size(26.dp),
+                            enabled = desktopChrome.canGoBack,
+                            iconSize = 15.dp,
+                            tint = if (desktopChrome.canGoBack) c.muted else c.muted.copy(alpha = 0.35f),
+                            tooltip = tr("Back", "后退"),
+                        )
+                    }
+                    desktopChrome.onGoForward?.let { goForward ->
+                        TfIconButton(
+                            TfIcons.ChevronRight,
+                            tr("Forward", "前进"),
+                            goForward,
+                            Modifier.size(26.dp),
+                            enabled = desktopChrome.canGoForward,
+                            iconSize = 15.dp,
+                            tint = if (desktopChrome.canGoForward) c.muted else c.muted.copy(alpha = 0.35f),
+                            tooltip = tr("Forward", "前进"),
+                        )
+                    }
+                }
+            }
             if (!chrome.railPresent && chrome.onOpenNavigation != null) {
                 TfIconButton(
                     TfIcons.Menu,
@@ -969,23 +1042,37 @@ internal fun DesktopThreadListChrome(
                     TfIcons.Checklist,
                     selectLabel,
                     onStartSelection,
-                    Modifier.size(32.dp),
-                    iconSize = 17.dp,
+                    Modifier.size(30.dp),
+                    iconSize = 16.dp,
                     tint = c.muted,
                     tooltip = selectLabel,
                 )
             }
-            chrome.onCollapse?.let { collapse ->
-                val hideLabel = tr("Hide thread list", "隐藏对话列表")
+            if (embedDesktopControlsHere && onCreate != null) {
+                val newLabel = tr("New thread", "新建对话")
                 TfIconButton(
-                    TfIcons.PanelLeft,
-                    hideLabel,
-                    collapse,
-                    Modifier.size(32.dp),
-                    iconSize = 18.dp,
-                    tint = c.muted,
-                    tooltip = tooltipWithShortcut(hideLabel, ShortcutId.ToggleThreadList),
+                    TfIcons.Plus,
+                    newLabel,
+                    onCreate,
+                    Modifier.size(30.dp).testTag("desktop-new-thread-button"),
+                    enabled = canCreate,
+                    iconSize = 17.dp,
+                    tint = if (canCreate) c.text else c.muted.copy(alpha = 0.4f),
+                    tooltip = tooltipWithShortcut(newLabel, ShortcutId.NewThread),
                 )
+            } else if (desktopChrome == null) {
+                chrome.onCollapse?.let { collapse ->
+                    val hideLabel = tr("Hide thread list", "隐藏对话列表")
+                    TfIconButton(
+                        TfIcons.PanelLeft,
+                        hideLabel,
+                        collapse,
+                        Modifier.size(32.dp),
+                        iconSize = 18.dp,
+                        tint = c.muted,
+                        tooltip = tooltipWithShortcut(hideLabel, ShortcutId.ToggleThreadList),
+                    )
+                }
             }
         }
 
@@ -998,7 +1085,7 @@ internal fun DesktopThreadListChrome(
             Row(
                 Modifier
                     .weight(1f)
-                    .height(32.dp)
+                    .heightIn(min = 32.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(c.s2.copy(alpha = if (c.hasBackdrop) 0.58f else 0.72f))
                     .padding(start = 9.dp, end = 4.dp),
@@ -1032,7 +1119,7 @@ internal fun DesktopThreadListChrome(
                         TfIcons.Close,
                         tr("Clear search", "清除搜索"),
                         { onQuery("") },
-                        Modifier.size(24.dp),
+                        Modifier.size(30.dp),
                         iconSize = 14.dp,
                         tint = c.muted,
                     )
@@ -1070,10 +1157,19 @@ internal fun DesktopThreadListChrome(
                         }
                     }
                 }
-                DropdownMenu(
+                TfDropdownMenu(
                     expanded = filterMenuOpen,
                     onDismissRequest = { filterMenuOpen = false },
                 ) {
+                    if (onToggleGroupByProjectFolder != null) {
+                        DropdownMenuItem(
+                            text = { Text(tr("Group by project folder", "按项目文件夹分组")) },
+                            leadingIcon = { Icon(TfIcons.Folder, null, Modifier.size(16.dp), tint = if (groupByProjectFolder) c.accent else c.muted) },
+                            trailingIcon = if (groupByProjectFolder) ({ Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent) }) else null,
+                            onClick = { onToggleGroupByProjectFolder(); filterMenuOpen = false },
+                        )
+                        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                    }
                     DropdownMenuItem(
                         text = { Text(tr("All (${counts[ThreadFilter.All] ?: 0})", "全部 (${counts[ThreadFilter.All] ?: 0})")) },
                         trailingIcon = if (filter == ThreadFilter.All) ({ Icon(TfIcons.Check, null, Modifier.size(16.dp), tint = c.accent) }) else null,
@@ -1242,7 +1338,7 @@ internal fun ThreadFilterChips(
                     trailing = { Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp)) },
                     dense = true,
                 )
-                DropdownMenu(projectsOpen, { projectsOpen = false }) {
+                TfDropdownMenu(projectsOpen, { projectsOpen = false }) {
                     DropdownMenuItem(text = { Text(tr("All projects", "全部项目")) }, onClick = { onScopedProject(null); projectsOpen = false })
                     scopedProjects.forEach { item ->
                         DropdownMenuItem(
@@ -1256,7 +1352,7 @@ internal fun ThreadFilterChips(
         } else if (projects.isNotEmpty()) Box {
             TfChip(project?.title ?: tr("Project", "项目"), onOpenProjects, selected = project != null,
                 trailing = { Icon(TfIcons.ChevronDown, null, Modifier.size(14.dp)) }, dense = true)
-            DropdownMenu(projectsOpen, { projectsOpen = false }) {
+            TfDropdownMenu(projectsOpen, { projectsOpen = false }) {
                 DropdownMenuItem(text = { Text(tr("All projects", "全部项目")) }, onClick = { onProject(null); projectsOpen = false })
                 projects.forEach { item ->
                     DropdownMenuItem(text = { Text(item.title) }, leadingIcon = { ProjectTile(item.title, size = 22.dp, key = item.id) },
@@ -1319,6 +1415,98 @@ internal fun ShelfLabel(
         if (!open) {
             RollingNumberText(count, style = TrefoilType.section, color = c.muted)
             Icon(TfIcons.ChevronRight, null, Modifier.padding(start = 4.dp).size(16.dp), tint = c.muted)
+        }
+    }
+}
+
+/** Compact project folder header (modeled after official T3 Code `SidebarProjectFolderHeader`). */
+@Composable
+internal fun ProjectFolderHeader(
+    title: String,
+    machineSuffix: String?,
+    count: Int,
+    open: Boolean,
+    dot: Color?,
+    enabled: Boolean = true,
+    onToggle: () -> Unit,
+    onCreate: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val c = Tf.colors
+    val animationsOff = rememberAnimationsOff()
+    val hover = remember { MutableInteractionSource() }
+    val hovered by hover.collectIsHoveredAsState()
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (open) 90f else 0f,
+        animationSpec = tween(durationMillis = if (animationsOff) 0 else 150, easing = FastOutSlowInEasing),
+        label = "projectFolderArrow",
+    )
+    val expandedState = if (open) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 1.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (hovered) c.s2.copy(alpha = 0.6f) else Color.Transparent)
+            .hoverable(hover)
+            .focusRing(RoundedCornerShape(8.dp))
+            .handPointer(enabled)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onToggle)
+            .semantics {
+                contentDescription = if (machineSuffix != null) "$title ($machineSuffix)" else title
+                stateDescription = expandedState
+                heading()
+            }
+            .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp)
+            .testTag("project-folder-header"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(
+            TfIcons.ChevronRight,
+            contentDescription = null,
+            modifier = Modifier.size(13.dp).rotate(arrowRotation),
+            tint = c.muted.copy(alpha = 0.8f),
+        )
+        Icon(
+            TfIcons.Folder,
+            contentDescription = null,
+            modifier = Modifier.size(14.dp),
+            tint = if (open) c.text.copy(alpha = 0.78f) else c.muted,
+        )
+        Text(
+            title,
+            modifier = Modifier.weight(1f, fill = false),
+            style = TrefoilType.meta.copy(fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+            color = c.text.copy(alpha = if (open) 0.92f else 0.78f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (!machineSuffix.isNullOrBlank()) {
+            Text(
+                "· $machineSuffix",
+                style = TrefoilType.meta.copy(fontSize = 11.sp),
+                color = c.muted.copy(alpha = 0.75f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.weight(1f))
+        if (hovered && onCreate != null) {
+            TfIconButton(
+                TfIcons.Plus,
+                tr("New thread", "新建对话"),
+                onCreate,
+                Modifier.size(22.dp),
+                iconSize = 13.dp,
+                tint = c.muted,
+                tooltip = tr("New thread", "新建对话"),
+            )
+        } else if (!open) {
+            if (dot != null) {
+                StatusDot(dot, size = 6.dp)
+            }
+            RollingNumberText(count, style = TrefoilType.meta.copy(fontSize = 11.5.sp), color = c.muted)
         }
     }
 }
@@ -1417,7 +1605,9 @@ internal fun ArchivedShelfStatusRow(
                         .clip(RoundedCornerShape(8.dp))
                         .handPointer()
                         .clickable(onClick = onRefresh)
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .heightIn(min = 32.dp)
+                        .wrapContentHeight(Alignment.CenterVertically)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                 )
             }
             empty -> {
@@ -1516,7 +1706,7 @@ internal data class ThreadRowEnv(
     val threadActionsConfigured: Boolean,
     val providers: List<ProviderInstance>,
     val sidebarThreadGroupTint: Boolean,
-    val hostPressure: HostPressure?,
+    val hostPressure: HostPressure? = null,
 ) {
     val providersById: Map<String, ProviderInstance> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         if (providers.isEmpty()) emptyMap() else providers.associateBy { it.instanceId }
@@ -1595,7 +1785,7 @@ internal fun ClientState.toThreadRowEnv(): ThreadRowEnv = ThreadRowEnv(
     threadActionsConfigured = threadActionsConfigured,
     providers = providers,
     sidebarThreadGroupTint = serverSettings.sidebarThreadGroupTint,
-    hostPressure = hostPressure,
+    hostPressure = null,
 )
 
 private fun hostPressureThreadNote(env: ThreadRowEnv, threadId: String): String? {
@@ -1748,6 +1938,7 @@ internal fun ThreadRow(
     swipes: SwipeActions = SwipeActions(),
     groupMenu: (@Composable () -> Unit)? = null,
     onLongPressSelect: (() -> Unit)? = null,
+    pressureNote: String? = null,
     modifier: Modifier = Modifier,
     onSelect: (ThreadSummary) -> Unit,
     onSelectInEnv: ((environmentId: String?, thread: ThreadSummary) -> Unit)? = null,
@@ -1755,6 +1946,7 @@ internal fun ThreadRow(
     LocalRecompositionProbe.current?.invoke("ThreadRow")
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
+    val desktopChrome = LocalDesktopWindowChrome.current
     val indicator = remember(thread, env.connection) { threadIndicator(thread, env.connection) }
     val mark = remember(thread, indicator) { threadRowMarkFor(thread, indicator) }
     val statusAnchorMillis = remember(thread, indicator.kind) {
@@ -1767,7 +1959,7 @@ internal fun ThreadRow(
     val rowTimeAnchorMillis = remember(thread.updatedAt, thread.latestRunCompletedAt, thread.createdAt) {
         validThreadInstant(thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.createdAt)
     }
-    val pressureNote = remember(env.connection, env.hostPressure, thread.id) {
+    val resolvedPressureNote = pressureNote ?: remember(env.connection, env.hostPressure, thread.id) {
         hostPressureThreadNote(env, thread.id)
     }
     val title = thread.title.ifBlank { tr("Untitled conversation", "未命名对话") }
@@ -1778,6 +1970,16 @@ internal fun ThreadRow(
     val hasMenu = actionsMenuEnabled && env.environmentId != null && !selectionMode
     val hover = remember { MutableInteractionSource() }
     val hovered = if (tabletChrome) hover.collectIsHoveredAsState().value else false
+    val hoverCardEligible = tabletChrome && desktopChrome != null && !selectionMode && !menu
+    var showHoverCard by remember { mutableStateOf(false) }
+    LaunchedEffect(hoverCardEligible, hovered, thread.id) {
+        if (hoverCardEligible && hovered) {
+            delay(420L)
+            showHoverCard = true
+        } else {
+            showHoverCard = false
+        }
+    }
     val density = LocalDensity.current
     fun openMenu(offset: DpOffset = RowMenuOffset) {
         menuOffset = offset
@@ -1966,7 +2168,7 @@ internal fun ThreadRow(
             val selectedBorderColor = if (tabletChrome && !selectionMode && selected) c.line.copy(alpha = 0.85f) else Color.Transparent
             val moveGlowAnim = if (!animationsOff && justMovedToRecent) {
                 val glowAnim = remember { Animatable(1f) }
-                LaunchedEffect(Unit) {
+                LaunchedEffect(justMovedToRecent, thread.id) {
                     glowAnim.snapTo(1f)
                     glowAnim.animateTo(0f, tween(durationMillis = 620, easing = FastOutSlowInEasing))
                 }
@@ -2004,6 +2206,7 @@ internal fun ThreadRow(
                     },
                     onLongClick = longPressAction,
                     onClick = {
+                        showHoverCard = false
                         if (onSelectInEnv != null) onSelectInEnv(env.environmentId, thread)
                         else onSelect(thread)
                     },
@@ -2105,7 +2308,7 @@ internal fun ThreadRow(
                                     }
                                 }
                                 RowSnoozeBadge(thread.snoozedUntil, minuteClock)
-                                pressureNote?.let { HostPressureRowIcon(it) }
+                                resolvedPressureNote?.let { HostPressureRowIcon(it) }
                                 if (machineSwitching) {
                                     Md3MorphingLoadingIndicator(size = 12.dp, color = c.accent)
                                 } else {
@@ -2239,7 +2442,7 @@ internal fun ThreadRow(
                             fallbackTitle = project?.title ?: "?",
                             size = tileSize,
                             key = project?.id ?: thread.projectId,
-                            capFontScale = false,
+                            capFontScale = true,
                         )
                         Spacer(Modifier.width(rowGap))
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2253,7 +2456,7 @@ internal fun ThreadRow(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 RowSnoozeBadge(thread.snoozedUntil, minuteClock)
-                                pressureNote?.let { HostPressureRowIcon(it) }
+                                resolvedPressureNote?.let { HostPressureRowIcon(it) }
                                 if (machineSwitching) {
                                     Md3MorphingLoadingIndicator(size = 14.dp, color = c.accent)
                                 } else {
@@ -2401,6 +2604,24 @@ internal fun ThreadRow(
             } else {
                 rowContent()
             }
+            if (showHoverCard && hoverCardEligible) {
+                ThreadHoverCard(
+                    title = title,
+                    machineName = machineBadgeName,
+                    projectName = projectLabel,
+                    branchName = branchLabel,
+                    statusLabel = indicator.label.ifBlank { if (unread) tr("Unread", "未读") else tr("Ready", "就绪") },
+                    statusColor = when {
+                        indicator.kind in NeedsYouIndicatorKinds -> c.amber
+                        indicator.kind == "working" || indicator.kind == "waiting" -> c.blue
+                        indicator.kind == "error" -> c.red
+                        unread -> c.accent
+                        else -> c.green
+                    },
+                    latestMessage = thread.latestMessage.trim(),
+                    pressureNote = resolvedPressureNote,
+                )
+            }
             if (hasMenu && menuMounted) {
                 ThreadRowActionsMenuHost(
                     readState = readMenuState,
@@ -2417,6 +2638,113 @@ internal fun ThreadRow(
             }
         }
         if (outline?.isLast == true) Spacer(Modifier.height(4.dp))
+    }
+}
+
+@Composable
+private fun ThreadHoverCard(
+    title: String,
+    machineName: String?,
+    projectName: String?,
+    branchName: String?,
+    statusLabel: String,
+    statusColor: Color,
+    latestMessage: String,
+    pressureNote: String?,
+) {
+    val c = Tf.colors
+    val density = LocalDensity.current
+    val gapPx = with(density) { 10.dp.roundToPx() }
+    val provider = remember(gapPx) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize,
+            ): IntOffset {
+                val desiredX = anchorBounds.right + gapPx
+                val fallbackX = (anchorBounds.left - popupContentSize.width - gapPx).coerceAtLeast(8)
+                val x = if (desiredX + popupContentSize.width <= windowSize.width - 8) desiredX else fallbackX
+                val y = anchorBounds.top.coerceIn(8, (windowSize.height - popupContentSize.height - 8).coerceAtLeast(8))
+                return IntOffset(x, y)
+            }
+        }
+    }
+    Popup(
+        popupPositionProvider = provider,
+        properties = PopupProperties(focusable = false, clippingEnabled = false),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = c.sheet.copy(alpha = 0.97f),
+            border = BorderStroke(1.dp, c.line),
+            shadowElevation = 10.dp,
+            modifier = Modifier
+                .widthIn(min = 240.dp, max = 340.dp)
+                .testTag("thread-hover-card"),
+        ) {
+            Column(
+                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Text(
+                    title,
+                    style = TrefoilType.rowTitle.copy(fontSize = 13.5.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold),
+                    color = c.text,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StatusDot(statusColor, size = 7.dp)
+                    Text(
+                        statusLabel,
+                        style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
+                        color = statusColor,
+                        maxLines = 1,
+                    )
+                    if (!machineName.isNullOrBlank()) {
+                        Text("· $machineName", style = TrefoilType.meta.copy(fontSize = 11.5.sp), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (!projectName.isNullOrBlank() || !branchName.isNullOrBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (!projectName.isNullOrBlank()) {
+                            Icon(TfIcons.Folder, null, Modifier.size(12.dp), tint = c.muted)
+                            Text(projectName, style = TrefoilType.meta.copy(fontSize = 11.5.sp), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (!branchName.isNullOrBlank()) {
+                            Icon(TfIcons.Branch, null, Modifier.size(11.dp), tint = c.muted.copy(alpha = 0.8f))
+                            Text(branchName, style = TrefoilType.mono.copy(fontSize = 11.sp), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                if (latestMessage.isNotBlank()) {
+                    Text(
+                        latestMessage,
+                        style = TrefoilType.meta.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                        color = c.text.copy(alpha = 0.82f),
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (!pressureNote.isNullOrBlank()) {
+                    Text(
+                        pressureNote,
+                        style = TrefoilType.meta.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                        color = c.amber,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 

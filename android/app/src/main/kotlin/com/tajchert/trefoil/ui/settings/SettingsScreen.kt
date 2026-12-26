@@ -88,6 +88,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1053,7 +1054,8 @@ private fun <T> SettingsSegmentedSelector(
                                 enabled -> c.muted
                                 else -> c.muted.copy(alpha = 0.55f)
                             },
-                            maxLines = 1,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -1474,14 +1476,18 @@ private fun ThemeBackdropSettingsSection(
                 Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             if (c.isDark) tr("Non-black gray brightness", "非纯黑灰度明度") else tr("Paper gray tint", "浅色纸灰深度"),
+                            modifier = Modifier.weight(1f, fill = false),
                             style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
                             color = c.text,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        Spacer(Modifier.weight(1f))
                         Surface(shape = RoundedCornerShape(8.dp), color = c.s2) {
                             RollingNumericText(
                                 text = "${formatColorHex(grayColor)} · $grayPct%",
@@ -1906,7 +1912,7 @@ private fun DisplayTypographySettingsSection(
                                 actions.onUpdateAppearance(appearance.copy(uiZoom = 1.0f))
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            modifier = Modifier.height(30.dp),
+                            modifier = Modifier.heightIn(min = 32.dp),
                         ) {
                             Text(tr("Reset", "重置"), style = TrefoilType.meta.copy(fontSize = 12.sp), color = c.muted)
                         }
@@ -1914,35 +1920,84 @@ private fun DisplayTypographySettingsSection(
                 }
             }
 
-            Row(
+            Column(
                 Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Surface(
-                    onClick = {
-                        val next = normalizeUiZoom(zoomDraft - UI_ZOOM_STEP)
-                        zoomDraft = next
-                        actions.onUpdateAppearance(appearance.copy(uiZoom = next))
-                    },
-                    enabled = zoomDraft > MIN_UI_ZOOM + 0.001f,
-                    shape = RoundedCornerShape(10.dp),
-                    color = c.s2,
-                    border = BorderStroke(1.dp, c.line),
-                    modifier = Modifier.size(34.dp).handPointer(zoomDraft > MIN_UI_ZOOM + 0.001f),
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            Icons.Default.Remove,
-                            tr("Zoom out", "缩小页面"),
-                            Modifier.size(16.dp),
-                            tint = if (zoomDraft > MIN_UI_ZOOM + 0.001f) c.text else c.muted.copy(alpha = 0.4f),
-                        )
+                    Surface(
+                        onClick = {
+                            val next = normalizeUiZoom(zoomDraft - UI_ZOOM_STEP)
+                            zoomDraft = next
+                            actions.onUpdateAppearance(appearance.copy(uiZoom = next))
+                        },
+                        enabled = zoomDraft > MIN_UI_ZOOM + 0.001f,
+                        shape = RoundedCornerShape(10.dp),
+                        color = c.s2,
+                        border = BorderStroke(1.dp, c.line),
+                        modifier = Modifier.weight(1f).heightIn(min = 38.dp).handPointer(zoomDraft > MIN_UI_ZOOM + 0.001f),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Default.Remove,
+                                tr("Zoom out", "缩小页面"),
+                                Modifier.size(16.dp),
+                                tint = if (zoomDraft > MIN_UI_ZOOM + 0.001f) c.text else c.muted.copy(alpha = 0.4f),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                tr("Smaller", "缩小"),
+                                style = TrefoilType.meta.copy(fontWeight = FontWeight.Medium),
+                                color = if (zoomDraft > MIN_UI_ZOOM + 0.001f) c.text else c.muted.copy(alpha = 0.4f),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            val next = normalizeUiZoom(zoomDraft + UI_ZOOM_STEP)
+                            zoomDraft = next
+                            actions.onUpdateAppearance(appearance.copy(uiZoom = next))
+                        },
+                        enabled = zoomDraft < MAX_UI_ZOOM - 0.001f,
+                        shape = RoundedCornerShape(10.dp),
+                        color = c.s2,
+                        border = BorderStroke(1.dp, c.line),
+                        modifier = Modifier.weight(1f).heightIn(min = 38.dp).handPointer(zoomDraft < MAX_UI_ZOOM - 0.001f),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Default.Add,
+                                tr("Zoom in", "放大页面"),
+                                Modifier.size(16.dp),
+                                tint = if (zoomDraft < MAX_UI_ZOOM - 0.001f) c.text else c.muted.copy(alpha = 0.4f),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                tr("Larger", "放大"),
+                                style = TrefoilType.meta.copy(fontWeight = FontWeight.Medium),
+                                color = if (zoomDraft < MAX_UI_ZOOM - 0.001f) c.text else c.muted.copy(alpha = 0.4f),
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
-                Row(
-                    Modifier.weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     zoomPresets.forEach { preset ->
                         val presetPct = (preset * 100f).roundToInt()
@@ -1955,41 +2010,24 @@ private fun DisplayTypographySettingsSection(
                             shape = RoundedCornerShape(10.dp),
                             color = if (selected) c.accentSoft else c.s2,
                             border = BorderStroke(1.dp, if (selected) c.accent else c.line),
-                            modifier = Modifier.weight(1f).height(34.dp).focusRing(RoundedCornerShape(10.dp)).handPointer(),
+                            modifier = Modifier.heightIn(min = 36.dp).focusRing(RoundedCornerShape(10.dp)).handPointer(),
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Box(
+                                Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 Text(
                                     "$presetPct%",
                                     style = TrefoilType.mono.copy(
-                                        fontSize = 11.5.sp,
+                                        fontSize = 12.sp,
                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                     ),
                                     color = if (selected) c.accent else c.text,
                                     maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         }
-                    }
-                }
-                Surface(
-                    onClick = {
-                        val next = normalizeUiZoom(zoomDraft + UI_ZOOM_STEP)
-                        zoomDraft = next
-                        actions.onUpdateAppearance(appearance.copy(uiZoom = next))
-                    },
-                    enabled = zoomDraft < MAX_UI_ZOOM - 0.001f,
-                    shape = RoundedCornerShape(10.dp),
-                    color = c.s2,
-                    border = BorderStroke(1.dp, c.line),
-                    modifier = Modifier.size(34.dp).handPointer(zoomDraft < MAX_UI_ZOOM - 0.001f),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            Icons.Default.Add,
-                            tr("Zoom in", "放大页面"),
-                            Modifier.size(16.dp),
-                            tint = if (zoomDraft < MAX_UI_ZOOM - 0.001f) c.text else c.muted.copy(alpha = 0.4f),
-                        )
                     }
                 }
             }
@@ -2154,7 +2192,7 @@ private fun DisplayTypographySettingsSection(
                         OutlinedButton(
                             onClick = pickCustomFont,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.height(32.dp),
+                            modifier = Modifier.heightIn(min = 32.dp),
                         ) {
                             Text(
                                 if (hasCustomFont) tr("Replace", "更换") else tr("Import", "导入"),
@@ -2175,7 +2213,7 @@ private fun DisplayTypographySettingsSection(
                                     )
                                 },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                modifier = Modifier.height(32.dp),
+                                modifier = Modifier.heightIn(min = 32.dp),
                             ) {
                                 Text(tr("Remove", "移除"), style = TrefoilType.meta, color = c.red)
                             }
@@ -2218,11 +2256,12 @@ private fun DisplayTypographySettingsSection(
                                 ) {
                                     Row(
                                         Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
                                             label,
+                                            modifier = Modifier.weight(1f, fill = false),
                                             style = TextStyle(fontFamily = family, fontWeight = FontWeight.Medium, fontSize = 13.sp),
                                             color = c.text,
                                             maxLines = 1,
@@ -2556,7 +2595,7 @@ private fun ProvidersSettingsSection(
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, c.line),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier.height(34.dp),
+                    modifier = Modifier.heightIn(min = 34.dp),
                 ) {
                     if (refreshing) {
                         WorkingSpinner(size = 13.dp, color = c.accent)
@@ -2574,7 +2613,7 @@ private fun ProvidersSettingsSection(
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.height(34.dp),
+                        modifier = Modifier.heightIn(min = 34.dp),
                     ) {
                         if (updatingAll) {
                             WorkingSpinner(size = 13.dp, color = c.onAccent)
@@ -3598,6 +3637,7 @@ private fun AboutSettingsSection(
     }
 
     SectionLabel(tr("About Temu3Code", "关于 Temu3Code"))
+    val appUpdate = com.tajchert.trefoil.ui.LocalAppUpdateUi.current
     SettingsCard {
         Row(
             Modifier.fillMaxWidth(),
@@ -3618,6 +3658,37 @@ private fun AboutSettingsSection(
                     color = c.accent,
                 )
             }
+            if (appUpdate != null) {
+                val updateState = appUpdate.state
+                val latestTag = updateState.latestRelease?.tagName
+                if (updateState.hasAppUpdate && latestTag != null) {
+                    Surface(
+                        onClick = appUpdate.onOpenModal,
+                        shape = RoundedCornerShape(999.dp),
+                        color = c.blue.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, c.blue.copy(alpha = 0.38f)),
+                    ) {
+                        Text(
+                            text = tr("Update $latestTag", "新版本 $latestTag"),
+                            style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+                            color = c.blue,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                } else if (updateState.checkedOnce && !updateState.checking && updateState.checkError == null) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = c.accentSoft,
+                    ) {
+                        Text(
+                            text = tr("Up to date", "已是最新"),
+                            style = TrefoilType.meta.copy(fontWeight = FontWeight.Medium),
+                            color = c.accent,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
         }
         HorizontalDivider(color = c.line)
         Text(
@@ -3628,6 +3699,88 @@ private fun AboutSettingsSection(
             style = TrefoilType.meta,
             color = c.muted,
         )
+        if (appUpdate != null) {
+            val updateState = appUpdate.state
+            HorizontalDivider(color = c.line)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val stackButtons = maxWidth < 320.dp
+                if (stackButtons) {
+                    Column(
+                        Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = appUpdate.onCheckNow,
+                            enabled = !updateState.checking,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, c.line),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 38.dp),
+                        ) {
+                            Text(
+                                text = if (updateState.checking) tr("Checking…", "正在检查…") else tr("Check for updates", "检查更新"),
+                                style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+                                color = c.text,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = appUpdate.onOpenHistory,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, c.line),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 38.dp),
+                        ) {
+                            Text(
+                                text = tr("Release notes", "更新公告"),
+                                style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+                                color = c.text,
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = appUpdate.onCheckNow,
+                            enabled = !updateState.checking,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, c.line),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 38.dp),
+                        ) {
+                            Text(
+                                text = if (updateState.checking) tr("Checking…", "正在检查…") else tr("Check for updates", "检查更新"),
+                                style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+                                color = c.text,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = appUpdate.onOpenHistory,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, c.line),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 38.dp),
+                        ) {
+                            Text(
+                                text = tr("Release notes", "更新公告"),
+                                style = TrefoilType.meta.copy(fontWeight = FontWeight.SemiBold),
+                                color = c.text,
+                            )
+                        }
+                    }
+                }
+            }
+            updateState.checkError?.let { err ->
+                Text(
+                    text = err,
+                    style = TrefoilType.meta,
+                    color = c.amber,
+                )
+            }
+        }
     }
 }
 

@@ -36,11 +36,13 @@ import com.tajchert.trefoil.ui.pr.PullRequestSender
 import com.tajchert.trefoil.ui.queueSignature
 import com.tajchert.trefoil.ui.stopKey
 import com.tajchert.trefoil.core.session.ActiveClientSlot
+import com.tajchert.trefoil.core.session.CommandNotSent
 import com.tajchert.trefoil.core.session.EnvironmentProbe
 import com.tajchert.trefoil.core.session.EnvironmentTokenRenewer
 import com.tajchert.trefoil.core.session.InboxSshEndpoint
 import com.tajchert.trefoil.core.session.LiveClientHandle
 import com.tajchert.trefoil.core.session.MultiMachineInboxController
+import com.tajchert.trefoil.core.session.ServerRejected
 import com.tajchert.trefoil.core.session.T3Client
 import com.tajchert.trefoil.core.session.CachedShell
 import com.tajchert.trefoil.core.session.ShellCacheStore
@@ -264,7 +266,9 @@ class TrefoilViewModel internal constructor(
     val composerDraftsLoaded: StateFlow<Boolean> = composerDraftStore.loaded
     /** NewThread drafts, including settings-only ones; unchanged while only replies are typed. */
     val newThreadComposerDrafts: StateFlow<Map<ComposerDraftKey, ComposerDraft>> = composerDraftStore.records
-        .map { all -> all.filterKeys { it is ComposerDraftKey.NewThread } }.distinctUntilChanged()
+        .map { all -> all.filterKeys { it is ComposerDraftKey.NewThread } }
+        .flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     private val replyPreviewCache = java.util.concurrent.ConcurrentHashMap<ComposerDraftKey, Pair<String, String>>()
     /** Reply drafts with content reduced to their first line (the thread-row preview); unchanged while typing past it. */
@@ -455,7 +459,7 @@ class TrefoilViewModel internal constructor(
     private val _appearance: MutableStateFlow<ClientAppearanceSettings>
     private val _threadIcons = MutableStateFlow<Map<String, ThreadIconSpec>>(emptyMap())
     init {
-        _appearance = MutableStateFlow(loadAppearanceSettings(prefs.all))
+        _appearance = MutableStateFlow(loadAppearanceSettings())
     }
     val appearance: StateFlow<ClientAppearanceSettings> = _appearance.asStateFlow()
     private val _promptTemplates = MutableStateFlow(defaultPromptTemplates(chinese = isChineseLocale()))
@@ -532,9 +536,16 @@ class TrefoilViewModel internal constructor(
         viewModelScope.launch {
             state
                 .distinctUntilChanged { old, new ->
-                    old.selectedThreadId == new.selectedThreadId && old.requests === new.requests
+                    old.selectedThreadId == new.selectedThreadId &&
+                        old.requests === new.requests &&
+                        old.childApprovals === new.childApprovals
                 }
-                .collect { st -> guard.reconcile(st.selectedThreadId, st.requests.mapTo(HashSet()) { it.id }) }
+                .collect { st ->
+                    val ids = HashSet<String>(st.requests.size + st.childApprovals.size)
+                    for (r in st.requests) ids.add(r.id)
+                    for (c in st.childApprovals) ids.add(c.request.id)
+                    guard.reconcile(st.selectedThreadId, ids)
+                }
         }
     }
     internal val answersPending: StateFlow<Set<String>> = answerSubmissions.pending
@@ -637,10 +648,11 @@ class TrefoilViewModel internal constructor(
     private val _serverUpdate = MutableStateFlow(com.tajchert.trefoil.ui.ServerUpdateUiState())
     val serverUpdateUiState: StateFlow<com.tajchert.trefoil.ui.ServerUpdateUiState> = _serverUpdate.asStateFlow()
 
-    private fun loadAppearanceSettings(allPrefs: Map<String, *> = prefs.all): ClientAppearanceSettings {
-        val map = buildMap {
-            for ((k, v) in allPrefs) {
-                if (k.startsWith(APPEARANCE_PREFIX) && v is String) put(k.removePrefix(APPEARANCE_PREFIX), v)
+    private fun loadAppearanceSettings(): ClientAppearanceSettings {
+        val keys = ClientAppearanceSettings().toWireMap().keys
+        val map = buildMap(keys.size) {
+            for (k in keys) {
+                prefs.getString("$APPEARANCE_PREFIX$k", null)?.let { put(k, it) }
             }
         }
         return ClientAppearanceSettings.fromWireMap(map)
@@ -1589,7 +1601,19 @@ class TrefoilViewModel internal constructor(
                 // A stray cancellation (e.g. an inner timeout) while this job is alive is a failure, never silence.
                 coroutineContext.ensureActive(); _notice.value = failure
             }
-            catch (_: Exception) { _notice.value = failure }
+            catch (e: CommandNotSent) {
+                _notice.value = e.message?.takeIf { it.isNotBlank() } ?: failure
+            }
+            catch (e: ServerRejected) {
+                _notice.value = e.serverMessage ?: e.message?.takeIf { it.isNotBlank() } ?: failure
+            }
+            catch (e: UncertainOutcomeException) {
+                _notice.value = e.message?.takeIf { it.isNotBlank() } ?: UNCERTAIN_MESSAGE
+            }
+            catch (e: Exception) {
+                val rejected = e.cause as? ServerRejected
+                _notice.value = rejected?.serverMessage ?: e.message?.takeIf { it.isNotBlank() && rejected != null } ?: failure
+            }
         }
     }
 
@@ -1860,7 +1884,7 @@ class TrefoilViewModel internal constructor(
             val epoch = connectionEpoch
             leaveMachine(environment.id)
             val target = _environments.value.firstOrNull { it.id == environment.id } ?: throw MachineRemovedException()
-            val pooled = inboxController.checkoutLiveSession(target.id)
+            val pooled = inboxController.checkoutLiveSession(target.id, requireConnected = true)
             val pooledState = pooled?.client?.state?.value
             if (pooled == null || pooledState?.connection != ConnectionStatus.Connected) {
                 if (pooled != null) {
@@ -2520,6 +2544,10 @@ class TrefoilViewModel internal constructor(
      * (the user moved on before the tap landed) is refused rather than sent to the wrong conversation.
      */
     internal fun submitMessage(submission: ComposerSubmission, mode: FollowUpMode?, freshContext: Boolean = false) {
+        if (_attachmentUploading.value) {
+            _sendOutcomes.update { it + (submission.id to SendOutcome.Failed) }
+            return
+        }
         val originEnvId = submission.environmentId
         val originThreadId = submission.threadId
         _sendsInFlight.update { it + submission.id }
@@ -2905,6 +2933,8 @@ class TrefoilViewModel internal constructor(
             throw error
         } catch (error: LinkRequestRefused) {
             Result.failure(error)
+        } catch (error: UncertainOutcomeException) {
+            Result.failure(error)
         } catch (_: Exception) {
             Result.failure(LinkRequestRefused("Could not answer the link request. Try again."))
         }
@@ -2951,15 +2981,21 @@ class TrefoilViewModel internal constructor(
             try { client.dismissUserInput(id); success = true } finally { answerSubmissions.settled(id, success) }
         }
     }
-    suspend fun respondChildApproval(childThreadId: String, requestId: String, decision: String, feedback: String? = null): Result<Unit> =
-        try {
+    suspend fun respondChildApproval(childThreadId: String, requestId: String, decision: String, feedback: String? = null): Result<Unit> {
+        if (!answerSubmissions.tryStart(requestId, state.value.selectedThreadId)) return Result.success(Unit)
+        var success = false
+        return try {
             mutationsInFlight.tracked { client.respondChildApproval(childThreadId, requestId, decision, feedback) }
+            success = true
             Result.success(Unit)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             Result.failure(error)
+        } finally {
+            answerSubmissions.settled(requestId, success)
         }
+    }
     fun observeCommandOutput(threadId: String, itemId: String): Flow<LiveCommandOutput> =
         client.observeCommandOutput(threadId, itemId)
     suspend fun forceStopThread(threadId: String, runId: String? = null): Result<String> =
@@ -3476,7 +3512,6 @@ class TrefoilViewModel internal constructor(
         if (!foreground) return
         screenSessions.pause()
         foreground = false
-        inboxController.setForegroundActive(false)
         updateThreadViewing()
         agentAlerts.setForeground(false)
         backgroundedAt = android.os.SystemClock.elapsedRealtime()
@@ -3834,7 +3869,7 @@ class TrefoilViewModel internal constructor(
             return
         }
         if (changed && state.value.connection == ConnectionStatus.Connected) {
-            verifyLink()
+            verifyLink(resumed = true)
             if (foreground) {
                 // Plain cellular stopped the watch; rebuild it before asking, or the check waits for the next interval.
                 if (wasCellular == true) refreshRouteMonitor()

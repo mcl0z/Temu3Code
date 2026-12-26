@@ -167,9 +167,9 @@ internal val ShortcutTable: List<ShortcutEntry> = listOf(
     ShortcutEntry(ShortcutId.OpenSettings, "Open settings", "打开设置", ShortcutGroup.General, listOf(primary(Key.Comma, ","))),
     ShortcutEntry(ShortcutId.Dismiss, "Close or go back", "关闭或返回", ShortcutGroup.General, listOf(Chord(Key.Escape, "Esc"))),
     ShortcutEntry(ShortcutId.Refresh, "Refresh", "刷新", ShortcutGroup.General, listOf(primary(Key.R, "R"), Chord(Key.F5, "F5"))),
-    ShortcutEntry(ShortcutId.ZoomIn, "Zoom in", "放大界面", ShortcutGroup.General, listOf(primary(Key.Equals, "+"))),
-    ShortcutEntry(ShortcutId.ZoomOut, "Zoom out", "缩小界面", ShortcutGroup.General, listOf(primary(Key.Minus, "-"))),
-    ShortcutEntry(ShortcutId.ZoomReset, "Reset zoom", "重置缩放", ShortcutGroup.General, listOf(primary(Key.Zero, "0"))),
+    ShortcutEntry(ShortcutId.ZoomIn, "Zoom in", "放大界面", ShortcutGroup.General, listOf(primary(Key.Equals, "+"), primary(Key.Plus, "+"), primary(Key.NumPadAdd, "+"))),
+    ShortcutEntry(ShortcutId.ZoomOut, "Zoom out", "缩小界面", ShortcutGroup.General, listOf(primary(Key.Minus, "-"), primary(Key.NumPadSubtract, "-"))),
+    ShortcutEntry(ShortcutId.ZoomReset, "Reset zoom", "重置缩放", ShortcutGroup.General, listOf(primary(Key.Zero, "0"), primary(Key.NumPad0, "0"))),
 
     ShortcutEntry(ShortcutId.NewThread, "New thread", "新建对话", ShortcutGroup.Threads, listOf(primary(Key.N, "N"))),
     ShortcutEntry(ShortcutId.FindInThread, "Find in conversation", "在对话中查找", ShortcutGroup.Threads, listOf(primary(Key.F, "F"))),
@@ -428,20 +428,21 @@ private fun ColumnScope.ShortcutGroupBlock(group: ShortcutGroup) {
     val orSep = tr(" or ", " 或 ")
     val plusSep = tr(" plus ", " 加 ")
     EntriesByGroup[group].orEmpty().forEach { entry ->
+        val displayChords = entry.chords.distinctBy { it.label }
         Row(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = 36.dp)
                 .padding(vertical = 4.dp)
                 .semantics(mergeDescendants = true) {
-                    contentDescription = "${entry.label}: ${entry.chords.joinToString(orSep) { it.label.replace("+", plusSep) }}"
+                    contentDescription = "${entry.label}: ${displayChords.joinToString(orSep) { it.label.replace("+", plusSep) }}"
                 },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(entry.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = c.text)
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                entry.chords.forEach { chord ->
+                displayChords.forEach { chord ->
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                         chord.parts.forEach { KeyCap(it) }
                     }

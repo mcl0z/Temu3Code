@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -245,7 +246,7 @@ private fun TurnCard(turn: ThreadCheckpoint, selected: Boolean, onClick: () -> U
     val shape = RoundedCornerShape(12.dp)
     val turnDesc = turnDescriptionTr(turn)
     Column(
-        Modifier.width(132.dp).heightIn(min = 64.dp).clip(shape).background(if (selected) c.accentSoft else c.s2)
+        Modifier.widthIn(min = 132.dp).heightIn(min = 64.dp).clip(shape).background(if (selected) c.accentSoft else c.s2)
             .border(BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) c.accent else c.line), shape)
             .focusRing(shape).handPointer().selectable(selected, role = Role.Tab, onClick = onClick)
             .semantics { contentDescription = turnDesc }

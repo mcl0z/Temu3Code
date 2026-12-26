@@ -77,11 +77,33 @@ private fun watchRouteSlotKey(route: WatchRoute): String = when (route) {
     WatchRoute.Ssh -> "watch:ssh"
 }
 
-private fun watchRouteTransform(motion: WatchTransitionMotion, animationsOff: Boolean): ContentTransform {
+private fun watchRouteDepth(route: WatchRoute): Int = when (route) {
+    WatchRoute.Home -> 0
+    is WatchRoute.Thread, WatchRoute.NewThread, WatchRoute.Machines, WatchRoute.Usage, WatchRoute.FontSettings, WatchRoute.Ssh -> 1
+    else -> 2
+}
+
+private fun watchRouteTransform(
+    initialRoute: WatchRoute,
+    targetRoute: WatchRoute,
+    motion: WatchTransitionMotion,
+    animationsOff: Boolean,
+): ContentTransform {
     if (animationsOff || motion == WatchTransitionMotion.Instant) {
         return ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
     }
-    return when (motion) {
+    val effectiveMotion = if (motion == WatchTransitionMotion.Replace) {
+        WatchTransitionMotion.Replace
+    } else {
+        val fromDepth = watchRouteDepth(initialRoute)
+        val toDepth = watchRouteDepth(targetRoute)
+        when {
+            toDepth > fromDepth -> WatchTransitionMotion.Push
+            toDepth < fromDepth -> WatchTransitionMotion.Pop
+            else -> motion
+        }
+    }
+    return when (effectiveMotion) {
         WatchTransitionMotion.Instant -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
         WatchTransitionMotion.Push -> ContentTransform(
             targetContentEnter = slideInHorizontally(TfMotion.SpatialIntOffsetSpring) { (it * 0.28f).roundToInt() } +
@@ -199,7 +221,7 @@ fun WatchApp(
     var stack by remember { mutableStateOf<List<WatchRoute>>(listOf(WatchRoute.Home)) }
     val current = stack.lastOrNull() ?: WatchRoute.Home
     var transitionMotion by remember { mutableStateOf(WatchTransitionMotion.Instant) }
-    var exitSnapshot by remember { mutableStateOf<Pair<WatchRoute, ClientState>?>(null) }
+    val exitSnapshots = remember { mutableStateMapOf<WatchRoute, ClientState>() }
     var rotaryFocusEpoch by remember { mutableIntStateOf(0) }
     LaunchedEffect(current, sshHostKey == null, sshLogin == null, screenViewer.target == null) {
         rotaryFocusEpoch++
@@ -314,7 +336,7 @@ fun WatchApp(
                 }
                 if (updated != prevStack) {
                     val leaving = prevStack.lastOrNull()
-                    if (leaving != null) exitSnapshot = leaving to latestEffectiveState
+                    if (leaving != null) exitSnapshots[leaving] = latestEffectiveState
                     transitionMotion = WatchTransitionMotion.Instant
                     stack = updated
                     cleanupRemovedRoutes(prevStack, updated)
@@ -327,7 +349,7 @@ fun WatchApp(
     fun push(route: WatchRoute) {
         val leaving = stack.lastOrNull()
         if (leaving != route) {
-            if (leaving != null) exitSnapshot = leaving to latestEffectiveState
+            if (leaving != null) exitSnapshots[leaving] = latestEffectiveState
             transitionMotion = WatchTransitionMotion.Push
             stack = stack + route
         }
@@ -337,7 +359,7 @@ fun WatchApp(
         if (stack.size > 1) {
             val prevStack = stack
             val leaving = prevStack.lastOrNull()
-            if (leaving != null) exitSnapshot = leaving to latestEffectiveState
+            if (leaving != null) exitSnapshots[leaving] = latestEffectiveState
             transitionMotion = WatchTransitionMotion.Pop
             val nextStack = prevStack.dropLast(1)
             stack = nextStack
@@ -363,7 +385,7 @@ fun WatchApp(
         val prevStack = stack
         val leaving = prevStack.lastOrNull()
         if (leaving != null && leaving != WatchRoute.Home) {
-            exitSnapshot = leaving to latestEffectiveState
+            exitSnapshots[leaving] = latestEffectiveState
             transitionMotion = WatchTransitionMotion.Pop
         }
         val nextStack = listOf(WatchRoute.Home)
@@ -377,7 +399,7 @@ fun WatchApp(
         }
         val prevStack = stack
         val leaving = prevStack.lastOrNull()
-        if (leaving != null) exitSnapshot = leaving to latestEffectiveState
+        if (leaving != null) exitSnapshots[leaving] = latestEffectiveState
         transitionMotion = WatchTransitionMotion.Replace
         val nextStack = listOf(WatchRoute.Home, WatchRoute.Thread(threadId))
         stack = nextStack
@@ -572,7 +594,7 @@ fun WatchApp(
     val routeTransition = updateTransition(targetState = current, label = "watchRouteTransition")
     LaunchedEffect(routeTransition.currentState, routeTransition.targetState, routeTransition.isRunning) {
         if (!routeTransition.isRunning && routeTransition.currentState == routeTransition.targetState) {
-            exitSnapshot = null
+            exitSnapshots.clear()
         }
     }
 
@@ -586,11 +608,11 @@ fun WatchApp(
         ) {
             routeTransition.AnimatedContent(
                 modifier = Modifier.fillMaxSize(),
-                transitionSpec = { watchRouteTransform(transitionMotion, animationsOff) },
+                transitionSpec = { watchRouteTransform(initialState, targetState, transitionMotion, animationsOff) },
                 contentKey = { watchRouteSlotKey(it) },
             ) { route ->
                 val isCurrent = route == current
-                val routeState = if (isCurrent) effectiveState else exitSnapshot?.takeIf { it.first == route }?.second ?: effectiveState
+                val routeState = if (isCurrent) effectiveState else exitSnapshots[route] ?: effectiveState
                 val pauseRotary = !isCurrent || sshOverlayVisible
                 val blockExitingInput = if (!isCurrent) exitingInputBlocker else Modifier
                 CompositionLocalProvider(LocalWatchRotaryPaused provides pauseRotary) {
@@ -818,7 +840,7 @@ fun WatchApp(
                     .align(Alignment.BottomCenter)
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                     .padding(
-                        horizontal = watchHorizontalPadding(env.isRound, screenMetrics.widthDp),
+                        horizontal = if (env.isRound) watchRoundHorizontalInset(screenMetrics.widthDp, 16.dp) else 10.dp,
                         vertical = if (env.isRound) 16.dp else 8.dp,
                     ),
                 enter = overlayEnter,

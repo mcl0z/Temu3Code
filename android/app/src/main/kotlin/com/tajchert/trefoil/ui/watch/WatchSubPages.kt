@@ -369,7 +369,7 @@ private fun WatchContextWindowCard(
             }
             if (usage.usedPercentage != null) {
                 val animationsOff = rememberAnimationsOff()
-                val animatedFraction by animateFloatAsState(
+                val animatedFraction = animateFloatAsState(
                     targetValue = (usage.usedPercentage!! / 100f).coerceIn(0f, 1f),
                     animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
                     label = "watchCtxFraction",
@@ -388,7 +388,7 @@ private fun WatchContextWindowCard(
                         size = Size(size.width, barH),
                         cornerRadius = radius,
                     )
-                    val fraction = animatedFraction.coerceIn(0f, 1f)
+                    val fraction = animatedFraction.value.coerceIn(0f, 1f)
                     val fillW = (size.width * fraction).coerceAtLeast(if (fraction > 0f) barH else 0f)
                     if (fillW > 0f) {
                         drawRoundRect(
@@ -1075,7 +1075,7 @@ private fun WatchProgressMetricRow(
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
-    val animatedProgress by animateFloatAsState(
+    val animatedProgress = animateFloatAsState(
         targetValue = progress.coerceIn(0f, 1f),
         animationSpec = if (animationsOff) snap() else TfMotion.SpatialSpring,
         label = "watchMetricProgress",
@@ -1086,7 +1086,7 @@ private fun WatchProgressMetricRow(
             RollingNumericText(text = valueText, style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold), color = color)
         }
         LinearProgressIndicator(
-            progress = { animatedProgress.coerceIn(0f, 1f) },
+            progress = { animatedProgress.value.coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth().height(5.dp),
             color = color,
             trackColor = c.s2,

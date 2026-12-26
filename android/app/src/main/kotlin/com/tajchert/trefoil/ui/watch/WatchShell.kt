@@ -19,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -148,6 +149,18 @@ internal sealed interface WatchRoute {
     data object Usage : WatchRoute
     data object FontSettings : WatchRoute
     data object Ssh : WatchRoute
+}
+
+/**
+ * Chord-geometry safe horizontal inset for a round watch face at [verticalEdgeDistanceDp] from
+ * the top or bottom bezel edge: `r - sqrt(r^2 - (r - y)^2) + 4dp`.
+ */
+internal fun watchRoundHorizontalInset(screenDiameterDp: Dp, verticalEdgeDistanceDp: Dp): Dp {
+    val r = (screenDiameterDp.value / 2f).coerceAtLeast(1f)
+    val y = verticalEdgeDistanceDp.value.coerceIn(0f, r)
+    val dy = r - y
+    val chordHalf = kotlin.math.sqrt((r * r - dy * dy).coerceAtLeast(0f))
+    return ((r - chordHalf) + 4f).coerceAtLeast(8f).dp
 }
 
 @Composable
@@ -504,7 +517,7 @@ internal fun WatchMetricChip(
     }
     Surface(
         modifier = modifier
-            .height(28.dp)
+            .heightIn(min = 28.dp)
             .tactileSpringPress(pressedScale = 0.94f)
             .clip(CircleShape)
             .clickable(onClick = onClick),

@@ -43,6 +43,7 @@ import com.tajchert.trefoil.ui.Md3ContainedLoadingIndicator
 import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
 import com.tajchert.trefoil.ui.Md3PullToRefreshIndicator
 import com.tajchert.trefoil.ui.RollingNumberText
+import com.tajchert.trefoil.ui.TfDropdownMenu
 import com.tajchert.trefoil.ui.RollingNumericText
 import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfIcons
@@ -256,7 +257,7 @@ private fun FilterChipMenu(label: String, active: Boolean, content: @Composable 
                 Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp), tint = c.muted)
             }
         }
-        DropdownMenu(open, { open = false }) { content { open = false } }
+        TfDropdownMenu(open, { open = false }) { content { open = false } }
     }
 }
 
@@ -416,8 +417,9 @@ private fun IssueRow(issue: IssueSummary, selected: Boolean, onClick: () -> Unit
                 RollingNumberText(value = issue.commentCount, style = TrefoilType.meta, color = c.muted)
             }
             issue.assignees.firstOrNull()?.let { who ->
+                val avatarFontSize = (10f / androidx.compose.ui.platform.LocalDensity.current.fontScale.coerceAtLeast(1f)).sp
                 Box(Modifier.size(22.dp).background(c.s3, CircleShape), contentAlignment = Alignment.Center) {
-                    Text(issueInitials(who), style = TrefoilType.meta.copy(fontSize = 10.sp, lineHeight = 12.sp), color = c.text, maxLines = 1)
+                    Text(issueInitials(who), style = TrefoilType.meta.copy(fontSize = avatarFontSize, lineHeight = (avatarFontSize.value + 2f).sp), color = c.text, maxLines = 1, softWrap = false)
                 }
             }
         }

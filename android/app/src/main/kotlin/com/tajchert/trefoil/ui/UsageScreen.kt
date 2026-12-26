@@ -625,7 +625,7 @@ private fun LimitDragHandle(provider: ProviderInstance, index: Int, count: Int, 
     val moveUpLabel = tr("Move up", "上移")
     val moveDownLabel = tr("Move down", "下移")
     Canvas(
-        Modifier.size(width = 40.dp, height = 28.dp).testTag("usage-limit-handle")
+        Modifier.sizeIn(minWidth = 40.dp, minHeight = 32.dp).testTag("usage-limit-handle")
             .semantics {
                 contentDescription = reorderDesc
                 stateDescription = positionDesc

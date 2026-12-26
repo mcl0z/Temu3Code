@@ -66,7 +66,7 @@ import com.tajchert.trefoil.ui.adaptive.TfAdaptiveSheet
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.handPointer
-import com.tajchert.trefoil.ui.adaptive.windowSizeDp
+import com.tajchert.trefoil.ui.adaptive.zoomedWindowSizeDp
 import com.tajchert.trefoil.ui.adaptive.focusRing
 
 /** Modes the model supports; an empty or missing list means every mode is allowed. */
@@ -239,10 +239,12 @@ internal fun NewThreadSheet(
     projectAdd: ProjectAddUi = ProjectAddUi(),
 ) {
     // Today's bottom sheet below 600dp; a centred dialog above: 520dp in one column up to 839dp, 720x520dp in two panes from 840dp.
-    val twoPane = windowSizeDp().width >= AdaptiveSpec.ExpandedMinWidth.dp
+    val window = zoomedWindowSizeDp()
+    val twoPane = window.width >= AdaptiveSpec.ExpandedMinWidth.dp
     TfAdaptiveSheet(
-        onDismiss = dismiss, dialogMaxWidth = if (twoPane) NEW_THREAD_TWO_PANE_WIDTH else NEW_THREAD_MEDIUM_DIALOG_WIDTH,
-        dialogMaxHeight = if (twoPane) NEW_THREAD_TWO_PANE_HEIGHT else Dp.Unspecified,
+        onDismiss = dismiss,
+        dialogMaxWidth = if (twoPane) NEW_THREAD_TWO_PANE_WIDTH else NEW_THREAD_MEDIUM_DIALOG_WIDTH,
+        dialogMaxHeight = if (twoPane) minOf(NEW_THREAD_TWO_PANE_HEIGHT, (window.height - 48.dp).coerceAtLeast(320.dp)) else Dp.Unspecified,
     ) {
         NewThreadSheetContent(
             state = state,
