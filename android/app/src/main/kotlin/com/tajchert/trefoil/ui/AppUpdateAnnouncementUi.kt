@@ -27,7 +27,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /** Canonical GitHub release tag of this build, shared across Android and Desktop (independent of Windows MSI 1.x packaging version). */
-const val CURRENT_APP_RELEASE_TAG: String = "v0.43.1"
+const val CURRENT_APP_RELEASE_TAG: String = "v0.43.2"
 
 const val TEMU3CODE_GITHUB_RELEASES_API: String = "https://api.github.com/repos/mcl0z/Temu3Code/releases?per_page=8"
 const val TEMU3CODE_GITHUB_RELEASES_HTML: String = "https://github.com/mcl0z/Temu3Code/releases"
@@ -99,18 +99,18 @@ interface AppUpdatePrefsStore {
     fun writeLastSeenWhatsNewTag(tag: String)
 }
 
-internal val BUILT_IN_V0431_NOTES_ZH = """
-- **修复输入框上方消息操作栏半空硬截断**：收紧空闲态输入框顶部 10dp 空气留白（仅在显示计时/子代理/待办跨骑药丸时平滑展开）、为聊天列表底边加入壁纸友好的纯 GPU 18dp 柔和渐隐羽化，并放宽软键盘与输入框 Stage-2 展开时的底部贴底容差与粘性窗口，彻底告别底部文字/操作栏被拦腰斩断半截的问题。
+internal val BUILT_IN_V0432_NOTES_ZH = """
+- **统一回复操作栏「分叉」按钮风格**：将最新一条助手回复上的分叉按钮改为与复制、分享、引用一致的透明底纯图标按钮，移除壁纸模式下的半透明灰底胶囊与多余文字标签；分叉请求中保持同尺寸加载动效不跳动，视觉更清爽统一。
 """.trimIndent()
 
-internal val BUILT_IN_V0431_NOTES_EN = """
-- **Fixed Mid-Air Bottom Clipping Above Composer**: Tightened the idle 10dp top composer overhang (expanding smoothly only when straddling status pills are visible), added a wallpaper-safe 18dp GPU `DstIn` bottom fading edge to the timeline when more content lies below, and widened IME/Stage-2 shrink bottom-follow tolerance so trailing message actions stay cleanly visible above the composer.
+internal val BUILT_IN_V0432_NOTES_EN = """
+- **Unified Reply Action Bar Fork Button**: Replaced the pill-shaped text fork button on the latest assistant reply with an icon-only transparent button matching copy, share, and cite actions—removing the mismatched wallpaper backdrop capsule while keeping an inline loading state and tooltips.
 """.trimIndent()
 
 fun builtInCurrentReleaseEntry(chinese: Boolean = isChineseLanguage()): AppReleaseEntry = AppReleaseEntry(
     tagName = CURRENT_APP_RELEASE_TAG,
     title = if (chinese) "Temu3Code $CURRENT_APP_RELEASE_TAG 更新公告" else "Temu3Code $CURRENT_APP_RELEASE_TAG Release Notes",
-    bodyMarkdown = if (chinese) BUILT_IN_V0431_NOTES_ZH else BUILT_IN_V0431_NOTES_EN,
+    bodyMarkdown = if (chinese) BUILT_IN_V0432_NOTES_ZH else BUILT_IN_V0432_NOTES_EN,
     publishedAtIso = null,
     htmlUrl = "$TEMU3CODE_GITHUB_RELEASES_HTML/tag/$CURRENT_APP_RELEASE_TAG",
 )

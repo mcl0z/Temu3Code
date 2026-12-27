@@ -8,6 +8,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.ui.settings.AppLanguageMode
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before

@@ -1,6 +1,7 @@
 package com.tajchert.trefoil.ui
 
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.ui.settings.AppLanguageMode
 import org.junit.Assert.*
 import org.junit.Test
 

@@ -5,6 +5,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import com.tajchert.trefoil.core.model.Question
 import com.tajchert.trefoil.core.model.RuntimeRequest
+import com.tajchert.trefoil.ui.settings.AppLanguageMode
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule

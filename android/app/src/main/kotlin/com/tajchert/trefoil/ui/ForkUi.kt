@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,6 +43,7 @@ import com.tajchert.trefoil.core.model.ThreadForkPoint
 import com.tajchert.trefoil.core.model.ThreadTarget
 import com.tajchert.trefoil.core.model.isProviderNativeSubagentThread
 import com.tajchert.trefoil.core.model.workBlocksFork
+import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
@@ -80,7 +82,7 @@ internal data class ForkReply(val messageId: String, val enabled: Boolean, val o
 
 internal val LocalForkReply = compositionLocalOf<ForkReply?> { null }
 
-/** Compact, wallpaper-friendly action button placed on the latest forkable assistant reply. */
+/** Compact icon-only action button placed on the latest forkable assistant reply, matching sibling reply actions. */
 @Composable
 internal fun ForkReplyButton(
     reply: ForkReply,
@@ -90,53 +92,38 @@ internal fun ForkReplyButton(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val enabled = reply.enabled && !inFlight
-    val shape = RoundedCornerShape(10.dp)
     val label = if (inFlight) {
         tr("Forking conversation…", "正在分叉对话…")
     } else {
         tr("Fork from this reply", "从此回复分叉")
     }
-    TfTooltip(label) {
-        Surface(
-            onClick = reply.onFork,
-            enabled = enabled,
-            shape = shape,
-            color = if (c.hasBackdrop) c.s2.copy(alpha = 0.65f) else Color.Transparent,
-            contentColor = if (enabled) c.muted else c.muted.copy(alpha = 0.45f),
-            modifier = modifier
-                .tactileSpringPress(enabled = enabled, pressedScale = 0.92f)
-                .focusRing(shape)
-                .handPointer(enabled)
-                .semantics { contentDescription = label }
-                .testTag("fork-reply-button:${reply.messageId}"),
-        ) {
-            Row(
-                modifier = Modifier
-                    .heightIn(min = 28.dp)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+    if (inFlight) {
+        TfTooltip(label) {
+            IconButton(
+                onClick = reply.onFork,
+                enabled = false,
+                modifier = modifier
+                    .semantics { contentDescription = label }
+                    .testTag("fork-reply-button:${reply.messageId}"),
             ) {
-                if (inFlight) {
-                    Md3MorphingLoadingIndicator(
-                        size = 13.dp,
-                        color = c.accent,
-                        animated = !animationsOff,
-                    )
-                } else {
-                    Icon(
-                        imageVector = TfIcons.Fork,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-                Text(
-                    text = if (inFlight) tr("Forking…", "分叉中…") else tr("Fork", "分叉"),
-                    style = TrefoilType.meta.copy(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
-                    maxLines = 1,
+                Md3MorphingLoadingIndicator(
+                    size = 14.dp,
+                    color = c.accent,
+                    animated = !animationsOff,
                 )
             }
         }
+    } else {
+        TfIconButton(
+            icon = TfIcons.Fork,
+            label = label,
+            onClick = reply.onFork,
+            enabled = enabled,
+            iconSize = 15.dp,
+            tint = if (enabled) c.muted else c.muted.copy(alpha = 0.45f),
+            tooltip = label,
+            modifier = modifier.testTag("fork-reply-button:${reply.messageId}"),
+        )
     }
 }
 
