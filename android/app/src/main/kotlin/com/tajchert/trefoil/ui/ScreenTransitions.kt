@@ -218,11 +218,30 @@ private fun telegramSlideSpec(interactive: Boolean): FiniteAnimationSpec<IntOffs
     }
 
 /** Builds the Compose [ContentTransform] for [motion], collapsing to an instant swap when [animationsOff] is true. */
-internal fun contentTransformFor(motion: TransitionMotion, animationsOff: Boolean): ContentTransform =
-    contentTransformFor(motion = motion, animationsOff = animationsOff, interactive = false, targetZIndexOverride = null)
+internal fun contentTransformFor(
+    motion: TransitionMotion,
+    animationsOff: Boolean,
+    sharedBackdrop: Boolean = false,
+): ContentTransform =
+    contentTransformFor(
+        motion = motion,
+        animationsOff = animationsOff,
+        interactive = false,
+        targetZIndexOverride = null,
+        sharedBackdrop = sharedBackdrop,
+    )
+
+private const val BACKDROP_PUSH_SLIDE_IN_FRACTION = 0.18f
+private const val BACKDROP_PUSH_SLIDE_OUT_FRACTION = 0.14f
+private const val BACKDROP_FADE_OUT_MS = 110
+private const val BACKDROP_FADE_IN_MS = 190
+private const val BACKDROP_FADE_IN_DELAY_MS = 45
 
 /**
  * Single-clock Telegram parallax [ContentTransform].
+ * When [sharedBackdrop] is true (custom wallpaper mode where routes render over a single stationary
+ * root backdrop with transparent `screenBg`), switches to a clean Shared-Axis-X slide + staggered
+ * crossfade so the wallpaper never flashes dark under an opaque cover and overlapping text never ghosts.
  * When [interactive] is true (gesture-driven `SeekableTransitionState.seekTo`), uses a linear track so the
  * top page and `-28%` parallax background track the finger 1:1, while release animations apply Telegram damping.
  */
@@ -231,11 +250,40 @@ internal fun contentTransformFor(
     animationsOff: Boolean,
     interactive: Boolean,
     targetZIndexOverride: Float? = null,
+    sharedBackdrop: Boolean = false,
 ): ContentTransform {
     if (animationsOff || motion == TransitionMotion.None) {
         return ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
     }
     val slideSpec = telegramSlideSpec(interactive)
+    if (sharedBackdrop) {
+        return when (motion) {
+            TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
+            TransitionMotion.Push -> ContentTransform(
+                targetContentEnter = slideInHorizontally(slideSpec) { (it * BACKDROP_PUSH_SLIDE_IN_FRACTION).roundToInt() } +
+                    fadeIn(tween(BACKDROP_FADE_IN_MS, delayMillis = BACKDROP_FADE_IN_DELAY_MS, easing = TelegramDecelerate)),
+                initialContentExit = slideOutHorizontally(slideSpec) { -(it * BACKDROP_PUSH_SLIDE_OUT_FRACTION).roundToInt() } +
+                    fadeOut(tween(BACKDROP_FADE_OUT_MS, easing = EmphasizedAccelerate)),
+                targetContentZIndex = targetZIndexOverride ?: 1f,
+                sizeTransform = null,
+            )
+            TransitionMotion.Pop -> ContentTransform(
+                targetContentEnter = slideInHorizontally(slideSpec) { -(it * BACKDROP_PUSH_SLIDE_OUT_FRACTION).roundToInt() } +
+                    fadeIn(tween(BACKDROP_FADE_IN_MS, delayMillis = BACKDROP_FADE_IN_DELAY_MS, easing = TelegramDecelerate)),
+                initialContentExit = slideOutHorizontally(slideSpec) { (it * BACKDROP_PUSH_SLIDE_IN_FRACTION).roundToInt() } +
+                    fadeOut(tween(BACKDROP_FADE_OUT_MS, easing = EmphasizedAccelerate)),
+                targetContentZIndex = targetZIndexOverride ?: 0f,
+                sizeTransform = null,
+            )
+            TransitionMotion.Lateral -> ContentTransform(
+                targetContentEnter = fadeIn(tween(LATERAL_FADE_IN_MS, delayMillis = LATERAL_FADE_IN_DELAY_MS, easing = TelegramDecelerate)) +
+                    scaleIn(TfMotion.RevealSpring, initialScale = 0.975f),
+                initialContentExit = fadeOut(tween(LATERAL_FADE_OUT_MS, easing = EmphasizedAccelerate)),
+                targetContentZIndex = targetZIndexOverride ?: 0f,
+                sizeTransform = null,
+            )
+        }
+    }
     return when (motion) {
         TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
         TransitionMotion.Push -> ContentTransform(
@@ -273,11 +321,42 @@ internal fun sidePanelTabTransform(animationsOff: Boolean): ContentTransform {
 }
 
 /** Single-clock horizontal push/pop transition for entering a subagent/side thread and returning to its parent. */
-internal fun threadTransitionTransform(motion: TransitionMotion, animationsOff: Boolean): ContentTransform {
+internal fun threadTransitionTransform(
+    motion: TransitionMotion,
+    animationsOff: Boolean,
+    sharedBackdrop: Boolean = false,
+): ContentTransform {
     if (animationsOff || motion == TransitionMotion.None) {
         return ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
     }
     val slideSpec = telegramSlideSpec(interactive = false)
+    if (sharedBackdrop) {
+        return when (motion) {
+            TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
+            TransitionMotion.Push -> ContentTransform(
+                targetContentEnter = slideInHorizontally(slideSpec) { (it * BACKDROP_PUSH_SLIDE_IN_FRACTION).roundToInt() } +
+                    fadeIn(tween(BACKDROP_FADE_IN_MS, delayMillis = BACKDROP_FADE_IN_DELAY_MS, easing = TelegramDecelerate)),
+                initialContentExit = slideOutHorizontally(slideSpec) { -(it * BACKDROP_PUSH_SLIDE_OUT_FRACTION).roundToInt() } +
+                    fadeOut(tween(BACKDROP_FADE_OUT_MS, easing = EmphasizedAccelerate)),
+                targetContentZIndex = 1f,
+                sizeTransform = null,
+            )
+            TransitionMotion.Pop -> ContentTransform(
+                targetContentEnter = slideInHorizontally(slideSpec) { -(it * BACKDROP_PUSH_SLIDE_OUT_FRACTION).roundToInt() } +
+                    fadeIn(tween(BACKDROP_FADE_IN_MS, delayMillis = BACKDROP_FADE_IN_DELAY_MS, easing = TelegramDecelerate)),
+                initialContentExit = slideOutHorizontally(slideSpec) { (it * BACKDROP_PUSH_SLIDE_IN_FRACTION).roundToInt() } +
+                    fadeOut(tween(BACKDROP_FADE_OUT_MS, easing = EmphasizedAccelerate)),
+                targetContentZIndex = 0f,
+                sizeTransform = null,
+            )
+            TransitionMotion.Lateral -> ContentTransform(
+                targetContentEnter = fadeIn(tween(TAB_FADE_IN_MS, easing = TelegramDecelerate)),
+                initialContentExit = fadeOut(tween(TAB_FADE_OUT_MS, easing = EmphasizedAccelerate)),
+                targetContentZIndex = 0f,
+                sizeTransform = null,
+            )
+        }
+    }
     return when (motion) {
         TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
         TransitionMotion.Push -> ContentTransform(

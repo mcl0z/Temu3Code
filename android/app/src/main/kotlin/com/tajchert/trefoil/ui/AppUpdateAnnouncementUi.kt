@@ -27,7 +27,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /** Canonical GitHub release tag of this build, shared across Android and Desktop (independent of Windows MSI 1.x packaging version). */
-const val CURRENT_APP_RELEASE_TAG: String = "v0.42.6"
+const val CURRENT_APP_RELEASE_TAG: String = "v0.42.7"
 
 const val TEMU3CODE_GITHUB_RELEASES_API: String = "https://api.github.com/repos/mcl0z/Temu3Code/releases?per_page=8"
 const val TEMU3CODE_GITHUB_RELEASES_HTML: String = "https://github.com/mcl0z/Temu3Code/releases"
@@ -99,24 +99,22 @@ interface AppUpdatePrefsStore {
     fun writeLastSeenWhatsNewTag(tag: String)
 }
 
-internal val BUILT_IN_V0426_NOTES_ZH = """
-- **桌面端沉浸式壳层**：macOS 原生内嵌红绿灯顶栏，Windows 无边框一体化标题栏；去除 `80dp` 粗图标栏，升级单侧栏 + 紧凑底栏、左边缘拖出恢复手柄、项目文件夹折叠树、会话悬停预览卡与右侧面板拖拽调宽/最大化。
-- **更新与公告中心**：每次启动自动检查新版本并弹窗展示跨版本更新公告，支持一键下载安装包与回看历史公告。
-- **Markdown 与 120Hz 流式丝滑度**：行内代码升级为圆角胶囊底色；流式羽化下沉至 Draw 层零重排单调波前；从主页中途进入流式会话仅底部新增文字播放动画。
-- **多机通讯与全站适配**：多机聚合移至后台线程，修复桌面热切竞态与 SSH 零轮询省电；修复 `uiZoom` 弹窗越界、磨砂壁纸菜单透底与 Wear OS 圆屏切边。
+internal val BUILT_IN_V0427_NOTES_ZH = """
+- **底部悬浮胶囊顺滑居中动效**：升级聊天页底部「最新」与「回复…」双胶囊为独立坐标物理弹簧容器；点击「回复…」展开输入框或上滑收起输入框时，「最新」胶囊不再等退场结束瞬间跳位，而是以 120Hz 零重组平滑滑行至正中央或侧边并排位，与输入框展开节奏丝滑同频。
+- **流式逐字输出平滑上滑跟随**：底部新文字折行、新段落或新卡片出现时，上方历史内容不再单帧硬拽瞬移，改为 120Hz 帧率无关指数阻尼平滑上滑，与下方水墨逐字羽化同步进行（同时保留软键盘弹出时的 1:1 刚性贴底与手指触控 0ms 让权）。
+- **自定义背景共享壁纸平滑转场**：开启自定义壁纸后，主页 ↔ 聊天页、子代理切换与详情页转场升级为 Shared Axis X 错峰侧滑淡入淡出，彻底移除遮挡壁纸的纯黑过渡遮罩与透明边缘脏影，壁纸全程恒定通透零闪黑、前景零重影。
 """.trimIndent()
 
-internal val BUILT_IN_V0426_NOTES_EN = """
-- **Immersive Desktop Shell**: Native macOS traffic-light inset & Windows unified titlebar; single-sidebar + compact footer layout, left-edge restore handle, project folder tree, thread hover cards, and resizable/maximizable right panel.
-- **Startup Update & Announcements**: Automatic startup update checks with multi-version release notes modal and one-tap platform installer downloads.
-- **Rounded Inline Code & 120Hz Draw Streaming**: Smooth rounded pills for inline `code`; zero-relayout monotonic Draw-layer feathering; mid-stream thread entry renders existing paragraphs immediately without full-screen replay.
-- **Multi-Machine & Cross-Device Polish**: Background inbox aggregation, hot-swap race protection, zero-polling SSH disconnect listener, `uiZoom` bounds fixes, backdrop-safe `TfDropdownMenu`, and round Wear OS chord insets.
+internal val BUILT_IN_V0427_NOTES_EN = """
+- **Smooth Floating Pill Recentering**: Upgraded the bottom "Latest" and "Reply…" floating pills to a placement-phase spring layout so expanding or collapsing the composer slides the "Latest" pill smoothly to and from center at 120Hz with zero recomposition or sudden jump.
+- **Smooth Streaming Scroll-Up Follow**: Upgraded timeline bottom-following for streaming line wraps and newly appearing blocks to a 120Hz frame-rate-independent exponential glide so older messages slide up gracefully while new text feathers in below, while keeping 1:1 IME tracking and instant touch release.
+- **Seamless Custom-Wallpaper Transitions**: Upgraded Home ↔ Conversation, subagent, and detail transitions in custom-wallpaper mode to staggered Shared Axis X slide-and-fade over the stationary backdrop, eliminating the opaque black cover flash and ghosting edges.
 """.trimIndent()
 
 fun builtInCurrentReleaseEntry(chinese: Boolean = isChineseLanguage()): AppReleaseEntry = AppReleaseEntry(
     tagName = CURRENT_APP_RELEASE_TAG,
     title = if (chinese) "Temu3Code $CURRENT_APP_RELEASE_TAG 更新公告" else "Temu3Code $CURRENT_APP_RELEASE_TAG Release Notes",
-    bodyMarkdown = if (chinese) BUILT_IN_V0426_NOTES_ZH else BUILT_IN_V0426_NOTES_EN,
+    bodyMarkdown = if (chinese) BUILT_IN_V0427_NOTES_ZH else BUILT_IN_V0427_NOTES_EN,
     publishedAtIso = null,
     htmlUrl = "$TEMU3CODE_GITHUB_RELEASES_HTML/tag/$CURRENT_APP_RELEASE_TAG",
 )
@@ -419,6 +417,7 @@ class AppUpdateController(
         val fallback = builtInCurrentReleaseEntry()
         if (fetched.isEmpty()) return listOf(fallback)
         val hasCurrent = fetched.any { it.tagName.equals(currentTag, ignoreCase = true) }
+        val hasFallback = fetched.any { it.tagName.equals(fallback.tagName, ignoreCase = true) }
         return if (hasCurrent) {
             fetched.map { entry ->
                 if (entry.tagName.equals(currentTag, ignoreCase = true) && entry.bodyMarkdown.isBlank()) {
@@ -427,6 +426,8 @@ class AppUpdateController(
                     entry
                 }
             }
+        } else if (hasFallback || !fallback.tagName.equals(currentTag, ignoreCase = true)) {
+            fetched
         } else {
             // Insert built-in current notes right before older tags if GitHub API hasn't indexed this tag yet.
             val newer = fetched.filter { isNewerReleaseTag(currentTag, it.tagName) }

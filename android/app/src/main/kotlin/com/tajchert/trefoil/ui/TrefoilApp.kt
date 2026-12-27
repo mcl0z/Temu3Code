@@ -2092,11 +2092,10 @@ fun TrefoilApp(
                                             },
                                             pushedChild = pushedChildPair,
                                         )
-                                        threadTransitionTransform(motion, animationsOff)
+                                        threadTransitionTransform(motion, animationsOff, sharedBackdrop = c.hasBackdrop)
                                     },
                                     label = "conversationThreadTransition",
                                 ) { target ->
-                                    val threadItemTransition = transition
                                     val isCurrent = target == routeKey
                                     val targetState = if (isCurrent) detailState else snapshotCache[target] ?: detailState
                                     val targetDraft = if (isCurrent) draft else null
@@ -2152,16 +2151,7 @@ fun TrefoilApp(
                                         com.tajchert.trefoil.ui.files.threadWorkspaceCwd(targetState, targetThread) != null
                                     ) ({ showFiles = true }) else null
                                     val slotKey = "${target.environmentId}:${target.draftKey ?: target.threadId}"
-                                    val threadBackdropMod = if (c.hasBackdrop) {
-                                        Modifier.drawBehind {
-                                            if (threadItemTransition.currentState != threadItemTransition.targetState) {
-                                                drawRect(c.bg.copy(alpha = 0.96f))
-                                            }
-                                        }
-                                    } else {
-                                        Modifier
-                                    }
-                                    Box(Modifier.fillMaxSize().background(c.screenBg).then(threadBackdropMod)) {
+                                    Box(Modifier.fillMaxSize().background(c.screenBg)) {
                                         conversationState.SaveableStateProvider(slotKey) {
                                             if (twoPane && target.draftKey == null && target.threadId == null) EmptyDetail(
                                                 needsYou = if (targetState.connection == ConnectionStatus.Connected) needsYouThreads else emptyList(),
@@ -2794,6 +2784,7 @@ fun TrefoilApp(
                                     animationsOff = animationsOff,
                                     interactive = false,
                                     targetZIndexOverride = zOverride,
+                                    sharedBackdrop = c.hasBackdrop,
                                 )
                             },
                             label = "shellRouteTransition",
@@ -2839,22 +2830,10 @@ fun TrefoilApp(
                                 }
                             }
                             val bgMod = if (target == ShellRoute.Conversation) Modifier else Modifier.background(c.screenBg)
-                            val backdropCoverMod = if (c.hasBackdrop) {
-                                Modifier.drawBehind {
-                                    if (itemTransition.currentState == itemTransition.targetState) return@drawBehind
-                                    val v = itemVisibility.value.coerceIn(0f, 1f)
-                                    val cover = ((1f - v) / 0.18f).coerceIn(0f, 1f)
-                                    if (cover > 0.001f) {
-                                        drawRect(c.bg.copy(alpha = 0.96f * cover))
-                                    }
-                                }
-                            } else {
-                                Modifier
-                            }
                             val latestShellRoute by rememberUpdatedState(shellRoute)
-                            val edgeShadowAlphaProvider = remember(target, itemTransition, itemVisibility) {
+                            val edgeShadowAlphaProvider = remember(target, itemTransition, itemVisibility, c.hasBackdrop) {
                                 {
-                                    if (itemTransition.currentState == itemTransition.targetState) 0f
+                                    if (c.hasBackdrop || itemTransition.currentState == itemTransition.targetState) 0f
                                     else {
                                         val entering = itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible
                                         val exiting = itemTransition.targetState == androidx.compose.animation.EnterExitState.PostExit
@@ -2873,9 +2852,9 @@ fun TrefoilApp(
                             val edgeShadowMod = remember(edgeShadowAlphaProvider) {
                                 Modifier.telegramLeadingEdgeShadow(edgeShadowAlphaProvider)
                             }
-                            val parallaxScrimAlphaProvider = remember(target, itemTransition, itemVisibility) {
+                            val parallaxScrimAlphaProvider = remember(target, itemTransition, itemVisibility, c.hasBackdrop) {
                                 {
-                                    if (itemTransition.currentState == itemTransition.targetState) 0f
+                                    if (c.hasBackdrop || itemTransition.currentState == itemTransition.targetState) 0f
                                     else {
                                         val isBottomPage = target == ShellRoute.ThreadList || target == ShellRoute.Conversation
                                         if (!isBottomPage) 0f
@@ -2896,7 +2875,6 @@ fun TrefoilApp(
                                 Modifier
                                     .fillMaxSize()
                                     .then(bgMod)
-                                    .then(backdropCoverMod)
                                     .then(edgeShadowMod)
                                     .then(parallaxScrimMod),
                             ) {
@@ -3392,21 +3370,11 @@ private fun TrefoilSecondaryRoute(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 transitionSpec = {
                     val motion = if (targetState) TransitionMotion.Push else TransitionMotion.Pop
-                    contentTransformFor(motion, animationsOff)
+                    contentTransformFor(motion, animationsOff, sharedBackdrop = c.hasBackdrop)
                 },
                 label = "issueDetailTransition",
             ) { open ->
-                val issueItemTransition = transition
-                val issueBackdropMod = if (c.hasBackdrop) {
-                    Modifier.drawBehind {
-                        if (issueItemTransition.currentState != issueItemTransition.targetState) {
-                            drawRect(c.bg.copy(alpha = 0.96f))
-                        }
-                    }
-                } else {
-                    Modifier
-                }
-                Box(Modifier.fillMaxSize().background(c.screenBg).then(issueBackdropMod)) {
+                Box(Modifier.fillMaxSize().background(c.screenBg)) {
                     if (open) issueDetail(Modifier.fillMaxSize()) else issueList(Modifier.fillMaxSize())
                 }
             }

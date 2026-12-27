@@ -1062,12 +1062,18 @@ internal fun Conversation(
     val optimisticMessageId = optimisticMessage?.id
     // Anchor to the trailing item before measure on the exact frame a new optimistic send appears,
     // avoiding a 1-frame unscrolled flash followed by a late scroll jump.
+    val reducedMotion = rememberAnimationsOff()
     val lastAnchoredOptimisticId = remember(list) { arrayOf<String?>(null) }
     SideEffect {
         if (!deferLazyMount && optimisticMessageId != null && lastAnchoredOptimisticId[0] != optimisticMessageId) {
             lastAnchoredOptimisticId[0] = optimisticMessageId
             followingState.value = true
-            list.requestScrollToItem(endIndex + 2, Int.MAX_VALUE / 2)
+            // When the reader is already at the bottom (or animations are reduced), let the smooth
+            // bottom-follow chase glide older messages upward alongside the incoming bubble instead
+            // of snapping the timeline up in a single frame.
+            if (reducedMotion || !nearBottom) {
+                list.requestScrollToItem(endIndex + 2, Int.MAX_VALUE / 2)
+            }
         } else if (optimisticMessageId == null) {
             lastAnchoredOptimisticId[0] = null
         }
@@ -1076,11 +1082,14 @@ internal fun Conversation(
     LaunchedEffect(optimisticMessageId) {
         if (optimisticMessageId != null) {
             followingState.value = true
-            autoFollowSignals.trySend(Unit)
+            if (reducedMotion || !nearBottom) {
+                autoFollowSignals.trySend(Unit)
+            }
         }
     }
-    // Streaming text/card growth is tracked exclusively by ConversationBottomFollowEffect via dispatchRawDelta;
-    // keep autoFollowSignals strictly for one-shot floor jumps (new optimistic send / initial empty-to-non-empty).
+    // Streaming text/card growth is tracked exclusively by ConversationBottomFollowEffect via smooth
+    // frame-paced chasing; keep autoFollowSignals strictly for one-shot floor jumps from far history
+    // or initial empty-to-non-empty hydration.
     LaunchedEffect(list) {
         for (signal in autoFollowSignals) {
             if (!followingState.value || showJumpToLatest || list.isScrollInProgress) continue
@@ -1104,6 +1113,7 @@ internal fun Conversation(
         list = list,
         followingState = followingState,
         showJumpToLatest = showJumpToLatest,
+        reducedMotion = reducedMotion,
         programmaticScroll = programmaticScroll,
     )
     // Once per timeline change instead of a scan of every row for each composed message row,
@@ -1180,7 +1190,6 @@ internal fun Conversation(
     val mcpSignIn = remember(appMcpSignIn, readOnly, draft == null, state.selectedThreadId) {
         appMcpSignIn.forConversation(state.selectedThreadId?.takeIf { draft == null && !readOnly })
     }
-    val reducedMotion = rememberAnimationsOff()
     val providerSubagentLive = remember(providerSubagent, state.activities, state.messages) {
         providerSubagent && hasActiveProviderSubagentWork(state.activities, state.messages)
     }
@@ -2137,84 +2146,88 @@ internal fun Conversation(
                         slideOutVertically(TfMotion.SpatialIntOffsetSpring) { it / 2 }
                     val floatingBottomPad = if (watchChrome != null) (if (watchEnv.isRound) 46.dp else 40.dp) else 12.dp
                     val floatingPillHeight = if (watchChrome != null) 28.dp else 32.dp
-                    Row(
-                        Modifier
+                    FloatingConversationPillRow(
+                        showLatest = !deferLazyMount && showJumpToLatest,
+                        isWatchMode = isWatchMode,
+                        isComposerCollapsed = isComposerCollapsed,
+                        reducedMotion = reducedMotion,
+                        modifier = Modifier
+                            .fillMaxWidth()
                             .align(Alignment.BottomCenter)
                             .then(if (watchChrome != null) Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)) else Modifier)
                             .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = floatingBottomPad),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        AnimatedVisibility(visible = !deferLazyMount && showJumpToLatest, enter = pillEnter, exit = pillExit) {
-                            val pendingCardCount = remember(state.activities) { countActionablePendingCards(state.activities) }
-                            val latestResetAutoHide by rememberUpdatedState(::resetAutoHide)
-                            val jumpToLatest = remember(list, scope, followingState) {
-                                {
-                                    followingState.value = true
-                                    pendingComposerFocus = false
-                                    latestResetAutoHide()
-                                    scope.launch {
-                                        programmaticScroll[0] = true
-                                        try {
-                                            val lastIdx = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                                            list.animateScrollToItem(lastIdx, Int.MAX_VALUE / 2)
-                                            val finalIdx = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                                            if (list.canScrollForward) list.scrollToItem(finalIdx, Int.MAX_VALUE / 2)
-                                        } finally {
-                                            programmaticScroll[0] = false
+                        latestContent = {
+                            AnimatedVisibility(visible = !deferLazyMount && showJumpToLatest, enter = pillEnter, exit = pillExit) {
+                                val pendingCardCount = remember(state.activities) { countActionablePendingCards(state.activities) }
+                                val latestResetAutoHide by rememberUpdatedState(::resetAutoHide)
+                                val jumpToLatest = remember(list, scope, followingState) {
+                                    {
+                                        followingState.value = true
+                                        pendingComposerFocus = false
+                                        latestResetAutoHide()
+                                        scope.launch {
+                                            programmaticScroll[0] = true
+                                            try {
+                                                val lastIdx = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                                list.animateScrollToItem(lastIdx, Int.MAX_VALUE / 2)
+                                                val finalIdx = (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                                if (list.canScrollForward) list.scrollToItem(finalIdx, Int.MAX_VALUE / 2)
+                                            } finally {
+                                                programmaticScroll[0] = false
+                                            }
                                         }
+                                        Unit
                                     }
-                                    Unit
                                 }
-                            }
-                            AnimatedContent(
-                                targetState = pendingCardCount > 0,
-                                transitionSpec = {
-                                    if (reducedMotion) {
-                                        ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
+                                AnimatedContent(
+                                    targetState = pendingCardCount > 0,
+                                    transitionSpec = {
+                                        if (reducedMotion) {
+                                            ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
+                                        } else {
+                                            ContentTransform(
+                                                targetContentEnter = fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) + scaleIn(TfMotion.RevealSpring, initialScale = 0.92f),
+                                                initialContentExit = fadeOut(tween(100, easing = ComposerEmphasizedAccelerate)),
+                                                sizeTransform = null,
+                                            )
+                                        }
+                                    },
+                                    label = "floating-latest-pill",
+                                ) { needsAction ->
+                                    if (needsAction) {
+                                        Surface(
+                                            modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).testTag("jump-to-latest-pill").focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
+                                            shape = RoundedCornerShape(16.dp), color = c.amberSoft, contentColor = c.amber, border = BorderStroke(1.dp, c.amber.copy(alpha = 0.55f)), shadowElevation = 2.dp,
+                                        ) {
+                                            Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                Icon(TfIcons.Lock, null, Modifier.size(13.dp), tint = c.amber)
+                                                Text(tr("Action needed", "需要你处理"), style = TrefoilType.meta.copy(color = c.amber))
+                                            }
+                                        }
                                     } else {
-                                        ContentTransform(
-                                            targetContentEnter = fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) + scaleIn(TfMotion.RevealSpring, initialScale = 0.92f),
-                                            initialContentExit = fadeOut(tween(100, easing = ComposerEmphasizedAccelerate)),
-                                            sizeTransform = null,
-                                        )
-                                    }
-                                },
-                                label = "floating-latest-pill",
-                            ) { needsAction ->
-                                if (needsAction) {
-                                    Surface(
-                                        modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
-                                        shape = RoundedCornerShape(16.dp), color = c.amberSoft, contentColor = c.amber, border = BorderStroke(1.dp, c.amber.copy(alpha = 0.55f)), shadowElevation = 2.dp,
-                                    ) {
-                                        Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                            Icon(TfIcons.Lock, null, Modifier.size(13.dp), tint = c.amber)
-                                            Text(tr("Action needed", "需要你处理"), style = TrefoilType.meta.copy(color = c.amber))
-                                        }
-                                    }
-                                } else {
-                                    Surface(
-                                        modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
-                                        shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
-                                    ) {
-                                        Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                            Icon(TfIcons.ChevronDown, null, Modifier.size(15.dp)); Text(tr("Latest", "最新"), style = TrefoilType.meta.copy(color = c.text))
+                                        Surface(
+                                            modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).testTag("jump-to-latest-pill").focusRing(RoundedCornerShape(16.dp)).handPointer().clip(RoundedCornerShape(16.dp)).clickable(onClick = jumpToLatest),
+                                            shape = RoundedCornerShape(16.dp), color = c.s2, contentColor = c.text, border = BorderStroke(1.dp, c.line), shadowElevation = 2.dp,
+                                        ) {
+                                            Row(Modifier.height(floatingPillHeight).padding(horizontal = if (watchChrome != null) 10.dp else 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                Icon(TfIcons.ChevronDown, null, Modifier.size(15.dp)); Text(tr("Latest", "最新"), style = TrefoilType.meta.copy(color = c.text))
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if (!isWatchMode) {
+                        },
+                        expandContent = { showExpand ->
                             ExpandComposerPillSlot(
-                                isCollapsed = isComposerCollapsed,
+                                visible = showExpand,
                                 textHolder = textHolder,
                                 placeholder = composerPlaceholder(state, draft != null),
                                 enter = pillEnter,
                                 exit = pillExit,
                                 onExpand = { resetAutoHide(); pendingComposerFocus = true },
                             )
-                        }
-                    }
+                        },
+                    )
                 } }
                 },
                 bottomDock = if (isWatchMode) EmptyBottomDock else ({ _, onDoneAction ->
@@ -5440,9 +5453,164 @@ private fun TimelineMessageEntryItem(
     }
 }
 
+private val FLOATING_PILL_SLIDE_SPRING = spring<Float>(
+    dampingRatio = 0.90f,
+    stiffness = 500f,
+    visibilityThreshold = 0.5f,
+)
+
+/**
+ * Placement-phase horizontal center offset tracker for a single floating pill slot.
+ * Keeps `Animatable` reads strictly inside `layout { ... }` so horizontal recentering runs at 120Hz
+ * with zero recomposition, zero width-clipping, and no spacing jump when a sibling pill exits.
+ */
+@Stable
+private class FloatingPillSlotMotion {
+    val offsetX = Animatable(0f)
+    private var initialized: Boolean = false
+    private var lastTarget: Float = Float.NaN
+    private var snapVersion: Int = 0
+    private var pendingSnap: Float = Float.NaN
+
+    fun sync(
+        visible: Boolean,
+        measuredWidth: Int,
+        targetCenterX: Float?,
+        reducedMotion: Boolean,
+        scope: kotlinx.coroutines.CoroutineScope,
+    ) {
+        if (!visible) {
+            // Keep exiting pill anchored in place while fading out; reset once fully unmounted.
+            if (measuredWidth == 0) {
+                initialized = false
+                lastTarget = Float.NaN
+                pendingSnap = Float.NaN
+                snapVersion++
+            }
+            return
+        }
+        if (measuredWidth <= 0 || targetCenterX == null) return
+        if (reducedMotion || !initialized) {
+            initialized = true
+            lastTarget = targetCenterX
+            val ver = ++snapVersion
+            pendingSnap = targetCenterX
+            scope.launch {
+                offsetX.snapTo(targetCenterX)
+                if (snapVersion == ver) pendingSnap = Float.NaN
+            }
+        } else if (lastTarget.isNaN() || kotlin.math.abs(targetCenterX - lastTarget) > 0.5f) {
+            lastTarget = targetCenterX
+            val snapFrom = pendingSnap
+            val ver = ++snapVersion
+            scope.launch {
+                if (!snapFrom.isNaN()) offsetX.snapTo(snapFrom)
+                if (snapVersion == ver) pendingSnap = Float.NaN
+                offsetX.animateTo(targetCenterX, FLOATING_PILL_SLIDE_SPRING)
+            }
+        }
+    }
+
+    fun currentCenterX(): Float {
+        // Always subscribe placement to offsetX so subsequent animations invalidate placement cleanly.
+        val animated = offsetX.value
+        return if (!pendingSnap.isNaN()) pendingSnap else animated
+    }
+}
+
+@Composable
+private fun FloatingConversationPillRow(
+    showLatest: Boolean,
+    isWatchMode: Boolean,
+    isComposerCollapsed: () -> Boolean,
+    reducedMotion: Boolean,
+    modifier: Modifier = Modifier,
+    latestContent: @Composable () -> Unit,
+    expandContent: @Composable (Boolean) -> Unit,
+) {
+    val showExpand = !isWatchMode && isComposerCollapsed()
+    val scope = rememberCoroutineScope()
+    val latestMotion = remember { FloatingPillSlotMotion() }
+    val expandMotion = remember { FloatingPillSlotMotion() }
+
+    Layout(
+        content = {
+            Box(propagateMinConstraints = false) { latestContent() }
+            if (!isWatchMode) {
+                Box(propagateMinConstraints = false) { expandContent(showExpand) }
+            }
+        },
+        modifier = modifier,
+    ) { measurables, constraints ->
+        val childConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+        val latestPlaceable = measurables.getOrNull(0)?.measure(childConstraints)
+        val expandPlaceable = measurables.getOrNull(1)?.measure(childConstraints)
+        val wL = latestPlaceable?.width ?: 0
+        val hL = latestPlaceable?.height ?: 0
+        val wR = expandPlaceable?.width ?: 0
+        val hR = expandPlaceable?.height ?: 0
+        val gapPx = 8.dp.roundToPx()
+
+        val containerWidth = if (constraints.hasBoundedWidth) {
+            constraints.maxWidth
+        } else {
+            val natural = when {
+                wL > 0 && wR > 0 -> wL + gapPx + wR
+                else -> maxOf(wL, wR)
+            }
+            constraints.constrainWidth(natural)
+        }
+        val containerHeight = constraints.constrainHeight(maxOf(hL, hR))
+
+        val targetL: Float? = when {
+            !showLatest -> null
+            showExpand && wR > 0 -> -(wR + gapPx) / 2f
+            else -> 0f
+        }
+        val targetR: Float? = when {
+            !showExpand -> null
+            showLatest && wL > 0 -> +(wL + gapPx) / 2f
+            else -> 0f
+        }
+
+        latestMotion.sync(
+            visible = showLatest,
+            measuredWidth = wL,
+            targetCenterX = targetL,
+            reducedMotion = reducedMotion,
+            scope = scope,
+        )
+        expandMotion.sync(
+            visible = showExpand,
+            measuredWidth = wR,
+            targetCenterX = targetR,
+            reducedMotion = reducedMotion,
+            scope = scope,
+        )
+
+        layout(containerWidth, containerHeight) {
+            val midX = containerWidth / 2f
+            if (latestPlaceable != null && wL > 0) {
+                val centerX = latestMotion.currentCenterX()
+                val x = kotlin.math.round(midX + centerX - wL / 2f).toInt()
+                    .coerceIn(0, (containerWidth - wL).coerceAtLeast(0))
+                val y = (containerHeight - hL) / 2
+                latestPlaceable.placeRelative(x, y, zIndex = if (showLatest) 1f else 0f)
+            }
+            if (expandPlaceable != null && wR > 0) {
+                val centerX = expandMotion.currentCenterX()
+                val x = kotlin.math.round(midX + centerX - wR / 2f).toInt()
+                    .coerceIn(0, (containerWidth - wR).coerceAtLeast(0))
+                val y = (containerHeight - hR) / 2
+                expandPlaceable.placeRelative(x, y, zIndex = if (showExpand) 1f else 0f)
+            }
+        }
+    }
+}
+
 @Composable
 private fun ExpandComposerPillSlot(
-    isCollapsed: () -> Boolean,
+    visible: Boolean,
     textHolder: ComposerTextHolder,
     placeholder: String,
     enter: EnterTransition,
@@ -5450,7 +5618,7 @@ private fun ExpandComposerPillSlot(
     onExpand: () -> Unit,
 ) {
     val c = Tf.colors
-    AnimatedVisibility(visible = isCollapsed(), enter = enter, exit = exit) {
+    AnimatedVisibility(visible = visible, enter = enter, exit = exit) {
         Surface(
             onClick = onExpand,
             modifier = Modifier.tactileSpringPress(pressedScale = 0.94f).testTag("expand-composer-pill").focusRing(RoundedCornerShape(16.dp)).handPointer(),
@@ -7573,6 +7741,27 @@ private fun rememberSharedConversationAnimations(
     )
 }
 
+internal const val SMOOTH_BOTTOM_FOLLOW_DECAY_PER_SEC: Float = 13.5f
+internal const val SMOOTH_BOTTOM_FOLLOW_SNAP_EPSILON_PX: Float = 1.25f
+private const val SMOOTH_BOTTOM_FOLLOW_MAX_OFFSCREEN_ITEMS: Int = 6
+
+/**
+ * Frame-rate-independent exponential chase step for smooth bottom following when streaming text
+ * wraps onto new lines or fresh blocks grow below the viewport. Returns the exact remaining
+ * distance once within snap epsilon so the glide settles cleanly with zero sub-pixel tailing.
+ */
+internal fun computeSmoothBottomFollowStep(
+    remainingPx: Float,
+    dtSeconds: Float,
+    decayPerSecond: Float = SMOOTH_BOTTOM_FOLLOW_DECAY_PER_SEC,
+): Float {
+    if (remainingPx <= 0f) return 0f
+    if (remainingPx <= SMOOTH_BOTTOM_FOLLOW_SNAP_EPSILON_PX) return remainingPx
+    val clampedDt = dtSeconds.coerceIn(1f / 240f, 1f / 20f)
+    val factor = 1f - kotlin.math.exp(-clampedDt * decayPerSecond)
+    return (remainingPx * factor).coerceIn(0.75f, remainingPx)
+}
+
 private data class BottomFollowSample(
     val height: Int,
     val total: Int,
@@ -7584,21 +7773,79 @@ private data class BottomFollowSample(
 
 /**
  * Unified bottom-anchor follower for the conversation timeline.
- * Handles both streaming/content growth and viewport shrinking (IME / composer expansion) in one
- * `snapshotFlow` so they never race or issue duplicate scroll deltas on the same frame.
+ * - Viewport shrinking (IME / composer expansion) or reduced motion: snaps 1:1 with the rising edge
+ *   so content never detaches from the keyboard.
+ * - Streaming text/card growth: runs a 120Hz frame-paced exponential glide (`dispatchRawDelta`
+ *   without acquiring `isScrollInProgress`) so existing messages slide upward smoothly while new
+ *   lines feather in below, yielding instantaneously on the very first user touch.
  */
 @Composable
 private fun ConversationBottomFollowEffect(
     list: LazyListState,
     followingState: MutableState<Boolean>,
     showJumpToLatest: Boolean,
+    reducedMotion: Boolean,
     programmaticScroll: BooleanArray,
 ) {
     val latestShowJumpToLatest by rememberUpdatedState(showJumpToLatest)
+    val latestReducedMotion by rememberUpdatedState(reducedMotion)
+    val fallbackOffscreenItemPx = with(LocalDensity.current) { 56.dp.toPx() }
     LaunchedEffect(list) {
         var lastHeight = -1
         var wasAtEnd = true
         var imeShrinkingUntilMillis = 0L
+        var smoothChaseJob: kotlinx.coroutines.Job? = null
+
+        fun startSmoothChaseIfNeeded() {
+            if (smoothChaseJob?.isActive == true) return
+            smoothChaseJob = launch {
+                var prevFrameNanos = 0L
+                while (true) {
+                    val frameNanos = withFrameNanos { it }
+                    if (!followingState.value || latestShowJumpToLatest || list.isScrollInProgress || !list.canScrollForward) {
+                        break
+                    }
+                    val info = list.layoutInfo
+                    val total = info.totalItemsCount
+                    val last = info.visibleItemsInfo.lastOrNull() ?: break
+                    if (total == 0) break
+
+                    val remainingPx: Float = if (last.index == total - 1) {
+                        ((last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset)
+                            .coerceAtLeast(0)
+                            .toFloat()
+                    } else {
+                        val missingItems = (total - 1) - last.index
+                        if (missingItems > SMOOTH_BOTTOM_FOLLOW_MAX_OFFSCREEN_ITEMS) {
+                            programmaticScroll[0] = true
+                            try {
+                                list.scrollToItem(total - 1, Int.MAX_VALUE / 2)
+                            } finally {
+                                programmaticScroll[0] = false
+                            }
+                            break
+                        }
+                        val tailBelow = ((last.offset + last.size) - info.viewportEndOffset).coerceAtLeast(0)
+                        val viewportCap = (info.viewportSize.height.coerceAtLeast(240) * 1.2f)
+                        (tailBelow + missingItems * fallbackOffscreenItemPx).coerceAtMost(viewportCap)
+                    }
+
+                    if (remainingPx <= 0f) break
+                    val dtSec = if (prevFrameNanos == 0L) {
+                        1f / 120f
+                    } else {
+                        ((frameNanos - prevFrameNanos) / 1_000_000_000f).coerceIn(1f / 240f, 1f / 20f)
+                    }
+                    prevFrameNanos = frameNanos
+                    val step = computeSmoothBottomFollowStep(remainingPx, dtSec)
+                    if (step <= 0f) break
+                    val consumed = list.dispatchRawDelta(step)
+                    if (consumed <= 0.1f) break
+                    if (last.index == total - 1 && remainingPx <= SMOOTH_BOTTOM_FOLLOW_SNAP_EPSILON_PX) break
+                }
+            }
+        }
+
         snapshotFlow {
             val info = list.layoutInfo
             val height = info.viewportSize.height
@@ -7629,29 +7876,39 @@ private fun ConversationBottomFollowEffect(
                 imeShrinkingUntilMillis = nowMs + 120L
             }
             val inImeShrinkWindow = shrinkingNow || nowMs < imeShrinkingUntilMillis
+            val chasingSmoothly = smoothChaseJob?.isActive == true
+            if (!sample.canFollow || sample.atEnd) {
+                if (chasingSmoothly) smoothChaseJob?.cancel()
+            }
             val shouldFollow = sample.canFollow &&
                 !sample.atEnd &&
                 sample.total > 0 &&
                 sample.overflow != 0 &&
-                (!inImeShrinkWindow || wasAtEnd)
+                (!inImeShrinkWindow || wasAtEnd || chasingSmoothly)
             if (shouldFollow) {
-                if (sample.overflow > 0) {
-                    list.dispatchRawDelta(sample.overflow.toFloat())
-                } else {
-                    val count = list.layoutInfo.totalItemsCount
-                    if (count > 0 && list.canScrollForward) {
-                        programmaticScroll[0] = true
-                        try {
-                            list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
-                        } finally {
-                            programmaticScroll[0] = false
+                if (inImeShrinkWindow || latestReducedMotion) {
+                    if (chasingSmoothly) smoothChaseJob?.cancel()
+                    if (sample.overflow > 0) {
+                        list.dispatchRawDelta(sample.overflow.toFloat())
+                    } else {
+                        val count = list.layoutInfo.totalItemsCount
+                        if (count > 0 && list.canScrollForward) {
+                            programmaticScroll[0] = true
+                            try {
+                                list.scrollToItem(count - 1, Int.MAX_VALUE / 2)
+                            } finally {
+                                programmaticScroll[0] = false
+                            }
                         }
                     }
+                    if (!inImeShrinkWindow) {
+                        wasAtEnd = !list.canScrollForward
+                    }
+                } else {
+                    wasAtEnd = true
+                    startSmoothChaseIfNeeded()
                 }
-                if (!inImeShrinkWindow) {
-                    wasAtEnd = !list.canScrollForward
-                }
-            } else if (!inImeShrinkWindow) {
+            } else if (!inImeShrinkWindow && !chasingSmoothly) {
                 wasAtEnd = sample.atEnd
             }
             lastHeight = sample.height

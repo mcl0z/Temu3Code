@@ -4,6 +4,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -163,6 +164,59 @@ class ComposerAutoHideTest {
         compose.onNodeWithTag("expand-composer-pill").performClick()
         compose.onNodeWithContentDescription("Send message").assertExists()
         compose.onNodeWithTag("expand-composer-pill").assertDoesNotExist()
+    }
+
+    @Test fun tappingExpandPillSlidesLatestPillSmoothlyToCenter() {
+        val state = mutableStateOf(baseState)
+        compose.setContent {
+            Conversation(
+                rawState = state.value,
+                send = {},
+                interrupt = {},
+                respond = { _, _, _ -> },
+            )
+        }
+
+        // Scroll far upward so both "Latest" and "Reply…" pills appear side-by-side at the bottom.
+        repeat(3) {
+            compose.onAllNodes(hasScrollToIndexAction())[0].performTouchInput {
+                swipeDown(startY = top + 20f, endY = bottom - 20f)
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("jump-to-latest-pill").assertExists()
+        compose.onNodeWithTag("expand-composer-pill").assertExists()
+
+        val initialLatestCenter = compose.onNodeWithTag("jump-to-latest-pill").getUnclippedBoundsInRoot().let {
+            (it.left.value + it.right.value) / 2f
+        }
+        val initialExpandCenter = compose.onNodeWithTag("expand-composer-pill").getUnclippedBoundsInRoot().let {
+            (it.left.value + it.right.value) / 2f
+        }
+        assertTrue("Latest pill should start left of Reply pill when side-by-side", initialLatestCenter < initialExpandCenter)
+
+        // Tap the Reply pill with manual clock control so we can verify smooth mid-flight motion.
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag("expand-composer-pill").performClick()
+        compose.mainClock.advanceTimeBy(96L)
+        val midFlightLatestCenter = compose.onNodeWithTag("jump-to-latest-pill").getUnclippedBoundsInRoot().let {
+            (it.left.value + it.right.value) / 2f
+        }
+
+        // Finish all animations and verify the Latest pill settles squarely in the horizontal center (~200dp on w400dp).
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        val settledLatestCenter = compose.onNodeWithTag("jump-to-latest-pill").getUnclippedBoundsInRoot().let {
+            (it.left.value + it.right.value) / 2f
+        }
+        assertTrue(
+            "Latest pill should be gliding smoothly toward center at 96ms (initial=$initialLatestCenter, mid=$midFlightLatestCenter, settled=$settledLatestCenter)",
+            midFlightLatestCenter > initialLatestCenter + 3f && midFlightLatestCenter < settledLatestCenter - 3f,
+        )
+        assertTrue(
+            "Latest pill should finish centered near 200dp (actual=$settledLatestCenter)",
+            kotlin.math.abs(settledLatestCenter - 200f) < 6f,
+        )
     }
 
     @Test fun sendingMessageAnimatesNewUserBubbleWithoutBreakingComposer() {
