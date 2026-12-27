@@ -99,12 +99,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
@@ -1121,6 +1124,7 @@ internal fun Conversation(
         list = list,
         followingState = followingState,
         showJumpToLatest = showJumpToLatest,
+        nearBottomThresholdPx = nearBottomThresholdPx,
         reducedMotion = reducedMotion,
         programmaticScroll = programmaticScroll,
     )
@@ -1625,6 +1629,31 @@ internal fun Conversation(
                         } ?: Modifier.fillMaxSize().nestedScroll(userScrollFollowConnection)
                         autoHideConnection?.let { withKeyboardDismiss.nestedScroll(it) } ?: withKeyboardDismiss
                     }
+                    val showTimelineBottomFade by remember(list, isWatchMode) {
+                        derivedStateOf { !isWatchMode && list.canScrollForward }
+                    }
+                    val timelineBottomFadeMod = if (showTimelineBottomFade) {
+                        Modifier
+                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                            .drawWithContent {
+                                drawContent()
+                                val fadePx = 18.dp.toPx().coerceAtMost(size.height * 0.25f)
+                                if (fadePx > 1f) {
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(Color.Black, Color.Transparent),
+                                            startY = size.height - fadePx,
+                                            endY = size.height,
+                                        ),
+                                        topLeft = Offset(0f, size.height - fadePx),
+                                        size = Size(size.width, fadePx),
+                                        blendMode = BlendMode.DstIn,
+                                    )
+                                }
+                            }
+                    } else {
+                        Modifier
+                    }
                     val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 60.dp else 72.dp) + (if (threadError != null && entries.isNotEmpty()) 48.dp else 0.dp)
                     val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 64.dp else 56.dp) else 18.dp
                     val unifiedLiveStatus = remember(
@@ -1783,7 +1812,7 @@ internal fun Conversation(
                                 }
                             }
                         }
-                    } else LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
+                    } else LazyColumn(listModifier.then(timelineBottomFadeMod), state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
                         if (isWatchMode && threadError != null && entries.isNotEmpty()) item(key = "thread-error-banner", contentType = "thread-error-banner") {
                             ThreadRetryBanner(threadError, "thread-error", { onRetryThread?.invoke() })
                         }
@@ -3774,10 +3803,13 @@ internal fun ConversationComposer(
         if (split.citations.isNotEmpty()) chipRowSnapshot.citations = split.citations
         if (split.references.isNotEmpty()) chipRowSnapshot.references = split.references
         if (pendingAttachments.isNotEmpty()) chipRowSnapshot.attachments = pendingAttachments
-        // Reserve a constant 10.dp top border-pill overhang slot (whether or not a fused todo header sits
-        // inside the card) so elapsed-timer (`• 0s`) and subagent pills always straddle the outer card's top
-        // border centered at y = 10.dp instead of sinking inside the card and colliding with the todo ring.
-        val fixedPillOverhang = 10.dp
+        // Reserve the 10.dp top border-pill overhang only while a straddling pill (timer / subagents /
+        // tucked todo) is shown; when idle, tighten to 2.dp so timeline rows don't clip mid-air above the composer.
+        val fixedPillOverhang by animateDpAsState(
+            targetValue = if (showAnyBorderPill) 10.dp else 2.dp,
+            animationSpec = if (reducedMotion) tween(0) else TfMotion.ComposerStageDpSpring,
+            label = "composer-pill-overhang",
+        )
         val imeDensity = LocalDensity.current
         val softwareKeyboard = LocalSoftwareKeyboardController.current
         val imeInsets = WindowInsets.ime
@@ -7803,6 +7835,7 @@ private data class BottomFollowSample(
     val height: Int,
     val total: Int,
     val atEnd: Boolean,
+    val nearBottom: Boolean,
     val lastVisibleIndex: Int,
     val overflow: Int,
     val canFollow: Boolean,
@@ -7811,7 +7844,7 @@ private data class BottomFollowSample(
 /**
  * Unified bottom-anchor follower for the conversation timeline.
  * - Viewport shrinking (IME / composer expansion) or reduced motion: snaps 1:1 with the rising edge
- *   so content never detaches from the keyboard.
+ *   so content never detaches from the keyboard or clips the bottom action bar.
  * - Streaming text/card growth: runs a 120Hz frame-paced exponential glide (`dispatchRawDelta`
  *   without acquiring `isScrollInProgress`) so existing messages slide upward smoothly while new
  *   lines feather in below, yielding instantaneously on the very first user touch.
@@ -7821,6 +7854,7 @@ private fun ConversationBottomFollowEffect(
     list: LazyListState,
     followingState: MutableState<Boolean>,
     showJumpToLatest: Boolean,
+    nearBottomThresholdPx: Int,
     reducedMotion: Boolean,
     programmaticScroll: BooleanArray,
 ) {
@@ -7829,7 +7863,7 @@ private fun ConversationBottomFollowEffect(
     val fallbackOffscreenItemPx = with(LocalDensity.current) { 56.dp.toPx() }
     LaunchedEffect(list) {
         var lastHeight = -1
-        var wasAtEnd = true
+        var wasNearBottom = true
         var imeShrinkingUntilMillis = 0L
         var smoothChaseJob: kotlinx.coroutines.Job? = null
 
@@ -7896,10 +7930,12 @@ private fun ConversationBottomFollowEffect(
                 last.index == total - 1 -> ((last.offset + last.size + info.afterContentPadding) - info.viewportEndOffset).coerceAtLeast(0)
                 else -> -1
             }
+            val nearBottom = atEnd || (overflow in 0..nearBottomThresholdPx)
             BottomFollowSample(
                 height = height,
                 total = total,
                 atEnd = atEnd,
+                nearBottom = nearBottom,
                 lastVisibleIndex = lastIndex,
                 overflow = overflow,
                 canFollow = canFollow,
@@ -7908,9 +7944,9 @@ private fun ConversationBottomFollowEffect(
             val nowMs = System.currentTimeMillis()
             val shrinkingNow = sample.height < lastHeight && lastHeight > 0
             if (shrinkingNow) {
-                // Keep shrink state sticky for ~120ms so 120Hz display frames sitting between 60Hz IME animation
-                // steps (`sample.height == lastHeight`) never overwrite `wasAtEnd` to false and break follow.
-                imeShrinkingUntilMillis = nowMs + 120L
+                // Keep shrink state sticky across both 60Hz IME animation gaps and the ~240ms Stage-2
+                // composer expansion spring so the trailing message & action bar never clip mid-flight.
+                imeShrinkingUntilMillis = nowMs + 260L
             }
             val inImeShrinkWindow = shrinkingNow || nowMs < imeShrinkingUntilMillis
             val chasingSmoothly = smoothChaseJob?.isActive == true
@@ -7921,7 +7957,7 @@ private fun ConversationBottomFollowEffect(
                 !sample.atEnd &&
                 sample.total > 0 &&
                 sample.overflow != 0 &&
-                (!inImeShrinkWindow || wasAtEnd || chasingSmoothly)
+                (!inImeShrinkWindow || wasNearBottom || chasingSmoothly)
             if (shouldFollow) {
                 if (inImeShrinkWindow || latestReducedMotion) {
                     if (chasingSmoothly) smoothChaseJob?.cancel()
@@ -7939,14 +7975,14 @@ private fun ConversationBottomFollowEffect(
                         }
                     }
                     if (!inImeShrinkWindow) {
-                        wasAtEnd = !list.canScrollForward
+                        wasNearBottom = !list.canScrollForward
                     }
                 } else {
-                    wasAtEnd = true
+                    wasNearBottom = true
                     startSmoothChaseIfNeeded()
                 }
             } else if (!inImeShrinkWindow && !chasingSmoothly) {
-                wasAtEnd = sample.atEnd
+                wasNearBottom = sample.nearBottom
             }
             lastHeight = sample.height
         }

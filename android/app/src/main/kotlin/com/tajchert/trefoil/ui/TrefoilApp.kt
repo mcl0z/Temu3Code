@@ -341,7 +341,7 @@ private class ShellLayoutInputs(
     val openAgent: (String) -> Unit,
     val steadyWrite: Boolean,
     val connected: Boolean,
-    val threadServers: List<LocalServer>,
+    val threadServers: List<DiscoveredLocalServer>,
     val pullRequestsOpenable: Boolean,
     val shell: ShellActions,
     val needsYouThreads: List<ThreadSummary>,
@@ -1622,7 +1622,6 @@ private fun BoxScope.TrefoilWindowShell(
     val draft = inputs.draft
     val start = inputs.start
     val environmentId = inputs.environmentId
-    val destination = inputs.destination
     val savedPanelTab = inputs.savedPanelTab
     val activeInspectorThreadId = inputs.activeInspectorThreadId
     val dropInspector = inputs.dropInspector
@@ -1639,8 +1638,6 @@ private fun BoxScope.TrefoilWindowShell(
     val choosingEnvironment = inputs.choosingEnvironment
     val showInbox = inputs.showInbox
     val showUsage = inputs.showUsage
-    val showScreens = inputs.showScreens
-    val showPorts = inputs.showPorts
     val issuesAvailable = inputs.issuesAvailable
     val drawerState = inputs.drawerState
     val uiScope = inputs.uiScope
@@ -1782,7 +1779,7 @@ private fun BoxScope.TrefoilWindowShell(
     LaunchedEffect(panelTab, savedPanelTab, connected) { if (connected && panelTab != savedPanelTab) sidePanelTabName = panelTab?.name }
     val panelMode = effectiveSidePanelMode(policy)
     val canDock = panelMode != SidePanelMode.FullScreen
-    val presentation = sidePanelPresentation(destination, panelTab, panelMode, screenFullscreen)
+    val presentation = sidePanelPresentation(inputs.destination, panelTab, panelMode, screenFullscreen)
     val hasConversation = draft != null || state.selectedThreadId != null
     val latestHasConversation by rememberUpdatedState(hasConversation)
     var prevTwoPane by remember { mutableStateOf(twoPane) }
@@ -1800,9 +1797,9 @@ private fun BoxScope.TrefoilWindowShell(
     val docked = canDock && presentation.docked && hasConversation && connected
     // Without a thread the detail is the empty state: no header, no toggle, so an open docked panel closes.
     LaunchedEffect(presentation.docked && canDock && connected && !hasConversation) { if (presentation.docked && canDock && connected && !hasConversation) closePanel() }
-    @Suppress("NAME_SHADOWING") val destination = presentation.destination
-    @Suppress("NAME_SHADOWING") val showScreens = destination == ShellDestination.Screens
-    @Suppress("NAME_SHADOWING") val showPorts = destination == ShellDestination.Servers
+    val destination = presentation.destination
+    val showScreens = destination == ShellDestination.Screens
+    val showPorts = destination == ShellDestination.Servers
     val showIssues = destination == ShellDestination.Issues && issuesAvailable
     // A docked panel hosts the browser itself (Preview); otherwise an open page takes the window as it does today.
     val browserHosted = portBrowser != null && !docked
