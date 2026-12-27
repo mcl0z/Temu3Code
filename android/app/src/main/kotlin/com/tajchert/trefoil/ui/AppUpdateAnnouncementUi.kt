@@ -27,7 +27,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /** Canonical GitHub release tag of this build, shared across Android and Desktop (independent of Windows MSI 1.x packaging version). */
-const val CURRENT_APP_RELEASE_TAG: String = "v0.42.7"
+const val CURRENT_APP_RELEASE_TAG: String = "v0.42.8"
 
 const val TEMU3CODE_GITHUB_RELEASES_API: String = "https://api.github.com/repos/mcl0z/Temu3Code/releases?per_page=8"
 const val TEMU3CODE_GITHUB_RELEASES_HTML: String = "https://github.com/mcl0z/Temu3Code/releases"
@@ -99,22 +99,20 @@ interface AppUpdatePrefsStore {
     fun writeLastSeenWhatsNewTag(tag: String)
 }
 
-internal val BUILT_IN_V0427_NOTES_ZH = """
-- **底部悬浮胶囊顺滑居中动效**：升级聊天页底部「最新」与「回复…」双胶囊为独立坐标物理弹簧容器；点击「回复…」展开输入框或上滑收起输入框时，「最新」胶囊不再等退场结束瞬间跳位，而是以 120Hz 零重组平滑滑行至正中央或侧边并排位，与输入框展开节奏丝滑同频。
-- **流式逐字输出平滑上滑跟随**：底部新文字折行、新段落或新卡片出现时，上方历史内容不再单帧硬拽瞬移，改为 120Hz 帧率无关指数阻尼平滑上滑，与下方水墨逐字羽化同步进行（同时保留软键盘弹出时的 1:1 刚性贴底与手指触控 0ms 让权）。
-- **自定义背景共享壁纸平滑转场**：开启自定义壁纸后，主页 ↔ 聊天页、子代理切换与详情页转场升级为 Shared Axis X 错峰侧滑淡入淡出，彻底移除遮挡壁纸的纯黑过渡遮罩与透明边缘脏影，壁纸全程恒定通透零闪黑、前景零重影。
+internal val BUILT_IN_V0428_NOTES_ZH = """
+- **手机端右滑呼出电脑同款信息侧栏抽屉**：在手机聊天页任意非横滚区域从右向左滑，跟手拉出占右侧 2/3 宽度的圆角抽屉（左侧 1/3 柔和压暗并微幅视差退让），完整呈现电脑端右侧栏内容（设备/工作区路径、浏览工作区文件、本地 Dev Servers、关联 PR、Git 分支与 Diff 变更、子代理/旁支对话关系树及上下文进度条），支持向右滑回、点遮罩关闭、返回键优先关闭，且绝不干扰代码块/表格横向滚动。
+- **壁纸莫奈取色主题（Wallpaper Monet）**：外观设置新增「壁纸莫奈」动态主题色，基于跨端莫奈色相量化算法自动从你的自定义背景壁纸提取主色与协调表面层级（深浅双模式高对比度适配，Android 与桌面端全平台通用，更换壁纸实时联动变色）。
 """.trimIndent()
 
-internal val BUILT_IN_V0427_NOTES_EN = """
-- **Smooth Floating Pill Recentering**: Upgraded the bottom "Latest" and "Reply…" floating pills to a placement-phase spring layout so expanding or collapsing the composer slides the "Latest" pill smoothly to and from center at 120Hz with zero recomposition or sudden jump.
-- **Smooth Streaming Scroll-Up Follow**: Upgraded timeline bottom-following for streaming line wraps and newly appearing blocks to a 120Hz frame-rate-independent exponential glide so older messages slide up gracefully while new text feathers in below, while keeping 1:1 IME tracking and instant touch release.
-- **Seamless Custom-Wallpaper Transitions**: Upgraded Home ↔ Conversation, subagent, and detail transitions in custom-wallpaper mode to staggered Shared Axis X slide-and-fade over the stationary backdrop, eliminating the opaque black cover flash and ghosting edges.
+internal val BUILT_IN_V0428_NOTES_EN = """
+- **Mobile Right-to-Left Thread Context Drawer**: Swipe right-to-left over the phone conversation screen to smoothly slide in a 2/3-width trailing drawer hosting the full desktop thread overview sidebar (machine & workspace path, workspace file browser shortcut, live dev servers, linked PRs, Git branch & diff checkpoints, subagent/side-chat tree, and context window meter) with directional slop locking that never fights horizontal code blocks or tables.
+- **Wallpaper Monet Dynamic Palette**: Added a cross-platform "Wallpaper Monet" theme palette that extracts a cohesive dark & light Material You color scheme directly from your custom wallpaper image in real time across Android and Desktop.
 """.trimIndent()
 
 fun builtInCurrentReleaseEntry(chinese: Boolean = isChineseLanguage()): AppReleaseEntry = AppReleaseEntry(
     tagName = CURRENT_APP_RELEASE_TAG,
     title = if (chinese) "Temu3Code $CURRENT_APP_RELEASE_TAG 更新公告" else "Temu3Code $CURRENT_APP_RELEASE_TAG Release Notes",
-    bodyMarkdown = if (chinese) BUILT_IN_V0427_NOTES_ZH else BUILT_IN_V0427_NOTES_EN,
+    bodyMarkdown = if (chinese) BUILT_IN_V0428_NOTES_ZH else BUILT_IN_V0428_NOTES_EN,
     publishedAtIso = null,
     htmlUrl = "$TEMU3CODE_GITHUB_RELEASES_HTML/tag/$CURRENT_APP_RELEASE_TAG",
 )

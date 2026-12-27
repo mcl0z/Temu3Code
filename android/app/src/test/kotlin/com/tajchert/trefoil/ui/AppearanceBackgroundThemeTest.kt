@@ -21,8 +21,8 @@ import org.junit.Test
 class AppearanceBackgroundThemeTest {
 
     @Test
-    fun allSixteenColorPalettesResolveDistinctDarkAndLightThemesAndLabels() {
-        assertEquals(16, AppColorPalette.entries.size)
+    fun allColorPalettesResolveDistinctDarkAndLightThemesAndLabels() {
+        assertEquals(17, AppColorPalette.entries.size)
         val wireIds = AppColorPalette.entries.map { it.wire }.toSet()
         assertEquals(AppColorPalette.entries.size, wireIds.size)
 
@@ -145,5 +145,33 @@ class AppearanceBackgroundThemeTest {
         assertEquals(MAX_BG_BLUR_DP, clampedLow.backgroundBlurDp, 0.001f)
         assertEquals(MIN_BG_FROST_GRAY, clampedLow.backgroundFrostGray, 0.001f)
         assertEquals(MIN_BG_FROST_OPACITY, clampedLow.backgroundFrostOpacity, 0.001f)
+    }
+
+    @Test
+    fun wallpaperMonetExtractsDominantHueAndBuildsContrastingDarkAndLightPalettes() {
+        val oceanPixels = IntArray(200) { idx ->
+            if (idx % 4 == 0) 0xFF0A0D12.toInt() else 0xFF1D78E8.toInt()
+        }
+        val oceanSeed = extractWallpaperMonetSeedFromArgb(oceanPixels)
+        assertFalse(oceanSeed.achromatic)
+        assertTrue("Ocean hue should fall in blue range (got ${oceanSeed.hue})", oceanSeed.hue in 195f..235f)
+        val oceanDark = generateWallpaperMonetColors(oceanSeed, dark = true)
+        val oceanLight = generateWallpaperMonetColors(oceanSeed, dark = false)
+        assertTrue(oceanDark.isDark)
+        assertFalse(oceanLight.isDark)
+        assertTrue("Dark Monet accent should favor blue channel", oceanDark.accent.blue > oceanDark.accent.red)
+        assertTrue("Light Monet accent should favor blue channel", oceanLight.accent.blue > oceanLight.accent.red)
+
+        val sunsetPixels = IntArray(120) { 0xFFEC6B2D.toInt() }
+        val sunsetSeed = extractWallpaperMonetSeedFromArgb(sunsetPixels)
+        assertFalse(sunsetSeed.achromatic)
+        assertTrue("Sunset hue should fall in warm orange range (got ${sunsetSeed.hue})", sunsetSeed.hue in 5f..35f)
+        val sunsetDark = resolveTrefoilColors(AppColorPalette.WallpaperMonet, dark = true, wallpaperSeed = sunsetSeed)
+        assertTrue("Warm Monet accent should favor red channel", sunsetDark.accent.red > sunsetDark.accent.blue)
+
+        val grayPixels = IntArray(64) { 0xFF555555.toInt() }
+        val graySeed = extractWallpaperMonetSeedFromArgb(grayPixels)
+        assertTrue(graySeed.achromatic)
+        assertEquals(AppColorPalette.WallpaperMonet, AppColorPalette.fromWire("wallpaper_monet"))
     }
 }

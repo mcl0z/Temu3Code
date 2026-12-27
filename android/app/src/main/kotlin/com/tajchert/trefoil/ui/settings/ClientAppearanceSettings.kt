@@ -17,6 +17,7 @@ enum class AppThemeMode(val wire: String) {
 
 enum class AppColorPalette(val wire: String) {
     Trefoil("trefoil"),
+    WallpaperMonet("wallpaper_monet"),
     Ocean("ocean"),
     Violet("violet"),
     Amber("amber"),

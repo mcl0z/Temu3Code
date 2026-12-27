@@ -2,6 +2,7 @@ package com.tajchert.trefoil.ui.shell
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.draw.drawBehind
@@ -11,12 +12,18 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.material3.LocalContentColor
 import com.tajchert.trefoil.ui.EmphasizedDecelerate
+import com.tajchert.trefoil.ui.TfMotion
+import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,8 +35,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -44,18 +53,26 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.launch
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -228,6 +245,7 @@ internal fun ThreadContextSidebarToggle(
 @Immutable
 internal data class ThreadContextSidebarActions(
     val onOpenChanges: (() -> Unit)? = null,
+    val onOpenFiles: (() -> Unit)? = null,
     val onOpenPullRequest: (() -> Unit)? = null,
     val onOpenServers: (() -> Unit)? = null,
     val onOpenAgents: (() -> Unit)? = null,
@@ -327,6 +345,7 @@ internal fun ThreadContextSidebarPopover(
                     threadServers = threadServers,
                     actions = actions.copy(
                         onOpenChanges = actions.onOpenChanges?.let { cb -> { onDismiss(); cb() } },
+                        onOpenFiles = actions.onOpenFiles?.let { cb -> { onDismiss(); cb() } },
                         onOpenPullRequest = actions.onOpenPullRequest?.let { cb -> { onDismiss(); cb() } },
                         onOpenServers = actions.onOpenServers?.let { cb -> { onDismiss(); cb() } },
                         onOpenAgents = actions.onOpenAgents?.let { cb -> { onDismiss(); cb() } },
@@ -692,6 +711,14 @@ private fun ThreadContextSidebarContent(
                                 }
                             }
                         }
+                    }
+
+                    if (actions.onOpenFiles != null) {
+                        SidebarQuietActionRow(
+                            icon = TfIcons.Folder,
+                            label = tr("Browse workspace files", "浏览工作区文件"),
+                            onClick = actions.onOpenFiles,
+                        )
                     }
 
                     if (actions.onChangeProject != null) {
@@ -1555,5 +1582,372 @@ private fun SidebarRelationTrailingText(
             color = if (status == SidebarRelationStatus.Working || status == SidebarRelationStatus.Error || status == SidebarRelationStatus.NeedsYou) statusColor else Tf.colors.muted,
             maxLines = 1,
         )
+    }
+}
+
+/** Fraction of the phone conversation viewport covered by the slide-in right-hand context drawer (2/3 width). */
+internal const val CONTEXT_DRAWER_WIDTH_FRACTION: Float = 2f / 3f
+internal const val CONTEXT_DRAWER_OPEN_SNAP_THRESHOLD: Float = 0.28f
+internal const val CONTEXT_DRAWER_CLOSE_SNAP_THRESHOLD: Float = 0.72f
+internal const val CONTEXT_DRAWER_FLING_VELOCITY_DP_PER_SEC: Float = 360f
+private const val CONTEXT_DRAWER_SCRIM_MAX_ALPHA: Float = 0.48f
+private const val CONTEXT_DRAWER_CONTENT_PARALLAX_FRACTION: Float = 0.14f
+
+/** Computes the phone right-side context drawer width (~2/3 of viewport, leaving comfortable scrim tap space on small screens). */
+internal fun computeContextDrawerWidthDp(containerWidthDp: Float): Float {
+    if (containerWidthDp <= 0f) return 264f
+    val twoThirds = containerWidthDp * CONTEXT_DRAWER_WIDTH_FRACTION
+    val maxSafe = (containerWidthDp - 48f).coerceAtLeast(220f)
+    return twoThirds.coerceIn(minOf(260f, maxSafe), minOf(360f, maxSafe))
+}
+
+/** Resolves whether a released horizontal drag settles open or closed based on fling velocity and drag fraction. */
+internal fun resolveContextDrawerTargetOpen(
+    currentProgress: Float,
+    startedOpen: Boolean,
+    velocityXPxPerSec: Float,
+    flingThresholdPxPerSec: Float,
+): Boolean = when {
+    velocityXPxPerSec <= -flingThresholdPxPerSec -> true
+    velocityXPxPerSec >= flingThresholdPxPerSec -> false
+    !startedOpen -> currentProgress >= CONTEXT_DRAWER_OPEN_SNAP_THRESHOLD
+    else -> currentProgress >= CONTEXT_DRAWER_CLOSE_SNAP_THRESHOLD
+}
+
+/** Interactive state holder for the phone right-edge [ThreadContextSideDrawerHost]. */
+@Stable
+internal class ThreadContextDrawerState {
+    val progress = Animatable(0f)
+    var isDragging: Boolean by mutableStateOf(false)
+        internal set
+
+    val isOpen: Boolean
+        get() = progress.targetValue > 0.5f || progress.value > 0.5f
+
+    /** True only while dragging, animating, or open; keeps the drawer tree completely unmounted at rest. */
+    val isVisible: Boolean
+        get() = isDragging || progress.value > 0.001f || progress.targetValue > 0.001f
+
+    suspend fun snapTo(fraction: Float) {
+        progress.snapTo(fraction.coerceIn(0f, 1f))
+    }
+
+    suspend fun open(animationsOff: Boolean, initialVelocityFractionPerSec: Float = 0f) {
+        isDragging = false
+        if (animationsOff) {
+            progress.snapTo(1f)
+        } else {
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = TfMotion.TelegramSheetSpring,
+                initialVelocity = initialVelocityFractionPerSec,
+            )
+        }
+    }
+
+    suspend fun close(animationsOff: Boolean, initialVelocityFractionPerSec: Float = 0f) {
+        isDragging = false
+        if (animationsOff) {
+            progress.snapTo(0f)
+        } else {
+            progress.animateTo(
+                targetValue = 0f,
+                animationSpec = TfMotion.TelegramSheetSpring,
+                initialVelocity = initialVelocityFractionPerSec,
+            )
+        }
+    }
+
+    suspend fun settle(
+        startedOpen: Boolean,
+        velocityXPxPerSec: Float,
+        drawerWidthPx: Float,
+        flingThresholdPxPerSec: Float,
+        animationsOff: Boolean,
+    ) {
+        val targetOpen = resolveContextDrawerTargetOpen(
+            currentProgress = progress.value,
+            startedOpen = startedOpen,
+            velocityXPxPerSec = velocityXPxPerSec,
+            flingThresholdPxPerSec = flingThresholdPxPerSec,
+        )
+        // Progress increases as pointer moves left (-X), so invert sign for normalized velocity.
+        val normalizedVelocity = if (drawerWidthPx > 1f) (-velocityXPxPerSec / drawerWidthPx).coerceIn(-12f, 12f) else 0f
+        if (targetOpen) open(animationsOff, normalizedVelocity) else close(animationsOff, normalizedVelocity)
+    }
+}
+
+@Composable
+internal fun rememberThreadContextDrawerState(): ThreadContextDrawerState = remember { ThreadContextDrawerState() }
+
+/**
+ * Mobile right-to-left swipeable context drawer hosting the full desktop [ThreadContextSidebar].
+ *
+ * - Swiping right-to-left anywhere over non-horizontally-scrollable conversation regions slides the
+ *   drawer smoothly from the trailing edge to cover ~2/3 of the viewport while dimming the leading 1/3.
+ * - Uses `PointerEventPass.Main` with directional slop locking and `isConsumed` checks so horizontal
+ *   code blocks, tables, prompt suggestion cards, and vertical timeline scrolling never conflict.
+ * - Keeps [ThreadContextSidebar] completely unmounted when closed and drives translation/scrim purely
+ *   inside draw/graphics layers for zero-recomposition 120Hz tracking.
+ */
+@Composable
+internal fun ThreadContextSideDrawerHost(
+    enabled: Boolean,
+    resetKey: Any?,
+    drawerState: ThreadContextDrawerState,
+    state: ClientState,
+    thread: ThreadSummary?,
+    project: Project?,
+    backParent: ThreadSummary?,
+    threadServers: List<DiscoveredLocalServer>,
+    actions: ThreadContextSidebarActions,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val c = Tf.colors
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val touchSlop = LocalViewConfiguration.current.touchSlop
+    val animationsOff = rememberAnimationsOff()
+
+    LaunchedEffect(enabled, resetKey) {
+        if (!enabled || drawerState.isVisible) {
+            drawerState.snapTo(0f)
+            drawerState.isDragging = false
+        }
+    }
+
+    PlatformBackHandler(enabled = enabled && drawerState.isOpen) {
+        scope.launch { drawerState.close(animationsOff) }
+    }
+
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val drawerWidthDp = computeContextDrawerWidthDp(maxWidth.value).dp
+        val drawerWidthPx = with(density) { drawerWidthDp.toPx() }.coerceAtLeast(1f)
+        val flingThresholdPx = with(density) { CONTEXT_DRAWER_FLING_VELOCITY_DP_PER_SEC.dp.toPx() }
+
+        val gestureMod = if (!enabled) {
+            Modifier
+        } else {
+            Modifier.pointerInput(drawerState, drawerWidthPx, flingThresholdPx, touchSlop, animationsOff) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val startedOpen = drawerState.isOpen
+                    val startProgress = drawerState.progress.value
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var locked = false
+                    var currentProgress = startProgress
+                    val velocityTracker = VelocityTracker()
+                    velocityTracker.addPosition(down.uptimeMillis, down.position)
+
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull() ?: break
+                        if (!change.pressed) {
+                            if (locked) {
+                                val velocityX = runCatching { velocityTracker.calculateVelocity().x }.getOrDefault(0f)
+                                scope.launch {
+                                    drawerState.settle(
+                                        startedOpen = startedOpen,
+                                        velocityXPxPerSec = velocityX,
+                                        drawerWidthPx = drawerWidthPx,
+                                        flingThresholdPxPerSec = flingThresholdPx,
+                                        animationsOff = animationsOff,
+                                    )
+                                }
+                            }
+                            break
+                        }
+
+                        val delta = change.positionChange()
+                        if (!locked) {
+                            // Yield immediately if a child (horizontal code block, table, prompt swipe, vertical list) consumed the gesture.
+                            if (change.isConsumed) break
+                            totalDx += delta.x
+                            totalDy += delta.y
+                            val absX = kotlin.math.abs(totalDx)
+                            val absY = kotlin.math.abs(totalDy)
+                            if (absY > touchSlop && absY >= absX * 0.85f) {
+                                // User is scrolling vertically; release immediately.
+                                break
+                            }
+                            val wantsOpenDrag = !startedOpen && totalDx < -touchSlop && absX > absY * 1.3f
+                            val wantsCloseDrag = startedOpen && totalDx > touchSlop && absX > absY * 1.2f
+                            if (!startedOpen && totalDx > touchSlop && absX > absY) {
+                                // Left-to-right drag while closed is unrelated to the right drawer.
+                                break
+                            }
+                            if (wantsOpenDrag || wantsCloseDrag) {
+                                locked = true
+                                drawerState.isDragging = true
+                                val effectiveDx = if (wantsOpenDrag) totalDx + touchSlop else totalDx - touchSlop
+                                currentProgress = (drawerState.progress.value - effectiveDx / drawerWidthPx).coerceIn(0f, 1f)
+                                change.consume()
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                val snap = currentProgress
+                                scope.launch { drawerState.snapTo(snap) }
+                            }
+                        } else {
+                            change.consume()
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                            currentProgress = (currentProgress - delta.x / drawerWidthPx).coerceIn(0f, 1f)
+                            val snap = currentProgress
+                            scope.launch { drawerState.snapTo(snap) }
+                        }
+                    }
+
+                    if (locked && drawerState.isDragging) {
+                        val velocityX = runCatching { velocityTracker.calculateVelocity().x }.getOrDefault(0f)
+                        scope.launch {
+                            drawerState.settle(
+                                startedOpen = startedOpen,
+                                velocityXPxPerSec = velocityX,
+                                drawerWidthPx = drawerWidthPx,
+                                flingThresholdPxPerSec = flingThresholdPx,
+                                animationsOff = animationsOff,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Box(Modifier.fillMaxSize().then(gestureMod)) {
+            val drawerVisible = enabled && drawerState.isVisible
+            val contentParallaxMod = if (drawerVisible) {
+                Modifier.graphicsLayer {
+                    val p = drawerState.progress.value.coerceIn(0f, 1f)
+                    translationX = -drawerWidthPx * CONTEXT_DRAWER_CONTENT_PARALLAX_FRACTION * p
+                }
+            } else {
+                Modifier
+            }
+            Box(Modifier.fillMaxSize().then(contentParallaxMod)) {
+                content()
+            }
+
+            if (drawerVisible) {
+                val closeDrawer: () -> Unit = {
+                    scope.launch { drawerState.close(animationsOff) }
+                }
+                val dismissInteraction = remember { MutableInteractionSource() }
+                // Leading dimmed scrim covering the exposed ~1/3 conversation area; taps close the drawer and block bleed-through.
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .testTag("thread-context-drawer-scrim")
+                        .drawBehind {
+                            val p = drawerState.progress.value.coerceIn(0f, 1f)
+                            if (p > 0.001f) {
+                                drawRect(Color.Black.copy(alpha = CONTEXT_DRAWER_SCRIM_MAX_ALPHA * p))
+                            }
+                        }
+                        .clickable(
+                            interactionSource = dismissInteraction,
+                            indication = null,
+                            onClick = closeDrawer,
+                        ),
+                )
+
+                val drawerShape = RoundedCornerShape(topStart = 20.dp, bottomStart = 20.dp)
+                val drawerBg = if (c.hasBackdrop) c.sheet.copy(alpha = 0.94f) else c.sheet
+                val wrappedActions = remember(actions, animationsOff) {
+                    actions.copy(
+                        onOpenChanges = actions.onOpenChanges?.let { cb -> { closeDrawer(); cb() } },
+                        onOpenFiles = actions.onOpenFiles?.let { cb -> { closeDrawer(); cb() } },
+                        onOpenPullRequest = actions.onOpenPullRequest?.let { cb -> { closeDrawer(); cb() } },
+                        onOpenServers = actions.onOpenServers?.let { cb -> { closeDrawer(); cb() } },
+                        onOpenAgents = actions.onOpenAgents?.let { cb -> { closeDrawer(); cb() } },
+                        onOpenThread = { id -> closeDrawer(); actions.onOpenThread(id) },
+                        onOpenHandoffThere = actions.onOpenHandoffThere?.let { cb -> { e, t -> closeDrawer(); cb(e, t) } },
+                        onContinueElsewhere = actions.onContinueElsewhere?.let { cb -> { closeDrawer(); cb() } },
+                        onManagePeerLinks = actions.onManagePeerLinks?.let { cb -> { closeDrawer(); cb() } },
+                        onChangeProject = actions.onChangeProject?.let { cb -> { closeDrawer(); cb() } },
+                        onCompactContext = actions.onCompactContext?.let { cb -> { closeDrawer(); cb() } },
+                        onClose = closeDrawer,
+                    )
+                }
+
+                // Trailing ~2/3 drawer panel sliding in from the right edge.
+                Surface(
+                    shape = drawerShape,
+                    color = drawerBg,
+                    contentColor = c.text,
+                    shadowElevation = 12.dp,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(drawerWidthDp)
+                        .fillMaxHeight()
+                        .testTag("thread-context-drawer")
+                        .graphicsLayer {
+                            val p = drawerState.progress.value.coerceIn(0f, 1f)
+                            translationX = drawerWidthPx * (1f - p)
+                        },
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .drawBehind {
+                                drawLine(
+                                    color = c.line.copy(alpha = 0.72f),
+                                    start = Offset(0.5f, 18.dp.toPx()),
+                                    end = Offset(0.5f, size.height - 18.dp.toPx()),
+                                    strokeWidth = 0.75.dp.toPx(),
+                                )
+                            },
+                    ) {
+                        Column(
+                            Modifier
+                                .fillMaxSize()
+                                .statusBarsPadding()
+                                .navigationBarsPadding(),
+                        ) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    tr("Thread overview", "对话概览"),
+                                    style = TrefoilType.rowTitle.copy(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                                    color = c.text,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TfIconButton(
+                                    icon = TfIcons.Close,
+                                    label = tr("Close", "关闭"),
+                                    onClick = closeDrawer,
+                                    modifier = Modifier.size(36.dp),
+                                    iconSize = 17.dp,
+                                    tint = c.muted,
+                                )
+                            }
+                            HorizontalDivider(thickness = 0.75.dp, color = c.line.copy(alpha = 0.7f))
+                            ThreadContextSidebar(
+                                state = state,
+                                thread = thread,
+                                project = project,
+                                backParent = backParent,
+                                threadServers = threadServers,
+                                actions = wrappedActions,
+                                embeddedInPopover = true,
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                            )
+                        }
+                        // Subtle vertical grabber pill along the leading edge hinting swipe-right to close.
+                        Box(
+                            Modifier
+                                .align(Alignment.CenterStart)
+                                .padding(start = 4.dp)
+                                .size(width = 3.5.dp, height = 36.dp)
+                                .clip(CircleShape)
+                                .background(c.muted.copy(alpha = 0.28f)),
+                        )
+                    }
+                }
+            }
+        }
     }
 }

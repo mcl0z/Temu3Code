@@ -178,4 +178,29 @@ class ThreadContextSidebarTest {
             sidebarRelationStatusFromSubagent(completedSubagentWithStalePending, idleChild),
         )
     }
+
+    @Test
+    fun phoneContextDrawerWidthCoversTwoThirdsAndProtectsSmallViewports() {
+        // 400dp phone viewport -> ~266.7dp (exact 2/3)
+        assertEquals(400f * 2f / 3f, computeContextDrawerWidthDp(400f), 0.1f)
+        // 430dp phone viewport -> ~286.7dp (exact 2/3)
+        assertEquals(430f * 2f / 3f, computeContextDrawerWidthDp(430f), 0.1f)
+        // Narrow 360dp phone enforces readable minimum 260dp while leaving >= 100dp scrim space.
+        assertEquals(260f, computeContextDrawerWidthDp(360f), 0.1f)
+        // Wide single-pane caps at 360dp.
+        assertEquals(360f, computeContextDrawerWidthDp(620f), 0.1f)
+    }
+
+    @Test
+    fun phoneContextDrawerSettleRespectsFlingVelocityAndThresholds() {
+        val fling = 1000f
+        // Fast left flick opens even with small travel; fast right flick closes.
+        assertTrue(resolveContextDrawerTargetOpen(0.10f, startedOpen = false, velocityXPxPerSec = -1200f, flingThresholdPxPerSec = fling))
+        assertFalse(resolveContextDrawerTargetOpen(0.90f, startedOpen = true, velocityXPxPerSec = 1200f, flingThresholdPxPerSec = fling))
+        // Slow drag uses asymmetric thresholds (28% to open, 72% to stay open).
+        assertFalse(resolveContextDrawerTargetOpen(0.20f, startedOpen = false, velocityXPxPerSec = 0f, flingThresholdPxPerSec = fling))
+        assertTrue(resolveContextDrawerTargetOpen(0.32f, startedOpen = false, velocityXPxPerSec = 0f, flingThresholdPxPerSec = fling))
+        assertTrue(resolveContextDrawerTargetOpen(0.75f, startedOpen = true, velocityXPxPerSec = 0f, flingThresholdPxPerSec = fling))
+        assertFalse(resolveContextDrawerTargetOpen(0.65f, startedOpen = true, velocityXPxPerSec = 0f, flingThresholdPxPerSec = fling))
+    }
 }

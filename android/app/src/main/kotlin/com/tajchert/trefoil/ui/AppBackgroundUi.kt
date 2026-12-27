@@ -178,10 +178,17 @@ internal fun BackgroundLivePreviewCard(
 ) {
     val c = Tf.colors
     val shape = RoundedCornerShape(16.dp)
+    val rawBackdrop = platformCustomBackgroundImage()
+    val wallpaperSeed = if (appearance.colorPalette == com.tajchert.trefoil.ui.settings.AppColorPalette.WallpaperMonet) {
+        rememberWallpaperMonetSeed(rawBackdrop, appearance.customBackgroundImageRevision)
+    } else {
+        null
+    }
     val previewColors = resolveTrefoilColors(
         appearance = appearance,
         dark = c.isDark,
-        hasBackdropImage = appearance.customBackgroundImageEnabled && platformCustomBackgroundImage() != null,
+        hasBackdropImage = appearance.customBackgroundImageEnabled && rawBackdrop != null,
+        wallpaperSeed = wallpaperSeed,
     )
     Box(
         modifier

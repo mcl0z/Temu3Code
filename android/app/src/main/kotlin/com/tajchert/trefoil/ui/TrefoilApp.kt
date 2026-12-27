@@ -92,7 +92,10 @@ import com.tajchert.trefoil.ui.shell.ThreadContextSidebarActions
 import com.tajchert.trefoil.ui.shell.ThreadContextSidebarMinWindowWidth
 import com.tajchert.trefoil.ui.shell.ThreadContextSidebarPopover
 import com.tajchert.trefoil.ui.shell.ThreadContextSidebarToggle
+import com.tajchert.trefoil.ui.shell.ThreadContextSideDrawerHost
+import com.tajchert.trefoil.ui.shell.rememberThreadContextDrawerState
 import com.tajchert.trefoil.ui.shell.shouldShowThreadContextSidebar
+import com.tajchert.trefoil.ui.watch.LocalWatchEnv
 import com.tajchert.trefoil.ui.shell.SidePanelTab
 import com.tajchert.trefoil.ui.shell.SidePanelHost
 import com.tajchert.trefoil.ui.shell.SidePanelToggle
@@ -1362,6 +1365,12 @@ fun TrefoilApp(
                     ChangesScreen(state, changes, changesTurn, { changesTurn = it; changesFocus = null }, onClose, modifier, focus = changesFocus)
                 }
                 val toggleOpen: () -> Unit = { if (docked) closePanelToToggle() else sidePanelOpenTarget(SidePanelTab.entries.firstOrNull { it.name == lastPanelTabName }, panelTabs, panelDisabled)?.let(openPanelTab) }
+                val isWatchUi = LocalWatchEnv.current.isWatchHardware
+                val phoneContextDrawerState = rememberThreadContextDrawerState()
+                val phoneContextDrawerEnabled = !twoPane &&
+                    !isWatchUi &&
+                    hasConversation &&
+                    draft == null
                 val canShowContextSidebar = twoPane &&
                     !policy.compactHeight &&
                     policy.splitFold == null &&
@@ -1411,6 +1420,7 @@ fun TrefoilApp(
                     (showPorts && portsAvailable && !besideChrome) ||
                     (showScreens && (!besideChrome || screenFullscreen || screenViewer.target != null)) ||
                     (nav == NavChrome.Drawer && drawerState.isOpen) ||
+                    phoneContextDrawerState.isOpen ||
                     recentSwitcher != null ||
                     commandPaletteOpen
                 val inboxUiForRefresh = if (showInbox) LocalInboxUi.current else null
@@ -2151,7 +2161,47 @@ fun TrefoilApp(
                                         com.tajchert.trefoil.ui.files.threadWorkspaceCwd(targetState, targetThread) != null
                                     ) ({ showFiles = true }) else null
                                     val slotKey = "${target.environmentId}:${target.draftKey ?: target.threadId}"
-                                    Box(Modifier.fillMaxSize().background(c.screenBg)) {
+                                    val drawerProject = remember(targetState.projects, targetThread?.projectId) {
+                                        targetThread?.projectId?.let { pid -> targetState.projects.firstOrNull { it.id == pid } }
+                                    }
+                                    val phoneDrawerActions = remember(
+                                        hasCheckpoints,
+                                        openCurrentFiles != null,
+                                        hasPullRequests,
+                                        portsAvailable,
+                                        roster,
+                                        workspace.canMove,
+                                        targetState.threadHandoffSupported,
+                                        targetState.canWriteThreads,
+                                        targetState.connection,
+                                        targetThread?.handoff,
+                                    ) {
+                                        ThreadContextSidebarActions(
+                                            onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,
+                                            onOpenFiles = openCurrentFiles,
+                                            onOpenPullRequest = if (hasPullRequests) openPullRequest else null,
+                                            onOpenServers = if (portsAvailable) openServers else null,
+                                            onOpenAgents = if (roster != null) openAgents else null,
+                                            onOpenThread = openSideThread,
+                                            onOpenHandoffThere = handoff.onOpenThere,
+                                            onContinueElsewhere = if (canStartThreadHandoff(targetState)) handoff.onContinueElsewhere else null,
+                                            onManagePeerLinks = openPeerLinksSettings,
+                                            onChangeProject = if (workspace.canMove) ({ workspace.onOpenSheet(WorkspaceMoveMode.Project) }) else null,
+                                            onCompactContext = { onSend("/compact") },
+                                        )
+                                    }
+                                    ThreadContextSideDrawerHost(
+                                        enabled = phoneContextDrawerEnabled && isCurrent && targetDraft == null && targetThread != null,
+                                        resetKey = slotKey,
+                                        drawerState = phoneContextDrawerState,
+                                        state = targetState,
+                                        thread = targetThread,
+                                        project = drawerProject,
+                                        backParent = targetBackParent,
+                                        threadServers = threadServers,
+                                        actions = phoneDrawerActions,
+                                        modifier = Modifier.fillMaxSize().background(c.screenBg),
+                                    ) {
                                         conversationState.SaveableStateProvider(slotKey) {
                                             if (twoPane && target.draftKey == null && target.threadId == null) EmptyDetail(
                                                 needsYou = if (targetState.connection == ConnectionStatus.Connected) needsYouThreads else emptyList(),
@@ -2190,7 +2240,7 @@ fun TrefoilApp(
                                                         val threadBrowsers = remember(state.screens, state.selectedThreadId) {
                                                             state.screens.browsersFor(state.selectedThreadId)
                                                         }
-                                                        val hasContextToggle = (canShowContextSidebar && !docked) || canShowContextPopover
+                                                        val hasContextToggle = (canShowContextSidebar && !docked) || canShowContextPopover || phoneContextDrawerEnabled
                                                         val showBrowserMenu = threadBrowsers.isNotEmpty() && "browser" !in visibleActionIds
                                                         val showAgentsMenu = roster != null && "agents" !in visibleActionIds
                                                         val showServersMenu = portsAvailable && "servers" !in visibleActionIds
@@ -2281,7 +2331,11 @@ fun TrefoilApp(
                                                         }
                                                         if (showContextToggleMenu) {
                                                             val inlineMode = canShowContextSidebar && !docked
-                                                            val openNow = if (inlineMode) contextSidebarOpen else contextSidebarPopoverOpen
+                                                            val openNow = when {
+                                                                phoneContextDrawerEnabled -> phoneContextDrawerState.isOpen
+                                                                inlineMode -> contextSidebarOpen
+                                                                else -> contextSidebarPopoverOpen
+                                                            }
                                                             DropdownMenuItem(
                                                                 text = {
                                                                     Text(
@@ -2292,8 +2346,14 @@ fun TrefoilApp(
                                                                 leadingIcon = { Icon(TfIcons.PanelRight, null, Modifier.size(18.dp)) },
                                                                 onClick = {
                                                                     close()
-                                                                    if (inlineMode) contextSidebarOpen = !contextSidebarOpen
-                                                                    else contextSidebarPopoverOpen = !contextSidebarPopoverOpen
+                                                                    when {
+                                                                        phoneContextDrawerEnabled -> uiScope.launch {
+                                                                            if (phoneContextDrawerState.isOpen) phoneContextDrawerState.close(animationsOff)
+                                                                            else phoneContextDrawerState.open(animationsOff)
+                                                                        }
+                                                                        inlineMode -> contextSidebarOpen = !contextSidebarOpen
+                                                                        else -> contextSidebarPopoverOpen = !contextSidebarPopoverOpen
+                                                                    }
                                                                 },
                                                             )
                                                         }
@@ -2479,6 +2539,7 @@ fun TrefoilApp(
                                                     ) {
                                                         ThreadContextSidebarActions(
                                                             onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,
+                                                            onOpenFiles = openCurrentFiles,
                                                             onOpenPullRequest = if (hasPullRequests) openPullRequest else null,
                                                             onOpenServers = if (portsAvailable) openServers else null,
                                                             onOpenAgents = if (roster != null) openAgents else null,
@@ -2535,6 +2596,7 @@ fun TrefoilApp(
                                             ) {
                                                 ThreadContextSidebarActions(
                                                     onOpenChanges = if (hasCheckpoints) ({ openChanges(null) }) else null,
+                                                    onOpenFiles = openCurrentFiles,
                                                     onOpenPullRequest = if (hasPullRequests) openPullRequest else null,
                                                     onOpenServers = if (portsAvailable) openServers else null,
                                                     onOpenAgents = if (roster != null) openAgents else null,

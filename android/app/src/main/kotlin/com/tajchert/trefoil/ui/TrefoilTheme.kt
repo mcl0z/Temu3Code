@@ -333,8 +333,13 @@ val SlateLight = TrefoilLight.copy(
     sheet = Color(0xFFFFFFFF), rail = Color(0xFFE7EAEE),
 )
 
-fun resolveTrefoilColors(palette: AppColorPalette, dark: Boolean): TrefoilColors = when (palette) {
+fun resolveTrefoilColors(
+    palette: AppColorPalette,
+    dark: Boolean,
+    wallpaperSeed: WallpaperMonetSeed? = null,
+): TrefoilColors = when (palette) {
     AppColorPalette.Trefoil -> if (dark) TrefoilDark else TrefoilLight
+    AppColorPalette.WallpaperMonet -> generateWallpaperMonetColors(wallpaperSeed, dark)
     AppColorPalette.Ocean -> if (dark) OceanDark else OceanLight
     AppColorPalette.Violet -> if (dark) VioletDark else VioletLight
     AppColorPalette.Amber -> if (dark) AmberDark else AmberLight
@@ -354,6 +359,7 @@ fun resolveTrefoilColors(palette: AppColorPalette, dark: Boolean): TrefoilColors
 
 fun appColorPaletteLabel(palette: AppColorPalette): String = when (palette) {
     AppColorPalette.Trefoil -> l10n("Mint (Default)", "薄荷绿（默认）")
+    AppColorPalette.WallpaperMonet -> l10n("Wallpaper Monet", "壁纸莫奈")
     AppColorPalette.Ocean -> l10n("Ocean Blue", "深海蓝")
     AppColorPalette.Violet -> l10n("Aurora Violet", "极光紫")
     AppColorPalette.Amber -> l10n("Warm Amber", "琥珀金")
@@ -491,8 +497,9 @@ fun resolveTrefoilColors(
     appearance: ClientAppearanceSettings,
     dark: Boolean,
     hasBackdropImage: Boolean = false,
+    wallpaperSeed: WallpaperMonetSeed? = null,
 ): TrefoilColors = applyBackgroundAppearance(
-    base = resolveTrefoilColors(appearance.colorPalette, dark),
+    base = resolveTrefoilColors(appearance.colorPalette, dark, wallpaperSeed = wallpaperSeed),
     appearance = appearance,
     hasBackdropImage = hasBackdropImage,
 )
@@ -795,7 +802,7 @@ fun TrefoilTheme(
     if (appearance.uiFont == AppUiFont.Custom) {
         rememberPlatformEnsureCustomFontLoaded()
     }
-    if (allowCustomBackdrop && appearance.customBackgroundImageEnabled) {
+    if (allowCustomBackdrop && (appearance.customBackgroundImageEnabled || appearance.colorPalette == AppColorPalette.WallpaperMonet)) {
         rememberPlatformEnsureCustomBackgroundLoaded()
     }
     if (appLanguageOverride != appearance.language) {
@@ -806,10 +813,21 @@ fun TrefoilTheme(
         AppThemeMode.Light -> false
         AppThemeMode.System -> darkTheme
     }
+    val rawBackdrop = if (allowCustomBackdrop) platformCustomBackgroundImage() else null
     val hasBackdropImage = allowCustomBackdrop &&
         appearance.customBackgroundImageEnabled &&
-        platformCustomBackgroundImage() != null
-    val tokens = resolveTrefoilColors(appearance, useDark, hasBackdropImage = hasBackdropImage)
+        rawBackdrop != null
+    val wallpaperSeed = if (appearance.colorPalette == AppColorPalette.WallpaperMonet) {
+        rememberWallpaperMonetSeed(rawBackdrop, appearance.customBackgroundImageRevision)
+    } else {
+        null
+    }
+    val tokens = resolveTrefoilColors(
+        appearance = appearance,
+        dark = useDark,
+        hasBackdropImage = hasBackdropImage,
+        wallpaperSeed = wallpaperSeed,
+    )
     val uiFontFamily = resolveUiFontFamily(appearance.uiFont)
     val codeFontFamily = resolveCodeFontFamily(appearance.codeFont)
     val codeFontSize = appearance.codeFontSizeSp.coerceIn(MIN_CODE_FONT_SIZE_SP, MAX_CODE_FONT_SIZE_SP)

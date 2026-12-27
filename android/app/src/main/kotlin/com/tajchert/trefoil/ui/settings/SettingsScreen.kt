@@ -130,6 +130,7 @@ import com.tajchert.trefoil.ui.appColorPaletteLabel
 import com.tajchert.trefoil.ui.appliesTo
 import com.tajchert.trefoil.ui.currentMachineUpdateCount
 import com.tajchert.trefoil.ui.formatColorHex
+import com.tajchert.trefoil.ui.rememberWallpaperMonetSeed
 import com.tajchert.trefoil.ui.resolveBackgroundBaseColor
 import com.tajchert.trefoil.ui.resolveTrefoilColors
 import com.tajchert.trefoil.ui.rowsFor
@@ -243,7 +244,7 @@ private fun SettingsSection.title(): String = when (this) {
 @Composable
 private fun SettingsSection.subtitle(): String = when (this) {
     SettingsSection.General -> tr("Language, timestamps, notifications & defaults", "语言、时间格式、通知与默认项")
-    SettingsSection.Appearance -> tr("16 color palettes, non-black ground & frosted wallpaper", "16 套主题、非纯黑底色与磨砂玻璃壁纸")
+    SettingsSection.Appearance -> tr("Color palettes, wallpaper Monet & frosted glass", "主题配色、壁纸莫奈取色与磨砂玻璃")
     SettingsSection.Display -> tr("Page zoom (Ctrl +/-), fonts, weight & reading width", "网页级页面缩放、字体粗细与阅读宽度")
     SettingsSection.Templates -> tr("Composer chips, / commands & variables", "输入框胶囊、/ 模板命令与动态变量")
     SettingsSection.Providers -> tr("Runtime status, upgrades, aliases & visibility", "运行状态、升级、别名与模型管理")
@@ -1340,12 +1341,18 @@ private fun ThemeBackdropSettingsSection(
                     )
                 }
             }
+            val customBackdrop = platformCustomBackgroundImage()
+            val monetSeed = rememberWallpaperMonetSeed(customBackdrop, appearance.customBackgroundImageRevision)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AppColorPalette.entries.chunked(2).forEach { rowPalettes ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         rowPalettes.forEach { palette ->
                             val isSelected = appearance.colorPalette == palette
-                            val preview = resolveTrefoilColors(palette, c.isDark)
+                            val preview = resolveTrefoilColors(
+                                palette = palette,
+                                dark = c.isDark,
+                                wallpaperSeed = if (palette == AppColorPalette.WallpaperMonet) monetSeed else null,
+                            )
                             Surface(
                                 onClick = { actions.onUpdateAppearance(appearance.copy(colorPalette = palette)) },
                                 shape = RoundedCornerShape(12.dp),
@@ -1389,6 +1396,48 @@ private fun ThemeBackdropSettingsSection(
                             }
                         }
                         if (rowPalettes.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+                if (appearance.colorPalette == AppColorPalette.WallpaperMonet) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = c.s2,
+                        border = BorderStroke(0.75.dp, c.line),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (monetSeed != null) {
+                                val resolvedMonet = resolveTrefoilColors(AppColorPalette.WallpaperMonet, c.isDark, monetSeed)
+                                Box(
+                                    Modifier.size(14.dp).clip(CircleShape)
+                                        .background(resolvedMonet.accent)
+                                        .border(BorderStroke(1.dp, c.line), CircleShape),
+                                )
+                                Text(
+                                    tr(
+                                        "Extracted Monet accent from your wallpaper (${formatColorHex(resolvedMonet.accent)})",
+                                        "已从当前背景壁纸提取莫奈主色（${formatColorHex(resolvedMonet.accent)}）",
+                                    ),
+                                    style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                    color = c.muted,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                Text(
+                                    tr(
+                                        "Choose a custom wallpaper image below to automatically extract a Monet color palette.",
+                                        "在下方选择自定义背景壁纸后，将自动提取莫奈动态主题色。",
+                                    ),
+                                    style = TrefoilType.meta.copy(fontSize = 12.sp),
+                                    color = c.muted,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
                     }
                 }
             }
