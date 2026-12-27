@@ -14,8 +14,9 @@ import kotlin.math.roundToLong
 @Immutable
 internal sealed interface ConversationEntry {
     val key: String
+    /** [continuesSteer]: a steer sent right after another of the user's steers, which already carries the label. */
     @Immutable
-    data class Message(val message: ConversationMessage, val stacked: Boolean = false) : ConversationEntry {
+    data class Message(val message: ConversationMessage, val stacked: Boolean = false, val continuesSteer: Boolean = false) : ConversationEntry {
         override val key = "message:${message.id}"
     }
     /**
@@ -125,7 +126,13 @@ internal fun conversationTimeline(
         if (item.message != null) {
             flushActivities()
             val previous = (result.lastOrNull() as? ConversationEntry.Message)?.message
-            result += ConversationEntry.Message(item.message, previous?.role == "user" && item.message.role == "user")
+            val stacked = previous?.role == "user" && item.message.role == "user"
+            result += ConversationEntry.Message(
+                item.message,
+                stacked,
+                stacked && !item.message.linkedSender && !previous.linkedSender &&
+                    previous.inputIntent in steerIntents && item.message.inputIntent in steerIntents,
+            )
         } else if (item.activity?.htmlRender != null) {
             flushActivities()
             result += ConversationEntry.HtmlRender(item.activity)
@@ -159,6 +166,18 @@ internal fun conversationTimeline(
     }
     flushActivities()
     return result
+}
+
+/**
+ * T3 `pendingSecrets`: the thread's own unanswered secret cards go after everything else, so new replies do not push them
+ * out of view. Answered, inherited and subagents' cards keep their place.
+ */
+internal fun pendingSecretsLast(entries: List<ConversationEntry>, threadId: String?): List<ConversationEntry> {
+    val (pending, rest) = entries.partition { entry ->
+        val request = (entry as? ConversationEntry.Activities)?.activities?.singleOrNull()?.secretRequest
+        request != null && request.threadId == threadId && request.actionable
+    }
+    return if (pending.isEmpty()) entries else rest + pending
 }
 
 /**
@@ -236,9 +255,19 @@ internal fun foldConversationTimeline(
     activeRunId: String? = null,
     runs: List<ConversationRun> = emptyList(),
     subagents: List<Subagent> = emptyList(),
+    hasMoreHistory: Boolean = false,
 ): List<ConversationEntry> {
     val activeSubagentIds = subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
     val runById = runs.associateBy { it.id }
+    // T3 `cutOffRun`: history that starts inside a finished run is timed from the run's start, not the first loaded row.
+    // Its prompt or a wake's notification is the start itself.
+    val cutOff = entries.firstOrNull()?.takeIf { first ->
+        hasMoreHistory && !(first is ConversationEntry.Activities && first.activities.first().kind == "notification")
+    }?.let { first ->
+        runById[first.runId]?.takeIf { run ->
+            run.completedAt != null && !(first is ConversationEntry.Message && first.message.role == "user" && first.message.id == run.userMessageId)
+        }
+    }
     val entriesByRun = entries.filter { it.runId != null }.groupBy { it.runId!! }
     val finalByRun = HashMap<String, ConversationEntry.Message>()
     val terminalIndex = HashMap<String, Int>()
@@ -263,7 +292,7 @@ internal fun foldConversationTimeline(
             // provider error failed the response.
             (if (run != null) run.status in successStatuses && run.completedAt != null
              else work.isNotEmpty() && work.all { it.status in successStatuses || it.status in failedToolStatuses } &&
-                work.none { it.kind == "error" && it.parentItemId == null })
+                work.none { it.severeFailure && it.parentItemId == null })
     }.keys
     fun ConversationEntry.Activities.containsActiveSubagent(): Boolean =
         isSubagentGroup && activities.any { it.isRunning || (it.subagentId != null && it.subagentId in activeSubagentIds) }
@@ -293,7 +322,7 @@ internal fun foldConversationTimeline(
     }.maxOrNull()
     fun workLabel(start: Instant?, end: Instant?): String =
         if (start != null && end != null) {
-            val dur = workDuration(Duration.between(start, end).toMillis().coerceAtLeast(0))
+            val dur = wholeSecondsDuration(Duration.between(start, end).toMillis())
             l10n("Worked for $dur", "已处理 $dur")
         } else {
             l10n("Worked", "已处理")
@@ -355,7 +384,8 @@ internal fun foldConversationTimeline(
             if (start != null && end != null) return workLabel(start, end)
         }
         val group = groupEntries[runId].orEmpty()
-        val start = startBoundary[runId] ?: group.firstOrNull()?.let(::entryStart)
+        val start = cutOff?.takeIf { it.id == runId }?.let { timelineInstant(it.startedAt) }
+            ?: startBoundary[runId] ?: group.firstOrNull()?.let(::entryStart)
         val end = listOfNotNull(finalByRun[runId]?.let(::entryEnd), group.lastOrNull()?.let(::entryEnd)).maxOrNull()
         return workLabel(start, end)
     }
@@ -422,7 +452,75 @@ internal fun foldConversationTimeline(
     }
 }
 
-private val liveRunStatuses = setOf("preparing", "starting", "running", "waiting")
+/** What the label on a user message says about its delivery (T3 `resolveUserMessageDelivery`). */
+internal enum class UserDelivery(
+    private val labelEn: String,
+    private val labelZh: String,
+    private val descriptionEn: String,
+    private val descriptionZh: String,
+    val problem: Boolean = false,
+    val steer: Boolean = true,
+) {
+    Sent(
+        labelEn = "Steer",
+        labelZh = "转向引导",
+        descriptionEn = "Steered the active turn",
+        descriptionZh = "已引导当前轮次",
+    ),
+    Promoted(
+        labelEn = "Steer",
+        labelZh = "转向引导",
+        descriptionEn = "Originally queued, then promoted to steer the active turn",
+        descriptionZh = "原排队消息，已提升为引导当前轮次",
+    ),
+    Unread(
+        labelEn = "Steer · waiting to be read",
+        labelZh = "转向引导 · 等待读取",
+        descriptionEn = "Steer waiting for the agent to read it after the running command finishes",
+        descriptionZh = "转向引导正等待代理在当前命令结束后读取",
+    ),
+    Cancelled(
+        labelEn = "Cancelled",
+        labelZh = "已取消",
+        descriptionEn = "Stopped before the agent confirmed reading this. It may not have been delivered.",
+        descriptionZh = "在代理确认读取前已停止，可能未送达。",
+        problem = true,
+    ),
+    NotSent(
+        labelEn = "Not sent",
+        labelZh = "未发送",
+        descriptionEn = "Not sent",
+        descriptionZh = "未发送",
+        problem = true,
+        steer = false,
+    ),
+    SteerNotSent(
+        labelEn = "Not sent",
+        labelZh = "未发送",
+        descriptionEn = "Not sent",
+        descriptionZh = "未发送",
+        problem = true,
+    );
+
+    val label: String get() = l10n(labelEn, labelZh)
+    val description: String get() = l10n(descriptionEn, descriptionZh)
+}
+
+internal fun userMessageDelivery(intent: String?, status: String?, continuesSteer: Boolean): UserDelivery? {
+    val steer = intent in steerIntents
+    return when {
+        // A queued message whose turn could not start is failed.
+        status == "failed" -> if (steer) UserDelivery.SteerNotSent else UserDelivery.NotSent
+        !steer -> null
+        status == "cancelled" -> UserDelivery.Cancelled
+        continuesSteer -> null
+        status == "pending" -> UserDelivery.Unread
+        intent == "promoted_queued_to_steer" -> UserDelivery.Promoted
+        else -> UserDelivery.Sent
+    }
+}
+
+internal val liveRunStatuses = setOf("preparing", "starting", "running", "waiting")
 internal val steerIntents = setOf("steer", "promoted_queued_to_steer")
 
 /** T3 `latestUnheldRun` skips a run that a steer cancelled before it started. */
@@ -433,6 +531,12 @@ private fun outlivedBeforeStart(run: ConversationRun, runs: List<ConversationRun
         (earlier.ordinal ?: 0) < (run.ordinal ?: 0) && earlier.status != "queued" &&
             (timelineInstant(earlier.completedAt)?.let { it >= cancelledAt } ?: true)
     }
+}
+
+/** T3 `formatWholeSecondsDuration`: turn timers floor to whole seconds, like the live "Working for" header. */
+internal fun wholeSecondsDuration(milliseconds: Long): String {
+    val seconds = milliseconds.coerceAtLeast(0) / 1000
+    return if (seconds < 60) "${seconds}s" else workDuration(seconds * 1000)
 }
 
 /** T3 shared/orchestrationTiming `formatDuration`, including its rounding at unit boundaries ("1m 0s"). */

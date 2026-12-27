@@ -28,6 +28,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -373,6 +374,7 @@ internal fun MessageRow(
     deferArtifacts: Boolean = false,
     overrideArtifactFiles: List<RemoteFileReference>? = null,
     freshAssistantEntrance: Boolean = false,
+    continuesSteer: Boolean = false,
 ) {
     val c = Tf.colors
     val user = message.role == "user"
@@ -435,6 +437,8 @@ internal fun MessageRow(
             defer = deferArtifacts,
             overrideFiles = overrideArtifactFiles,
         )
+        val delivery = if (user) userMessageDelivery(message.inputIntent, message.itemStatus, continuesSteer) else null
+        delivery?.let { DeliveryBadge(it) }
         val seenStreaming = remember(message.id) { booleanArrayOf(message.streaming) }
         if (message.streaming) {
             seenStreaming[0] = true
@@ -492,6 +496,26 @@ internal fun MessageRow(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DeliveryBadge(delivery: UserDelivery) {
+    val c = Tf.colors
+    val style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    Row(
+        Modifier
+            .padding(top = 6.dp, end = 4.dp)
+            .clearAndSetSemantics { contentDescription = delivery.description },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (!delivery.problem) {
+            Text(delivery.label, style = style, color = c.muted)
+        } else {
+            if (delivery.steer) Text(tr("Steer ·", "转向引导 ·"), style = style, color = c.muted)
+            Text(delivery.label, style = style, color = c.red)
         }
     }
 }
@@ -1691,10 +1715,11 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
     val warning = activity.isWarningNotice
     val running = live && activity.isRunning
     val stale = !live && activity.isRunning
+    val streams = activity.kind == "command_execution" && activity.isRunning && LocalCommandOutputConversation.current != null
     val activeThreadId = LocalActiveThreadId.current ?: activity.sourceThreadId
     val canStreamCommand = running && activity.kind == "command_execution" &&
         LocalConversationExtras.current.observeCommandOutput != null && activeThreadId != null
-    val hasDetail = !notice && (activity.hasExpandableDetail() || canStreamCommand)
+    val hasDetail = !notice && (streams || canStreamCommand || activity.hasExpandableDetail())
     var expanded by rememberSaveable(activity.id) { mutableStateOf(initiallyExpanded) }
     val presentation = remember(activity, running, single, isChineseLocale()) {
         resolveWorkEntryPresentation(activity, running, single)
@@ -1824,20 +1849,173 @@ internal fun ToolActivity.hasExpandableDetail(): Boolean {
         !oldStr.isNullOrBlank() ||
         !newStr.isNullOrBlank() ||
         !searchResults.isNullOrBlank() ||
-        !failure.isNullOrBlank() ||
+        !failureText.isNullOrBlank() ||
         images.isNotEmpty() ||
         (detail.isNotBlank() && !((kind == "checkpoint" || title.equals("checkpoint", true)) && detail.trim().equals("completed", true))) ||
-        outputOmitted || detailsOmitted || detailTruncated || outputExpired || (exitCode != null && exitCode != 0)
+        outputOmitted || detailsOmitted || detailTruncated || outputExpired || outputTruncated || (exitCode != null && exitCode != 0)
 }
 
 @Composable
 private fun WorkEntryDetail(activity: ToolActivity, live: Boolean = false, canLoadActivity: Boolean, onLoadActivity: (String) -> Unit) {
-    ToolActivityDetailCard(
-        activity = activity,
-        live = live,
-        canLoadActivity = canLoadActivity,
-        onLoadActivity = onLoadActivity,
-    )
+    val useLegacyCommandStream = activity.kind == "command_execution" &&
+        live &&
+        activity.isRunning &&
+        LocalCommandOutputStream.current == null &&
+        LocalCommandOutputConversation.current == null &&
+        LocalConversationExtras.current.observeCommandOutput != null
+    when {
+        activity.kind == "command_execution" && !useLegacyCommandStream ->
+            CommandWorkEntryDetail(activity, canLoadActivity = canLoadActivity, onLoadActivity = onLoadActivity)
+        activity.providerRetry != null ->
+            ProviderRetryDetail(activity)
+        else ->
+            ToolActivityDetailCard(
+                activity = activity,
+                live = live,
+                canLoadActivity = canLoadActivity,
+                onLoadActivity = onLoadActivity,
+            )
+    }
+}
+
+@Composable
+private fun CommandWorkEntryDetail(
+    activity: ToolActivity,
+    canLoadActivity: Boolean,
+    onLoadActivity: (String) -> Unit,
+) {
+    val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
+    val live = activity.shownLiveOutput(rememberLiveCommandOutput(activity).value)
+    val output = if (live != null) live.text.takeIf { it.isNotBlank() } else activity.output
+    val scroll = rememberScrollState()
+    FollowScrollEnd(scroll, enabled = live != null)
+    val structured = listOfNotNull(
+        activity.input,
+        output,
+        activity.diffStr,
+        activity.oldStr,
+        activity.newStr,
+        activity.searchResults,
+        activity.failureText,
+    ).filter { it.isNotBlank() }
+    val fallback = activity.detail.takeIf { it.isNotBlank() && structured.isEmpty() }
+    val copyText = (structured + listOfNotNull(fallback)).distinct().joinToString("\n\n")
+    val code = TrefoilType.code.copy(fontSize = 12.sp, lineHeight = 17.sp)
+    val inNestedBranch = LocalBranchDepth.current > 0
+    Column(Modifier.fillMaxWidth().padding(start = if (inNestedBranch) 0.dp else 24.dp, bottom = 6.dp)) {
+        Row(verticalAlignment = Alignment.Top) {
+            Column(
+                Modifier.weight(1f).heightIn(max = 240.dp).verticalScroll(scroll).padding(top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                activity.fileName?.takeIf { it.isNotBlank() }?.let {
+                    SelectionContainer { Text(it, style = TrefoilType.mono, color = c.muted) }
+                }
+                SelectionContainer {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        activity.input?.takeIf { it.isNotBlank() }?.let { Text("$ $it", style = code) }
+                        if (live?.tailCut == true) {
+                            Text(tr("Earlier output not shown", "更早输出未显示"), style = MaterialTheme.typography.bodySmall, color = c.muted)
+                        }
+                        val details = listOfNotNull(
+                            output,
+                            activity.diffStr,
+                            activity.oldStr?.takeIf { activity.diffStr == null }?.let { "${tr("Before", "修改前")}\n$it" },
+                            activity.newStr?.takeIf { activity.diffStr == null }?.let { "${tr("After", "修改后")}\n$it" },
+                            activity.searchResults,
+                            fallback,
+                        ).distinct()
+                        details.forEach { Text(it, style = code, color = c.muted) }
+                        activity.failureText?.takeIf { it.isNotBlank() && it !in details }?.let {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (activity.providerRetry != null && !activity.severeFailure) c.muted else c.red,
+                            )
+                        }
+                        activity.exitCode?.takeIf { it != 0 }?.let { Text("exit $it", style = code, color = c.red) }
+                    }
+                }
+            }
+            if (copyText.isNotBlank()) {
+                TfIconButton(
+                    Icons.Default.ContentCopy,
+                    tr("Copy activity", "复制活动"),
+                    { clipboard.setText(AnnotatedString(copyText)) },
+                    Modifier.size(32.dp),
+                    iconSize = 14.dp,
+                    tint = c.muted,
+                )
+            }
+        }
+        if (live?.outputTruncated ?: activity.outputTruncated) {
+            CommandOutputNotice(if (live != null) live.savedOutputPath else activity.savedOutputPath)
+        }
+        // A shortened body can outlive the full one, so say which of the two is gone.
+        val shortened = listOf(output, activity.diffStr, activity.newStr, activity.searchResults).any { !it.isNullOrBlank() }
+        if (activity.outputExpired) {
+            Text(
+                if (shortened) tr("Full output is no longer available.", "完整输出已过期，无法再加载。")
+                else tr("Output is no longer available.", "输出已过期，无法再加载。"),
+                style = MaterialTheme.typography.bodySmall,
+                color = c.muted,
+            )
+        }
+        // Live output stands in for the stored one, unless the command ended and only its tail (or no last frame) got here.
+        else if (live != null && (activity.isRunning || !live.running && !live.tailCut)) Unit
+        else if (activity.outputOmitted || activity.detailsOmitted || activity.detailTruncated) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    when {
+                        activity.detailsOmitted -> tr("File details are not included in this snapshot.", "此快照未包含完整文件详情。")
+                        activity.detailTruncated -> tr("Full text is not included in this snapshot.", "此快照未包含完整内容。")
+                        else -> tr("Output is not included in this snapshot.", "此快照未包含完整输出。")
+                    },
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.muted,
+                )
+                TextButton(onClick = { onLoadActivity(activity.id) }, enabled = canLoadActivity) {
+                    Text(
+                        when {
+                            activity.detailsOmitted -> tr("Load details", "加载详情")
+                            activity.detailTruncated -> tr("Load full text", "加载全文")
+                            else -> tr("Load output", "加载输出")
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProviderRetryDetail(activity: ToolActivity) {
+    val c = Tf.colors
+    val clipboard = LocalClipboardManager.current
+    val text = activity.failureText?.takeIf { it.isNotBlank() } ?: activity.detail.takeIf { it.isNotBlank() } ?: return
+    val inNestedBranch = LocalBranchDepth.current > 0
+    Row(
+        Modifier.fillMaxWidth().padding(start = if (inNestedBranch) 0.dp else 24.dp, top = 4.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        SelectionContainer(Modifier.weight(1f)) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (!activity.severeFailure) c.muted else c.red,
+            )
+        }
+        TfIconButton(
+            Icons.Default.ContentCopy,
+            tr("Copy activity", "复制活动"),
+            { clipboard.setText(AnnotatedString(text)) },
+            Modifier.size(32.dp),
+            iconSize = 14.dp,
+            tint = c.muted,
+        )
+    }
 }
 
 /** Added/removed line counts from a unified diff, or null when there is no valid diff to count. */
@@ -2054,7 +2232,12 @@ private fun PendingAnswerRequestCard(
             // The request the composer answers sends from the composer's Next/Answer; the card keeps Submit only for the others.
             if (quickReply == null && !answering) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TfButton(tr("Submit answers", "提交回答"), onSubmit, enabled && draft.canSubmit(request), primary = true)
+                    TfButton(
+                        if (request.questions.size == 1) tr("Submit answer", "提交回答") else tr("Submit answers", "提交回答"),
+                        onSubmit,
+                        enabled && draft.canSubmit(request),
+                        primary = true,
+                    )
                 }
             }
         }

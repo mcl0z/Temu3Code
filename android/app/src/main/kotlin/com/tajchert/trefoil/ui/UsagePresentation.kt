@@ -130,6 +130,7 @@ internal fun usageAccessBlockedNote(state: ClientState, usage: UsageUiState): St
 internal fun usageProviderLabel(driver: String): String = when (driver) {
     "cursor" -> "Grok Build"
     "grok" -> l10n("Grok Build (legacy ACP)", "Grok Build（旧版 ACP）")
+    "githubCopilot" -> "GitHub Copilot"
     else -> driver.replaceFirstChar { it.titlecase(Locale.ROOT) }
 }
 
@@ -161,7 +162,8 @@ internal fun usageFreshness(limits: List<ProviderUsageLimits>, now: Long): Usage
     )
 }
 
-internal fun usageLimitReached(window: UsageLimitWindow): Boolean = window.remainingPercent == 0
+/** T3 `exhaustedUsageWindow`: a used-up window that allows overage does not block. */
+internal fun usageLimitReached(window: UsageLimitWindow): Boolean = window.remainingPercent == 0 && !window.overageAllowed
 
 internal fun usageRemainingLabel(window: UsageLimitWindow): String =
     if (usageLimitReached(window)) l10n("Limit reached", "已达额度上限") else l10n("${window.remainingPercent}% left", "剩余 ${window.remainingPercent}%")

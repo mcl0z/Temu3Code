@@ -82,7 +82,7 @@ internal data class ShellActions(
 /** Live states (Online … Failed) describe the active connection; the rest come from background probes. */
 internal enum class MachineStatus(val label: String) {
     Online("Connected"), Connecting("Connecting"), Offline("Offline"), Failed("Connection error"),
-    Reachable("Online"), Checking("Checking"), Unreachable("Unreachable"), AuthFailed("Sign-in rejected"),
+    Reachable("Online"), Checking("Checking"), Unreachable("Unreachable"), ServerError("Returned an error"), AuthFailed("Sign-in rejected"),
     NeedsAttention("Needs attention"), Unknown("Not checked");
     /** Amber spinner instead of a dot while work is in flight. */
     val inProgress: Boolean get() = this == Connecting || this == Checking
@@ -95,6 +95,7 @@ internal enum class MachineStatus(val label: String) {
         Reachable -> l10n("Online", "在线")
         Checking -> l10n("Checking", "检查中")
         Unreachable -> l10n("Unreachable", "不可达")
+        ServerError -> l10n("Returned an error", "返回错误")
         AuthFailed -> l10n("Sign-in rejected", "登录被拒绝")
         NeedsAttention -> l10n("Needs attention", "需要注意")
         Unknown -> l10n("Not checked", "未检查")
@@ -121,6 +122,7 @@ internal fun MachineProbe.status(): MachineStatus = when (this) {
     MachineProbe.Checking -> MachineStatus.Checking
     MachineProbe.Online -> MachineStatus.Reachable
     MachineProbe.Unreachable -> MachineStatus.Unreachable
+    MachineProbe.ServerError -> MachineStatus.ServerError
     MachineProbe.AuthFailed -> MachineStatus.AuthFailed
     MachineProbe.NeedsAttention -> MachineStatus.NeedsAttention
 }
@@ -136,7 +138,7 @@ internal fun machineStatus(environment: SavedEnvironment, state: ClientState, pr
 internal fun MachineStatus.color(c: TrefoilColors): Color = when (this) {
     MachineStatus.Online, MachineStatus.Reachable -> c.green
     MachineStatus.Connecting, MachineStatus.Checking -> c.amber
-    MachineStatus.Failed, MachineStatus.Unreachable, MachineStatus.AuthFailed, MachineStatus.NeedsAttention -> c.red
+    MachineStatus.Failed, MachineStatus.Unreachable, MachineStatus.ServerError, MachineStatus.AuthFailed, MachineStatus.NeedsAttention -> c.red
     MachineStatus.Offline, MachineStatus.Unknown -> c.muted
 }
 

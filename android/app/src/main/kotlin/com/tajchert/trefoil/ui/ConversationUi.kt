@@ -127,6 +127,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
@@ -290,6 +291,8 @@ internal fun Conversation(
     onLoadActivity: (String) -> Unit = {}, fileDownloadUi: FileDownloadUi = FileDownloadUi(),
     /** Server-side paging of older messages above the loaded rows; the row stays hidden unless the server has more. */
     history: ThreadHistoryState = ThreadHistoryState(), onLoadEarlierHistory: () -> Unit = {},
+    /** Opens the selected thread again after the server could not read it ([ClientState.threadError]). */
+    onRetryThread: (() -> Unit)? = null,
     draft: ThreadDraft? = null, onSetRuntimeMode: (RuntimeMode) -> Unit = {}, onSetModel: (ModelOption) -> Unit = {}, onSetModelOption: (String, Any) -> Unit = { _, _ -> },
     onSetModelFavorite: (ModelKey, Boolean) -> Unit = { _, _ -> }, sendFailed: Flow<Unit> = emptyFlow(),
     /** Back affordance for the conversation header; null on wide layouts where the list stays visible. */
@@ -400,7 +403,8 @@ internal fun Conversation(
     val steadyWrite = rememberSteadyCanWrite(base)
     // A thread moving, or moved, to another machine takes no messages here (T3 `threadHandoffClosesComposer`).
     val selectedHandoff = if (readOnly || draft != null) null else rawState.selectedHandoff
-    val writable = if (readOnly) false else if (draft != null) base.canLaunchThreads else steadyWrite && !selectedHandoff.closesComposer
+    val threadError = rawState.threadError.takeIf { draft == null }
+    val writable = if (readOnly || threadError != null) false else if (draft != null) base.canLaunchThreads else steadyWrite && !selectedHandoff.closesComposer
     val state = if (writable == base.canWrite) base else base.copy(canWrite = writable)
     if (state.selectedThreadId == null && draft == null) {
         Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
@@ -811,6 +815,7 @@ internal fun Conversation(
     }
     val providerSubagent = thread != null && thread.isProviderNativeSubagentThread()
     val isChinese = tr("0", "1") == "1"
+    val hasMoreHistory = history.hasMore && history.threadId == state.selectedThreadId
     PrewarmTimelineDuringSlideEffect(
         deferSlideTimeline = deferSlideTimeline,
         foldMemo = foldMemo,
@@ -824,8 +829,9 @@ internal fun Conversation(
         effectiveAgents = effectiveAgents,
         groupUngroupedActivities = providerSubagent,
         isChinese = isChinese,
+        hasMoreHistory = hasMoreHistory,
     )
-    val entries = remember(deferSlideTimeline, state.selectedThreadId, state.messages, state.activities, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent, draft != null, isChinese) {
+    val folded = remember(deferSlideTimeline, state.selectedThreadId, state.messages, state.activities, timelineActivities, state.activeRunId, state.runs, effectiveAgents, providerSubagent, draft != null, isChinese, hasMoreHistory) {
         if (deferSlideTimeline) {
             foldSlidePreviewTimeline(
                 foldMemo = foldMemo,
@@ -838,11 +844,13 @@ internal fun Conversation(
                 groupUngroupedActivities = providerSubagent,
                 suppressTodoLists = draft == null,
                 isChinese = isChinese,
+                hasMoreHistory = hasMoreHistory,
             )
         } else {
-            foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, groupUngroupedActivities = providerSubagent, isChinese = isChinese)
+            foldConversationWithMemo(foldMemo, state.selectedThreadId, state.messages, timelineActivities, state.activeRunId, state.runs, effectiveAgents, groupUngroupedActivities = providerSubagent, isChinese = isChinese, hasMoreHistory = hasMoreHistory)
         }
     }
+    val entries = remember(folded, state.selectedThreadId) { pendingSecretsLast(folded, state.selectedThreadId) }
     val entranceSnapshot = remember(deferSlideTimeline, entranceTracker, entries) {
         if (deferSlideTimeline) EmptyOptimisticHandoffResult else entranceTracker.prepare(entries)
     }
@@ -1118,14 +1126,15 @@ internal fun Conversation(
     )
     // Once per timeline change instead of a scan of every row for each composed message row,
     // with an O(1) streaming-tail fast path when only the trailing streaming assistant message text grew.
+    val runlessWorkActive = state.activeRunId == null && thread?.activityRunStatus in liveRunStatuses
     val metadataIdsMemo = remember(currentEnvId, composerKey) { MessageMetadataIdsMemo() }
-    val metadataIds = remember(deferSlideTimeline, metadataIdsMemo, entries, state.messages, state.activeRunId) {
+    val metadataIds = remember(deferSlideTimeline, metadataIdsMemo, folded, state.messages, state.activeRunId, runlessWorkActive) {
         val msgScope = if (deferSlideTimeline && state.messages.size > 16) {
             state.messages.subList(state.messages.size - 16, state.messages.size)
         } else {
             state.messages
         }
-        metadataIdsMemo.resolve(entries, msgScope, state.activeRunId)
+        metadataIdsMemo.resolve(folded, msgScope, state.activeRunId, runlessWorkActive)
     }
     /** Reveals [TURN_WINDOW_PAGE] more turns and keeps the entry the reader was looking at in place (prepend anchoring). */
     fun loadEarlier() {
@@ -1411,6 +1420,7 @@ internal fun Conversation(
     val headerContextModelLabel: String? = remember(state.selectedModel, state.models) {
         state.selectedModel?.let { sel -> catalogModel(sel, state.models)?.label ?: sel.label.ifBlank { sel.model } }
     }
+    val commandOutputs = if (draft == null) state.commandOutputConversation() else null
     ConversationViewportContainer(
         isWatchMode = isWatchMode,
         chatWidth = chatWidth,
@@ -1435,6 +1445,7 @@ internal fun Conversation(
             LocalSharedWorkingSpinnerAngle provides sharedAnimations.spinnerAngle,
             LocalSharedLiveStatusShimmerProgress provides sharedAnimations.shimmerProgress,
             LocalSharedWorkingPulse provides sharedAnimations.workingPulse,
+            LocalCommandOutputConversation provides commandOutputs,
         ) {
             ConversationRewindHost(
                 message = rewindMessage,
@@ -1579,6 +1590,9 @@ internal fun Conversation(
                             onExpandLocalWindow = onLoadEarlier,
                             onLoadEarlierHistory = latestLoadHistory,
                         )
+                        if (threadError != null && entries.isNotEmpty()) {
+                            ThreadRetryBanner(threadError, "thread-error", { onRetryThread?.invoke() })
+                        }
                     }
                 }),
                 timeline = { frameModifier ->
@@ -1611,7 +1625,7 @@ internal fun Conversation(
                         } ?: Modifier.fillMaxSize().nestedScroll(userScrollFollowConnection)
                         autoHideConnection?.let { withKeyboardDismiss.nestedScroll(it) } ?: withKeyboardDismiss
                     }
-                    val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 60.dp else 72.dp)
+                    val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 60.dp else 72.dp) + (if (threadError != null && entries.isNotEmpty()) 48.dp else 0.dp)
                     val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 64.dp else 56.dp) else 18.dp
                     val unifiedLiveStatus = remember(
                         compactionUi.isCompacting,
@@ -1770,7 +1784,17 @@ internal fun Conversation(
                             }
                         }
                     } else LazyColumn(listModifier, state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad, bottom = listBottomPad)) {
-                        if (conversationSyncingNow && entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") {
+                        if (isWatchMode && threadError != null && entries.isNotEmpty()) item(key = "thread-error-banner", contentType = "thread-error-banner") {
+                            ThreadRetryBanner(threadError, "thread-error", { onRetryThread?.invoke() })
+                        }
+                        if (threadError != null && entries.isEmpty()) item(key = "thread-error-empty", contentType = "thread-error-empty") {
+                            Column(Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("thread-error"), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(tr("Couldn't load this conversation", "无法加载此对话"), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                                Text(threadError, Modifier.padding(top = 6.dp, bottom = 14.dp), style = TrefoilType.preview, color = c.muted, textAlign = TextAlign.Center)
+                                OutlinedButton(onClick = { onRetryThread?.invoke() }) { Text(tr("Retry", "重试")) }
+                            }
+                        }
+                        if (threadError == null && conversationSyncingNow && entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") {
                             if (isWatchMode) {
                                 LinearProgressIndicator(
                                     Modifier.fillMaxWidth().padding(bottom = 8.dp).height(3.dp),
@@ -1786,7 +1810,7 @@ internal fun Conversation(
                                 )
                             }
                         }
-                        if (conversationSyncingNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "syncing-empty-state", contentType = "syncing-empty-state") {
+                        if (threadError == null && conversationSyncingNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "syncing-empty-state", contentType = "syncing-empty-state") {
                             Column(
                                 Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-syncing-empty"),
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1810,7 +1834,7 @@ internal fun Conversation(
                                 )
                             }
                         }
-                        if (offlineEmptyNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "offline-empty-state", contentType = "offline-empty-state") {
+                        if (threadError == null && offlineEmptyNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "offline-empty-state", contentType = "offline-empty-state") {
                             Column(
                                 Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-offline-empty"),
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1829,7 +1853,7 @@ internal fun Conversation(
                                 )
                             }
                         }
-                        if (!conversationSyncingNow && !offlineEmptyNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
+                        if (threadError == null && !conversationSyncingNow && !offlineEmptyNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
                             Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 TrefoilMark(Modifier.size(40.dp))
                                 Text(
@@ -1890,6 +1914,7 @@ internal fun Conversation(
                                     overrideArtifactFiles = aggregatedFiles,
                                     isMovedDivider = isMoved,
                                     movedMachineName = movedMachineName,
+                                    continuesSteer = entry.continuesSteer,
                                 )
                             } else {
                                 TimelineEntryItem(
@@ -1994,6 +2019,7 @@ internal fun Conversation(
                                         overrideArtifactFiles = aggregatedFiles,
                                         isMovedDivider = isMoved,
                                         movedMachineName = movedMachineName,
+                                        continuesSteer = entry.continuesSteer,
                                     )
                                 } else {
                                     TimelineEntryItem(
@@ -3610,7 +3636,8 @@ internal fun ConversationComposer(
             onRemove = { openCitation = null; onFullText(removeCitation(fullText, citation)) })
     }
     ReadingDock(phoneHorizontal = 12.dp, top = 0.dp, bottom = if (compactHeight) 8.dp else 16.dp) {
-        if (!state.canWrite) {
+        // A thread the server could not read says why above the rows; reconnecting is not what it needs.
+        if (!state.canWrite && state.threadError == null) {
             val composerSyncing = conversationSyncing(state, isDraft = draft != null) ||
                 state.connection == ConnectionStatus.Connecting ||
                 state.connection == ConnectionStatus.Reconnecting
@@ -5197,9 +5224,10 @@ private fun foldConversationWithMemo(
     subagents: List<Subagent>,
     groupUngroupedActivities: Boolean = false,
     isChinese: Boolean = isChineseLocale(),
+    hasMoreHistory: Boolean = false,
 ): List<ConversationEntry> =
-    foldMemo?.fold(threadId, messages, activities, activeRunId, runs, subagents, groupUngroupedActivities, isChinese = isChinese)
-        ?: foldConversationTimeline(conversationTimeline(messages, activities, groupUngroupedActivities), activeRunId, runs, subagents)
+    foldMemo?.fold(threadId, messages, activities, activeRunId, runs, subagents, groupUngroupedActivities, isChinese = isChinese, hasMoreHistory = hasMoreHistory)
+        ?: foldConversationTimeline(conversationTimeline(messages, activities, groupUngroupedActivities), activeRunId, runs, subagents, hasMoreHistory)
 
 private fun resolveConversationBackgroundWork(
     draft: ThreadDraft?,
@@ -5425,6 +5453,7 @@ private fun TimelineMessageEntryItem(
     overrideArtifactFiles: List<RemoteFileReference>?,
     isMovedDivider: Boolean,
     movedMachineName: String?,
+    continuesSteer: Boolean = false,
 ) {
     val spacingModifier = if (topSpacing > 0.dp) Modifier.padding(top = topSpacing) else Modifier
     Box(spacingModifier) {
@@ -5447,6 +5476,7 @@ private fun TimelineMessageEntryItem(
                     deferArtifacts = deferArtifacts,
                     overrideArtifactFiles = overrideArtifactFiles,
                     freshAssistantEntrance = entranceStyle == MessageEntranceStyle.AssistantReply,
+                    continuesSteer = continuesSteer,
                 )
             }
         }
@@ -5638,6 +5668,7 @@ private fun ExpandComposerPillSlot(
  */
 internal fun conversationSyncing(state: ClientState, isDraft: Boolean): Boolean {
     if (isDraft || state.selectedThreadId == null) return false
+    if (state.threadError != null) return false
     if (state.busy) return true
     if (state.connection == ConnectionStatus.Connecting || state.connection == ConnectionStatus.Reconnecting) return true
     if (state.connection == ConnectionStatus.Connected) {
@@ -6684,7 +6715,7 @@ private fun AnswerComposerBar(
         if (sideNotice != null) {
             Text(sideNotice, Modifier.padding(start = 6.dp, bottom = 6.dp).testTag("side-chat-notice"), style = noticeStyle.copy(color = c.red))
         }
-        if (!state.canWrite) {
+        if (!state.canWrite && state.threadError == null) {
             val composerSyncing = conversationSyncing(state, isDraft = false) ||
                 state.connection == ConnectionStatus.Connecting ||
                 state.connection == ConnectionStatus.Reconnecting
@@ -7391,16 +7422,18 @@ private class MessageMetadataIdsMemo {
     private var lastEntries: List<ConversationEntry>? = null
     private var lastMessages: List<ConversationMessage>? = null
     private var lastActiveRunId: String? = null
+    private var lastRunlessWorkActive: Boolean = false
     private var cached: Set<String> = emptySet()
 
     fun resolve(
         entries: List<ConversationEntry>,
         messages: List<ConversationMessage>,
         activeRunId: String?,
+        runlessWorkActive: Boolean = false,
     ): Set<String> {
         val prevEntries = lastEntries
         val prevMessages = lastMessages
-        if (prevEntries != null && prevMessages != null && activeRunId == lastActiveRunId) {
+        if (prevEntries != null && prevMessages != null && activeRunId == lastActiveRunId && runlessWorkActive == lastRunlessWorkActive) {
             val entriesTailOnly = prevEntries === entries || isStreamingAssistantEntryTailOnlyChange(prevEntries, entries)
             val messagesTailOnly = prevMessages === messages || isStreamingAssistantTailTextOnlyChange(prevMessages, messages)
             if (entriesTailOnly && messagesTailOnly) {
@@ -7409,10 +7442,11 @@ private class MessageMetadataIdsMemo {
                 return cached
             }
         }
-        val next = setMemo.stabilize(messageMetadataIds(entries, messages, activeRunId))
+        val next = setMemo.stabilize(messageMetadataIds(entries, messages, activeRunId, runlessWorkActive))
         lastEntries = entries
         lastMessages = messages
         lastActiveRunId = activeRunId
+        lastRunlessWorkActive = runlessWorkActive
         cached = next
         return next
     }
@@ -7600,6 +7634,7 @@ private fun PrewarmTimelineDuringSlideEffect(
     effectiveAgents: List<Subagent>,
     groupUngroupedActivities: Boolean,
     isChinese: Boolean,
+    hasMoreHistory: Boolean = false,
 ) {
     if (!deferSlideTimeline || foldMemo == null || threadId == null || (messages.isEmpty() && activities.isEmpty())) return
     LaunchedEffect(
@@ -7614,6 +7649,7 @@ private fun PrewarmTimelineDuringSlideEffect(
         effectiveAgents,
         groupUngroupedActivities,
         isChinese,
+        hasMoreHistory,
     ) {
         withContext(Dispatchers.Default) {
             val timelineActivities = if (isDraft) {
@@ -7632,6 +7668,7 @@ private fun PrewarmTimelineDuringSlideEffect(
                 subagents = effectiveAgents,
                 groupUngroupedActivities = groupUngroupedActivities,
                 isChinese = isChinese,
+                hasMoreHistory = hasMoreHistory,
             )
         }
     }

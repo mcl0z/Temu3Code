@@ -1312,4 +1312,62 @@ class ConversationUiTest {
         assertTrue(exported.content.contains("```kotlin\nval x = 1\n```"))
         assertTrue(exported.content.contains("Command: `./gradlew test`"))
     }
+
+    @Test fun anUnreadableThreadShowsTheServersReasonAndRetries() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val reason = "Thread fixture has an unreadable event"
+            val failed = ClientState(
+                selectedThreadId = "fixture",
+                canWriteThreads = true,
+                connection = ConnectionStatus.Connected,
+                threadError = reason,
+            )
+            val state = mutableStateOf(failed)
+            var retries = 0
+            compose.setContent {
+                MaterialTheme {
+                    Conversation(state.value, {}, {}, { _, _, _ -> }, onRetryThread = { retries++ })
+                }
+            }
+            compose.onNodeWithText("Couldn't load this conversation").assertIsDisplayed()
+            compose.onNodeWithText("Nothing here yet").assertDoesNotExist()
+            compose.onNodeWithText("Read only · reconnect to continue").assertDoesNotExist()
+            compose.onNodeWithText(reason).assertIsDisplayed()
+            compose.onNodeWithText("Retry").performClick()
+            // Rows it already had stay below the reason.
+            state.value = failed.copy(messages = listOf(ConversationMessage("m", "assistant", "Earlier answer")))
+            compose.onNodeWithText("Earlier answer").assertIsDisplayed()
+            compose.onNodeWithText(reason).assertIsDisplayed()
+            compose.onNodeWithText("Retry").performClick()
+            compose.runOnIdle { assertEquals(2, retries) }
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
+
+    @Test fun userDeliveryBadgesLabelSteeredCancelledAndNotSentMessages() {
+        val prevLang = appLanguageOverride
+        appLanguageOverride = AppLanguageMode.English
+        try {
+            val state = ClientState(
+                selectedThreadId = "fixture",
+                canRead = true,
+                canWrite = true,
+                connection = ConnectionStatus.Connected,
+                messages = listOf(
+                    ConversationMessage("s1", "user", "Adjust plan", inputIntent = "steer", itemStatus = "completed", ordinal = 1),
+                    ConversationMessage("s2", "user", "Stopped steer", inputIntent = "steer", itemStatus = "cancelled", ordinal = 2),
+                    ConversationMessage("f1", "user", "Failed send", itemStatus = "failed", ordinal = 3),
+                ),
+            )
+            compose.setContent { MaterialTheme { Conversation(state, {}, {}, { _, _, _ -> }) } }
+            compose.onNodeWithContentDescription("Steered the active turn").assertExists()
+            compose.onNodeWithContentDescription("Stopped before the agent confirmed reading this. It may not have been delivered.").assertExists()
+            compose.onNodeWithContentDescription("Not sent").assertExists()
+        } finally {
+            appLanguageOverride = prevLang
+        }
+    }
 }

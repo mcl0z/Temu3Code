@@ -11,6 +11,7 @@ import com.tajchert.trefoil.core.model.OutgoingAttachmentKind
 import com.tajchert.trefoil.core.model.SUPPORTED_IMAGE_ATTACHMENT_MIME_TYPES
 import com.tajchert.trefoil.core.model.sanitizeAttachmentFileName
 import com.tajchert.trefoil.core.model.validateAttachmentUploadSpec
+import com.tajchert.trefoil.share.heicAwareMime
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -67,7 +68,7 @@ internal fun readDocumentAttachment(resolver: ContentResolver, uri: Uri): Result
         }
     }
     val rawName = displayName?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "attachment"
-    val mimeType = runCatching { resolver.getType(uri) }.getOrNull()
+    val mimeType = heicAwareMime(runCatching { resolver.getType(uri) }.getOrNull()) { rawName }
     val sizeBytes = reportedSize?.takeIf { it > 0L } ?: run {
         val measured = runCatching {
             resolver.openInputStream(uri)?.use { stream ->
@@ -100,9 +101,20 @@ internal fun readDocumentAttachment(resolver: ContentResolver, uri: Uri): Result
  * Convertible image formats (HEIC/HEIF/AVIF/BMP) are decoded safely and transcoded to JPEG in the app cache.
  * Non-image or unreadable URIs are always rejected rather than uploaded as generic files.
  */
+private fun queryAttachmentDisplayName(resolver: ContentResolver, uri: Uri): String? = runCatching {
+    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx) else null
+        } else null
+    }
+}.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/')
+
 internal fun readSharedImageAttachment(context: Context, uri: Uri): Result<PendingComposerAttachment> {
     val resolver = context.contentResolver
-    val rawMime = runCatching { resolver.getType(uri) }.getOrNull()
+    val rawMime = heicAwareMime(runCatching { resolver.getType(uri) }.getOrNull()) {
+        queryAttachmentDisplayName(resolver, uri)
+    }
         ?.lowercase()
         ?.substringBefore(';')
         ?.trim()
@@ -130,14 +142,7 @@ private fun transcodeSharedImageToJpeg(
     resolver: ContentResolver,
     uri: Uri,
 ): Result<PendingComposerAttachment> = runCatching {
-    val rawName = runCatching {
-        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx) else null
-            } else null
-        }
-    }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "shared-image"
+    val rawName = queryAttachmentDisplayName(resolver, uri) ?: "shared-image"
     val stem = sanitizeAttachmentFileName(rawName).substringBeforeLast('.', rawName).ifBlank { "shared-image" }
 
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }

@@ -118,4 +118,13 @@ class ComposerCommandsTest {
             detectComposerTrigger(text, text.length),
         )
     }
+
+    @Test fun currencyAmountQueriesIncludeUnicodeDigitsRangesAndRates() {
+        for (amount in listOf("10k", "40mn", "1.2bn", "3tn", "١٠٠", "١٫٥", "５0", "5-10", "5–$10", "20/mo", "5+", "15%", "10k…", "9’")) {
+            assertTrue(amount, isCurrencyAmountQuery(amount))
+        }
+        for (notAmount in listOf("1password", "10kb", "")) {
+            assertFalse(notAmount, isCurrencyAmountQuery(notAmount))
+        }
+    }
 }

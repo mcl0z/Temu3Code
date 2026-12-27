@@ -32,6 +32,8 @@ import com.tajchert.trefoil.ui.QueueOperationGuard
 import com.tajchert.trefoil.ui.StopGuard
 import com.tajchert.trefoil.ui.decodeLimitOrder
 import com.tajchert.trefoil.ui.encodeLimitOrder
+import com.tajchert.trefoil.ui.diff.ChangesScrollMemory
+import com.tajchert.trefoil.ui.pr.PullRequestCommentDrafts
 import com.tajchert.trefoil.ui.pr.PullRequestSender
 import com.tajchert.trefoil.ui.queueSignature
 import com.tajchert.trefoil.ui.stopKey
@@ -2996,6 +2998,7 @@ class TrefoilViewModel internal constructor(
             answerSubmissions.settled(requestId, success)
         }
     }
+    fun commandOutput(target: CommandOutputTarget): Flow<CommandOutput> = clientSlot.commandOutput(target)
     fun observeCommandOutput(threadId: String, itemId: String): Flow<LiveCommandOutput> =
         client.observeCommandOutput(threadId, itemId)
     suspend fun forceStopThread(threadId: String, runId: String? = null): Result<String> =
@@ -3323,7 +3326,11 @@ class TrefoilViewModel internal constructor(
         selectThreadIntentSeq.incrementAndGet()
         selectThreadJob?.cancel()
         dropPendingOpen()
-        state.value.environment?.id?.let(pastedKeys::clear)
+        state.value.environment?.id?.let { id ->
+            pastedKeys.clear(id)
+            pullRequestCommentDrafts.forget(id)
+            changesScrollMemory.forget(id)
+        }
         liveEnvironment = null; reconnectWhenOnline = null
         autoReconnectJob?.cancel(); autoReconnectJob = null
         agentAlerts.cancelAll()
@@ -3391,6 +3398,10 @@ class TrefoilViewModel internal constructor(
         sendAction = { key, action, method -> client.runPullRequestAction(key, action, method) },
         sendComment = { key, body -> client.commentOnPullRequest(key, body) },
     )
+    /** Where each turn's diff was left, in memory: it outlives the Changes screen. */
+    val changesScrollMemory = ChangesScrollMemory()
+    /** Unsent PR comments, in memory: they outlive the panel. */
+    val pullRequestCommentDrafts = PullRequestCommentDrafts()
     val pullRequestBusy: StateFlow<Set<PullRequestKey>> get() = pullRequestSender.busy
     val pullRequestErrors: StateFlow<Map<PullRequestKey, String>> get() = pullRequestSender.errors
     fun runPullRequestAction(key: PullRequestKey, action: PrAction, method: PrMergeMethod?) { pullRequestSender.run(key, action, method) }
@@ -3468,6 +3479,8 @@ class TrefoilViewModel internal constructor(
         if (pendingOpen?.environmentId == environment.id) dropPendingOpen()
         composerDraftStore.clearEnvironment(environment.id)
         pastedKeys.clear(environment.id)
+        pullRequestCommentDrafts.forget(environment.id)
+        changesScrollMemory.forget(environment.id)
         pendingSharedImages.update { map ->
             map.filterKeys { key -> !(key is ComposerDraftKey.NewThread && key.environmentId == environment.id) }
         }

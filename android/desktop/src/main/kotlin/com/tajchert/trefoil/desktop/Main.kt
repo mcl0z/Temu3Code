@@ -1067,6 +1067,7 @@ private fun ProvideDesktopLocals(
     }
     CompositionLocalProvider(
         LocalConversationExtras provides conversationExtrasUi,
+        LocalCommandOutputStream provides model::commandOutput,
         LocalThreadIcons provides threadIconStore,
         LocalPromptTemplates provides promptTemplatesUi,
         LocalThreadEnvModeUi provides threadEnvModeUi,
@@ -1433,7 +1434,7 @@ private fun DesktopAppContent(
             issueLinkNotice, model::retryIssueLink, model::dismissIssueLinkNotice, onRetryTracker = model.issuesController::retryTracker,
         )
     }
-    val changesUi = remember(hideTestFiles, model) { ChangesUi(model::loadTurnDiff, hideTestFiles, model::setHideTestFiles) }
+    val changesUi = remember(hideTestFiles, model) { ChangesUi(model::loadTurnDiff, hideTestFiles, model::setHideTestFiles, model.changesScrollMemory) }
     val pullRequestUi = remember(model) {
         PullRequestUi(
             model::prPanel, model::refreshPullRequest, model::loadPullRequestDiff, model::runPullRequestAction, model::commentOnPullRequest,
@@ -1442,6 +1443,7 @@ private fun DesktopAppContent(
             hideViewed = model.hideViewedFiles, onHideViewedChange = model::setHideViewedFiles,
             loadArtifacts = model::loadPullRequestArtifacts,
             loadHtmlArtifact = model::loadPullRequestHtmlArtifact,
+            commentDrafts = model.pullRequestCommentDrafts,
         )
     }
     val projectAddUi = remember(addProjectState, model) {

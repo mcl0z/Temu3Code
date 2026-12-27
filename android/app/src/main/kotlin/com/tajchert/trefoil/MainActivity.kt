@@ -62,6 +62,7 @@ import com.tajchert.trefoil.ui.TrefoilTheme
 import com.tajchert.trefoil.ui.addproject.ProjectAddUi
 import com.tajchert.trefoil.ui.settings.SettingsActions
 import com.tajchert.trefoil.ui.ConversationExtrasUi
+import com.tajchert.trefoil.ui.LocalCommandOutputStream
 import com.tajchert.trefoil.ui.LocalConversationExtras
 import com.tajchert.trefoil.ui.LocalMcpSettings
 import com.tajchert.trefoil.ui.LocalMcpSignIn
@@ -754,7 +755,7 @@ class MainActivity : ComponentActivity() {
         val keepConnected by model.keepConnected.collectAsStateWithLifecycle()
         val noBackgroundMode by model.noBackgroundMode.collectAsStateWithLifecycle()
         val hideTestFiles by model.hideTestFiles.collectAsStateWithLifecycle()
-        val changesUi = remember(hideTestFiles) { ChangesUi(model::loadTurnDiff, hideTestFiles, model::setHideTestFiles) }
+        val changesUi = remember(hideTestFiles) { ChangesUi(model::loadTurnDiff, hideTestFiles, model::setHideTestFiles, model.changesScrollMemory) }
         val pullRequestUi = remember {
             PullRequestUi(
                 model::prPanel, model::refreshPullRequest, model::loadPullRequestDiff, model::runPullRequestAction, model::commentOnPullRequest,
@@ -762,6 +763,7 @@ class MainActivity : ComponentActivity() {
                 loadFilesViewed = model::loadPullRequestFilesViewed, setFileViewed = model::setPullRequestFileViewed,
                 hideViewed = model.hideViewedFiles, onHideViewedChange = model::setHideViewedFiles,
                 loadArtifacts = model::loadPullRequestArtifacts, loadHtmlArtifact = model::loadPullRequestHtmlArtifact,
+                commentDrafts = model.pullRequestCommentDrafts,
             )
         }
         val agentNotifications by model.agentNotifications.collectAsStateWithLifecycle()
@@ -1208,6 +1210,7 @@ private fun ProvideStandardLocals(
     CompositionLocalProvider(
         LocalMcpSettings provides openMcpSettings,
         LocalConversationExtras provides conversationExtrasUi,
+        LocalCommandOutputStream provides model::commandOutput,
         com.tajchert.trefoil.ui.LocalThreadEnvModeUi provides threadEnvModeUi,
         com.tajchert.trefoil.ui.LocalHostAnimationsPaused provides hostAnimationsPaused,
     ) {
@@ -1633,6 +1636,7 @@ private fun ProvideWatchLocals(
     }
     CompositionLocalProvider(
         LocalConversationExtras provides conversationExtrasUi,
+        LocalCommandOutputStream provides model::commandOutput,
         LocalThreadIcons provides threadIconStore,
         LocalPromptTemplates provides promptTemplatesUi,
         com.tajchert.trefoil.ui.LocalMachineExtras provides machineExtrasUi,

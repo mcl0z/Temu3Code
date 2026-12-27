@@ -1221,6 +1221,7 @@ internal fun PickerLazyList(
                         description = tr("Model ${option.label}", "模型 ${option.label}"),
                         pill = null,
                         star = ui.favouriteRow(option),
+                        notice = option.notice,
                         cardSurfaceBg = cardSurfaceBg,
                         compact = compact,
                         onClick = { pick(option) },
@@ -1245,6 +1246,7 @@ internal fun PickerLazyList(
                             description = tr("Model ${option.label}", "模型 ${option.label}"),
                             pill = null,
                             star = ui.favouriteRow(option),
+                            notice = option.notice,
                             cardSurfaceBg = cardSurfaceBg,
                             compact = compact,
                             onClick = { pick(option) },
@@ -1274,6 +1276,7 @@ internal fun PickerLazyList(
                         description = tr("Model ${option.label}", "模型 ${option.label}"),
                         pill = null,
                         star = ui.favouriteRow(option),
+                        notice = option.notice,
                         cardSurfaceBg = cardSurfaceBg,
                         compact = compact,
                         onClick = { pick(option) },
@@ -1350,6 +1353,7 @@ private fun LazyListScope.familyItems(
                     description = tr("Model ${if (multi) family.name else family.latest.label}", "模型 ${if (multi) family.name else family.latest.label}"),
                     pill = pill,
                     star = star(shown, shown.label),
+                    notice = shown.notice,
                     cardSurfaceBg = cardSurfaceBg,
                     compact = compact,
                     onClick = { pick(shown) },
@@ -1491,6 +1495,7 @@ private fun ModelRow(
     description: String,
     pill: VersionPillSpec?,
     star: StarSpec,
+    notice: String? = null,
     cardSurfaceBg: Color,
     compact: Boolean,
     onClick: () -> Unit,
@@ -1558,6 +1563,13 @@ private fun ModelRow(
                         color = c.muted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (notice != null) {
+                    Text(
+                        notice,
+                        style = TrefoilType.meta.copy(fontSize = if (compact) 11.5.sp else 12.sp),
+                        color = c.muted,
                     )
                 }
             }

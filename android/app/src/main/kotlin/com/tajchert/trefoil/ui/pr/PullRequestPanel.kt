@@ -122,6 +122,8 @@ class PullRequestUi(
     val loadHtmlArtifact: suspend (PullRequestKey, Int, String, Int, String?) -> String = { _, _, _, _, _ -> error("Pull request artifacts are unavailable") },
     /** Optional HTML preview entry point for an artifact (title, raw HTML source). When null, artifacts stay read-only source view. */
     val onPreviewHtml: ((title: String, html: String) -> Unit)? = null,
+    /** Unsent comments; the app passes the ViewModel's so they outlive the panel. */
+    val commentDrafts: PullRequestCommentDrafts = PullRequestCommentDrafts(),
 )
 
 /** Sections of the panel, saved by name. */
@@ -257,6 +259,7 @@ internal fun PullRequestPanel(
     val errors by ui.errors.collectAsPlatformState()
     // A refusal is shown while this pull request's panel is open; leaving the panel clears it (a send in flight is not affected).
     DisposableEffect(ui, key) { onDispose { ui.dismissError(key) } }
+    val commentDraft = remember(ui, environmentId, key) { ui.commentDrafts.of(environmentId, key) }
     val handlers = remember(ui, key) {
         PrActionHandlers(onRun = { action, method -> ui.runAction(key, action, method) }, onComment = { body -> ui.comment(key, body) })
     }
@@ -282,7 +285,7 @@ internal fun PullRequestPanel(
         onLoadMore = loader::loadMore, onRetryFiles = loader::retry, onToggleViewed = viewedLoader::toggle, onHideViewedChange = ui.onHideViewedChange,
         onArtifactsPage = artifactsLoader::goTo, onToggleArtifact = artifactsLoader::toggle, onRetryArtifacts = artifactsLoader::retry,
         onPreviewHtml = ui.onPreviewHtml, others = links, selectedIndex = selected.coerceIn(0, links.lastIndex),
-        onSelectLink = { selected = it }, onClose = onClose, modifier = modifier, onRefresh = onRefresh,
+        onSelectLink = { selected = it }, onClose = onClose, modifier = modifier, onRefresh = onRefresh, commentDraft = commentDraft,
     )
 }
 
@@ -337,6 +340,7 @@ internal fun PullRequestPanelContent(
     others: List<ThreadPullRequest> = emptyList(), selectedIndex: Int = 0, onSelectLink: (Int) -> Unit = {}, onClose: (() -> Unit)? = null,
     onOpenUrl: (String) -> Unit = {},
     onRefresh: (() -> Unit)? = null,
+    commentDraft: PrCommentDraft? = null,
 ) {
     val c = Tf.colors
     val uriHandler = LocalUriHandler.current
@@ -381,7 +385,7 @@ internal fun PullRequestPanelContent(
                         onPreviewHtml = onPreviewHtml,
                     )
                     PrSection.Actions -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                        PullRequestActionsSection(env.actions, panel.pendingAction, env.localError, env.busy, handlers, prKey = link?.key)
+                        PullRequestActionsSection(env.actions, panel.pendingAction, env.localError, env.busy, handlers, prKey = link?.key, draft = commentDraft)
                     }
                 }
             }

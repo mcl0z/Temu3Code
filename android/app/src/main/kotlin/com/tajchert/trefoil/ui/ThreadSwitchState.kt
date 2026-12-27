@@ -23,6 +23,7 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         val messages: List<ConversationMessage>, val activities: List<ToolActivity>, val activeRunId: String?,
         val runs: List<ConversationRun>, val activeSubagentIds: Set<String>, val groupUngroupedActivities: Boolean,
         val isChinese: Boolean,
+        val hasMoreHistory: Boolean,
         val folded: List<ConversationEntry>,
     ) {
         val rows get() = messages.size + activities.size
@@ -40,11 +41,13 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         activeSubagentIds: Set<String>,
         groupUngroupedActivities: Boolean,
         isChinese: Boolean,
+        hasMoreHistory: Boolean,
     ): Boolean =
         this.messages === messages && this.activities === activities && this.runs === runs &&
             this.activeRunId == activeRunId && this.activeSubagentIds == activeSubagentIds &&
             this.groupUngroupedActivities == groupUngroupedActivities &&
-            this.isChinese == isChinese
+            this.isChinese == isChinese &&
+            this.hasMoreHistory == hasMoreHistory
 
     /**
      * Non-blocking O(1) lookup used during the slide-in transition before `suppressedTodoIds` is
@@ -59,6 +62,7 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         subagents: List<Subagent>,
         groupUngroupedActivities: Boolean,
         isChinese: Boolean,
+        hasMoreHistory: Boolean = false,
     ): List<ConversationEntry>? {
         if (threadId == null) return null
         val activeSubagentIds = if (subagents.isEmpty()) emptySet() else subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
@@ -66,7 +70,8 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
             val existing = threads[threadId] ?: return@synchronized null
             if (existing.messages === messages && existing.runs === runs &&
                 existing.activeRunId == activeRunId && existing.activeSubagentIds == activeSubagentIds &&
-                existing.groupUngroupedActivities == groupUngroupedActivities && existing.isChinese == isChinese
+                existing.groupUngroupedActivities == groupUngroupedActivities && existing.isChinese == isChinese &&
+                existing.hasMoreHistory == hasMoreHistory
             ) {
                 existing.folded
             } else {
@@ -88,9 +93,10 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         subagents: List<Subagent> = emptyList(),
         groupUngroupedActivities: Boolean = false,
         isChinese: Boolean = isChineseLocale(),
+        hasMoreHistory: Boolean = false,
     ) {
         if (threadId == null) return
-        fold(threadId, messages, activities, activeRunId, runs, subagents, groupUngroupedActivities, isChinese)
+        fold(threadId, messages, activities, activeRunId, runs, subagents, groupUngroupedActivities, isChinese, hasMoreHistory)
     }
 
     fun fold(
@@ -98,24 +104,26 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         activeRunId: String?, runs: List<ConversationRun>, subagents: List<Subagent> = emptyList(),
         groupUngroupedActivities: Boolean = false,
         isChinese: Boolean = isChineseLocale(),
+        hasMoreHistory: Boolean = false,
     ): List<ConversationEntry> {
         if (threadId == null) return foldConversationTimeline(
             conversationTimeline(messages, activities, groupUngroupedActivities),
             activeRunId,
             runs,
             subagents,
+            hasMoreHistory,
         )
         val activeSubagentIds = subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
         val prev = synchronized(lock) {
             val existing = threads[threadId]
-            if (existing != null && existing.matches(messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese)) {
+            if (existing != null && existing.matches(messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese, hasMoreHistory)) {
                 threads.remove(threadId)
                 threads[threadId] = existing
                 return existing.folded
             }
             existing
         }
-        val fastTailFolded = if (prev != null && prev.groupUngroupedActivities == groupUngroupedActivities && prev.isChinese == isChinese) {
+        val fastTailFolded = if (prev != null && prev.groupUngroupedActivities == groupUngroupedActivities && prev.isChinese == isChinese && prev.hasMoreHistory == hasMoreHistory) {
             fastPatchStreamingTail(prev, messages, activities, activeRunId, runs, activeSubagentIds)
                 ?: fastPatchStreamingActivity(prev, messages, activities, activeRunId, runs, activeSubagentIds)
         } else null
@@ -124,14 +132,15 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
             activeRunId,
             runs,
             subagents,
+            hasMoreHistory,
         )
         val entry = Entry(
             messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese,
-            computed,
+            hasMoreHistory, computed,
         )
         return synchronized(lock) {
             val latest = threads[threadId]
-            if (latest != null && latest.matches(messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese)) {
+            if (latest != null && latest.matches(messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese, hasMoreHistory)) {
                 threads.remove(threadId)
                 threads[threadId] = latest
                 return@synchronized latest.folded
@@ -305,9 +314,10 @@ internal fun foldSlidePreviewTimeline(
     groupUngroupedActivities: Boolean = false,
     suppressTodoLists: Boolean = true,
     isChinese: Boolean = isChineseLocale(),
+    hasMoreHistory: Boolean = false,
 ): List<ConversationEntry> {
     if (messages.isEmpty() && activities.isEmpty()) return emptyList()
-    foldMemo?.peekForSlide(threadId, messages, activeRunId, runs, subagents, groupUngroupedActivities, isChinese)?.let {
+    foldMemo?.peekForSlide(threadId, messages, activeRunId, runs, subagents, groupUngroupedActivities, isChinese, hasMoreHistory)?.let {
         return it
     }
     if (messages.size <= SLIDE_PREVIEW_SHORT_MESSAGES && activities.size <= SLIDE_PREVIEW_SHORT_ACTIVITIES) {
@@ -321,6 +331,7 @@ internal fun foldSlidePreviewTimeline(
             activeRunId,
             runs,
             subagents,
+            hasMoreHistory,
         )
     }
     var userTurns = 0
@@ -381,6 +392,7 @@ internal fun foldSlidePreviewTimeline(
         activeRunId,
         tailRuns,
         subagents,
+        hasMoreHistory,
     )
 }
 
@@ -463,17 +475,29 @@ internal fun isStreamingAssistantEntryTailOnlyChange(
 
 /**
  * Ids of the top-level message rows that show their metadata: a user message ending a run of user messages, and the last
- * settled assistant message of a run that is not the active one.
+ * settled assistant message of each response that is not still in progress. Replies with no run, as in imported threads,
+ * answer the user message above them (T3 `terminalAnswerIds`); async notes are not answers. [runlessWorkActive]: the
+ * thread works without a run, so those replies are still in progress.
  */
-internal fun messageMetadataIds(entries: List<ConversationEntry>, messages: List<ConversationMessage>, activeRunId: String?): Set<String> {
-    val lastAssistantByRun = HashMap<String?, String>()
-    messages.forEach { if (it.role == "assistant") lastAssistantByRun[it.runId] = it.id }
+internal fun messageMetadataIds(
+    entries: List<ConversationEntry>,
+    messages: List<ConversationMessage>,
+    activeRunId: String?,
+    runlessWorkActive: Boolean = false,
+): Set<String> {
+    val lastByResponse = HashMap<String, String>()
+    var runlessKey = "runless"
+    messages.forEach {
+        if (it.role == "user") runlessKey = "runless:${it.id}"
+        else if (it.role == "assistant" && !it.asyncDelivery) lastByResponse[it.runId ?: runlessKey] = it.id
+    }
+    val answers = lastByResponse.values.toHashSet()
     return buildSet {
         entries.forEachIndexed { index, entry ->
             val message = (entry as? ConversationEntry.Message)?.message ?: return@forEachIndexed
             val show = if (message.role == "user") (entries.getOrNull(index + 1) as? ConversationEntry.Message)?.message?.role != "user"
-            else !message.streaming && (activeRunId == null || (message.runId != null && message.runId != activeRunId)) &&
-                message.id == lastAssistantByRun[message.runId]
+            else !message.streaming && (if (message.runId == null) !runlessWorkActive else message.runId != activeRunId) &&
+                message.id in answers
             if (show) add(message.id)
         }
     }

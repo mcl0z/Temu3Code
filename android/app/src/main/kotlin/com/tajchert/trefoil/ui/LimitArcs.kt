@@ -81,7 +81,7 @@ internal fun withCustomLimitRingSlots(saved: List<String>, slots: List<LimitRing
  * [PaceTrustElapsedShare] of a window a little use already reads as ahead of pace, so the share left decides there too.
  */
 internal fun limitPace(window: UsageLimitWindow, now: Long): LimitPace {
-    if (window.remainingPercent == 0) return LimitPace.Reached
+    if (usageLimitReached(window)) return LimitPace.Reached
     val elapsed = usageElapsedShare(window, now)?.takeIf { it >= PaceTrustElapsedShare }
     val tooFast = if (elapsed != null) window.usedPercent - elapsed * 100 > 5 else window.remainingPercent <= 30
     return if (tooFast) LimitPace.TooFast else LimitPace.OnPace

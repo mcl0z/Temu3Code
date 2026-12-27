@@ -297,6 +297,7 @@ internal fun threadSummary(value: JsonObject, archived: Boolean = false): Thread
         lastVisitedAt = value.optionalText("lastVisitedAt") ?: value.optionalText("visitedAt"),
         lastVisitedAtPresent = "lastVisitedAt" in value,
         latestRunQuiet = value.jsonLiteralTrue("latestRunQuiet"),
+        lastResultAt = value.optionalText("lastResultAt"),
         latestRunStartedAt = value.optionalText("latestRunStartedAt"),
         activityRunStartedAt = value.optionalText("activityRunStartedAt"),
         activityRunStartedAtPresent = "activityRunStartedAt" in value,
@@ -397,6 +398,7 @@ internal fun applyThreadSummaryPatch(existing: ThreadSummary, patch: JsonObject)
         lastVisitedAt = if ("lastVisitedAt" in patch || "visitedAt" in patch) patch.optionalText("lastVisitedAt") ?: patch.optionalText("visitedAt") else existing.lastVisitedAt,
         lastVisitedAtPresent = if ("lastVisitedAt" in patch) true else existing.lastVisitedAtPresent,
         latestRunQuiet = if ("latestRunQuiet" in patch) patch.jsonLiteralTrue("latestRunQuiet") else existing.latestRunQuiet,
+        lastResultAt = if ("lastResultAt" in patch) patch.optionalText("lastResultAt") else existing.lastResultAt,
         latestRunStartedAt = if ("latestRunStartedAt" in patch) patch.optionalText("latestRunStartedAt") else existing.latestRunStartedAt,
         activityRunStartedAt = if ("activityRunStartedAt" in patch) patch.optionalText("activityRunStartedAt") else existing.activityRunStartedAt,
         activityRunStartedAtPresent = if ("activityRunStartedAt" in patch) true else existing.activityRunStartedAtPresent,
@@ -909,6 +911,8 @@ internal fun projectConversationMessage(
         runAttemptId = runAttemptId,
         inputIntent = message.optionalText("inputIntent") ?: item?.optionalText("inputIntent"),
         phase = item?.takeIf { it.string("type") == "assistant_message" }?.optionalText("phase"),
+        itemStatus = item?.takeIf { it.string("type") == "user_message" }?.optionalText("status"),
+        asyncDelivery = item?.takeIf { it.string("type") == "assistant_message" }?.optionalText("delivery") == "async",
         status = item?.optionalText("status") ?: message.optionalText("status"),
         linkedSender = message["linkedSender"] is JsonObject || item?.get("linkedSender") is JsonObject,
         linkedSenderEnvironmentId = ((message["linkedSender"] ?: item?.get("linkedSender")) as? JsonObject)?.optionalText("environmentId"),
@@ -1187,8 +1191,8 @@ internal fun projectToolActivity(
     val primary = if (htmlRender != null) "" else primaryKeys.firstNotNullOfOrNull { normalized.normalizedDetailText(it) }.orEmpty()
     val output = when {
         htmlRender != null -> null
-        kind == "subagent" -> normalized.normalizedDetailText("output") ?: normalized.normalizedDetailText("result") ?: normalized.normalizedDetailText("progress")
-        else -> normalized.normalizedDetailText("output")
+        kind == "subagent" -> (normalized.normalizedDetailText("output") ?: normalized.normalizedDetailText("result") ?: normalized.normalizedDetailText("progress"))?.takeIf { it.isNotEmpty() }
+        else -> (structuredFileReadText(item) ?: normalized.normalizedDetailText("output"))?.takeIf { it.isNotEmpty() }
     }
     val sourceThreadId = item.optionalText("sourceThreadId") ?: threadIdOpt
     val sourceItemId = item.optionalText("sourceItemId") ?: item.optionalText("id")
@@ -1240,6 +1244,9 @@ internal fun projectToolActivity(
         outputOmitted = (item["outputOmitted"] as? JsonPrimitive)?.booleanOrNull == true || item.jsonLiteralTrue("outputExpired"),
         outputExpired = item.jsonLiteralTrue("outputExpired"),
         description = if (kind == "command_execution") item.optionalText("description")?.trim()?.takeIf(String::isNotEmpty) else null,
+        outputTruncated = kind == "command_execution" && "savedOutputPath" in item,
+        savedOutputPath = if (kind == "command_execution") item.optionalText("savedOutputPath") else null,
+        providerRetry = if (kind == "error") providerRetry(item) else null,
         detailsOmitted = fileDetailsOmitted(item),
         fileName = resolvedFileName, diffStr = resolvedDiffStr,
         oldStr = oldStrText, newStr = newStrText,
@@ -1265,6 +1272,17 @@ internal fun projectToolActivity(
         contextHandoff = if (kind == "handoff") parseContextHandoffInfo(item) else null,
         threadJump = if (kind == "thread_created" || kind == "fork") parseThreadJumpInfo(kind, item) else null,
         unresponsiveAt = if (kind == "run_interrupt_request") item.optionalText("unresponsiveAt") else null,
+    )
+}
+
+/** Null without a readable `retry.attempt`: the row then stays a plain provider error. */
+private fun providerRetry(item: JsonObject): ProviderRetry? {
+    val retry = item["retry"] as? JsonObject ?: return null
+    return ProviderRetry(
+        attempt = (retry["attempt"] as? JsonPrimitive)?.intOrNull ?: return null,
+        maxAttempts = (retry["maxAttempts"] as? JsonPrimitive)?.intOrNull,
+        delayMillis = (retry["retryDelayMs"] as? JsonPrimitive)?.longOrNull,
+        usageLimit = (item["failure"] as? JsonObject)?.optionalText("class") == "usage_limit",
     )
 }
 

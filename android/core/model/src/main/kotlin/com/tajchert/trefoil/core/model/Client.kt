@@ -99,6 +99,8 @@ data class ThreadSummary(
     val lastVisitedAtPresent: Boolean = false,
     /** T3 shell `latestRunQuiet`: the latest run was a scheduled check that said nothing. */
     val latestRunQuiet: Boolean = false,
+    /** T3 shell `lastResultAt`: when the last result before the latest quiet runs came in; read only while [latestRunQuiet]. */
+    val lastResultAt: String? = null,
     /** Derived from child shells for presentation; never supplied by a shell row, so never cached. */
     @Transient val pendingChildRequestKind: String? = null,
     /** `modelSelection.options` by option id (reasoning effort and so on). Defaults keep old shell caches decodable. */
@@ -126,6 +128,10 @@ data class ConversationMessage(
     val workflowScript: Boolean? = null,
     /** Assistant messages only: T3 `phase` (`commentary`, `partial_answer`, `final_answer`), when the provider reports one. */
     val phase: String? = null,
+    /** Assistant messages only: T3 `delivery == "async"`, a note sent outside the response; never its answer. */
+    val asyncDelivery: Boolean = false,
+    /** User messages only: the status of the message's turn item (`pending`, `failed`, `cancelled`, ...), when sent. */
+    val itemStatus: String? = null,
 )
 data class ToolActivity(
     val id: String, val title: String, val detail: String = "",
@@ -187,7 +193,15 @@ data class ToolActivity(
     /** `file_change` items: added/removed line counts from wire stats, retained stream bodies, or unique run checkpoints. */
     val additions: Int? = null,
     val deletions: Int? = null,
+    /** `command_execution` items only: T3 sent `savedOutputPath`, null included, so the provider cut the output. */
+    val outputTruncated: Boolean = false,
+    /** Where the provider saved the whole output on the server's machine; null when it did not. */
+    val savedOutputPath: String? = null,
+    /** `error` items only: the provider retried the request; the item's status says how that is going. */
+    val providerRetry: ProviderRetry? = null,
 )
+/** T3 `OrchestrationV2ProviderRetryMetadata` of an `error` item, with whether its failure class is `usage_limit`. */
+data class ProviderRetry(val attempt: Int, val maxAttempts: Int? = null, val delayMillis: Long? = null, val usageLimit: Boolean = false)
 /**
  * The MCP server a `system_notice` asks to sign in to (T3 `mcpSignIn.server`), with the notice's thread and provider
  * thread (T3 `providerThreadId`, required by `provider.mcpSignIn.*`).
@@ -306,6 +320,8 @@ data class ModelOption(
     val shortName: String? = null, val subProvider: String? = null, val isLegacy: Boolean = false, val isDefault: Boolean = false, val badge: String? = null,
     /** A model the user added (`isCustom`); never hidden from new-thread defaults. */
     val isCustom: Boolean = false,
+    /** What the provider wants users to know before they pick this model (`notice`), plain text. */
+    val notice: String? = null,
 ) {
     /** The model's reasoning control (T3 `isReasoningSelect`): the first reasoning select. */
     val reasoning: ModelOptionDescriptor.Select? get() = descriptors.filterIsInstance<ModelOptionDescriptor.Select>().firstOrNull { it.isReasoning }
@@ -452,6 +468,8 @@ data class ClientState(
     val models: List<ModelOption> = emptyList(),
     val activeRunId: String? = null,
     val error: String? = null,
+    /** Why the server could not read the selected thread; its rows no longer update and it takes no writes until it is selected again. */
+    val threadError: String? = null,
     val busy: Boolean = false,
     val canWrite: Boolean = false,
     val canWriteThreads: Boolean = false,
@@ -580,6 +598,8 @@ data class ClientState(
      * threads can move to linked environments (`threadHandoff.*`). False when not reported.
      */
     val threadHandoffSupported: Boolean = false,
+    /** Server `environment.capabilities.commandOutputStreaming` (JSON `true` only); gates [TrefoilClient.commandOutput]. */
+    val commandOutputStreamingSupported: Boolean = false,
     /** Selected thread's projection `thread.handoff`; null when none or not read. Read it through [selectedHandoff]. */
     val selectedThreadHandoff: ThreadHandoff? = null,
     /** Selected thread's latest context window usage snapshot derived from the thread projection; null when not reported. */
@@ -827,6 +847,13 @@ interface TrefoilClient {
     suspend fun stopPortForward(remotePort: Int) {}
     /** Read a body withheld from the synchronized projection, without dispatching a mutation. */
     suspend fun loadActivity(itemId: String) { error("Activity details are unavailable") }
+    /**
+     * Live output of a running command (`orchestration.subscribeCommandOutput`), read-only and only when
+     * [ClientState.commandOutputStreamingSupported]. Collecting subscribes while [target]'s conversation is open and
+     * connected, again after a reconnect; cancelling unsubscribes. Completes after the command's last frame. A failure
+     * of the stream never surfaces: it just stops emitting.
+     */
+    fun commandOutput(target: CommandOutputTarget): Flow<CommandOutput> = emptyFlow()
     /**
      * Loads the next older page(s) of the selected thread's history from the server and merges them into the
      * conversation, until a turn start arrives. A read: allowed while connected (even stale), refused while
@@ -1220,8 +1247,10 @@ enum class MachineProbe {
     Checking,
     /** The saved credentials were accepted. */
     Online,
-    /** No answer in time, network failure, or an unexpected server error. */
+    /** No answer in time, network failure, or an unexpected status, such as a proxy's 502 for a server that is not running. */
     Unreachable,
+    /** The server is running and answered with an internal error (HTTP 500; T3 `server_error`). */
+    ServerError,
     /** The server answered and rejected the saved credentials. */
     AuthFailed,
     /** Blocked locally or needs a user decision: URL policy, untrusted or changed SSH host key, identity change. */

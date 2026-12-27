@@ -55,7 +55,8 @@ class EnvironmentProbe(
      * Higher-priority routes start first and later routes stagger in after [ROUTE_STAGGER_MS] if earlier ones are still
      * in flight. The first `Online` wins and cancels remaining routes, and `AuthFailed` stops, since the token belongs
      * to the host. An identity mismatch or blocked address moves on but is reported as `NeedsAttention` when no route is
-     * online. Local and Tailnet routes get at most 3 s each; an empty plan is `Unknown`.
+     * online; failing that, a route whose server answered with an error is reported as `ServerError`. Local and Tailnet
+     * routes get at most 3 s each; an empty plan is `Unknown`.
      */
     suspend fun probe(environment: SavedEnvironment, routes: List<EnvironmentRoute>): RouteProbe {
         val directRoutes = routes.filter { it.kind != RouteKind.Ssh }
@@ -67,6 +68,7 @@ class EnvironmentProbe(
             var nextIndex = 0
             var latestIndex = -1
             var attentionIndex: Int? = null
+            var serverErrorIndex: Int? = null
 
             fun launchNext() {
                 val index = nextIndex++
@@ -84,6 +86,8 @@ class EnvironmentProbe(
                 inFlight--
                 if (result == MachineProbe.NeedsAttention) {
                     attentionIndex = minOf(attentionIndex ?: index, index)
+                } else if (result == MachineProbe.ServerError) {
+                    serverErrorIndex = minOf(serverErrorIndex ?: index, index)
                 }
             }
 
@@ -126,8 +130,12 @@ class EnvironmentProbe(
             }
 
             val attention = attentionIndex?.let { directRoutes[it] }
-            if (attention != null) RouteProbe(MachineProbe.NeedsAttention, attention)
-            else RouteProbe(MachineProbe.Unreachable, null)
+            val serverError = serverErrorIndex?.let { directRoutes[it] }
+            when {
+                attention != null -> RouteProbe(MachineProbe.NeedsAttention, attention)
+                serverError != null -> RouteProbe(MachineProbe.ServerError, serverError)
+                else -> RouteProbe(MachineProbe.Unreachable, null)
+            }
         }
     }
 
@@ -137,6 +145,7 @@ class EnvironmentProbe(
             try {
                 val (info, descriptorStatus) = get(Request.Builder().url(base.resolve("/.well-known/t3/environment")!!).build())
                     ?: return@withTimeoutOrNull MachineProbe.Unreachable
+                if (descriptorStatus == 500) return@withTimeoutOrNull MachineProbe.ServerError
                 if (descriptorStatus != 200 || info == null) return@withTimeoutOrNull MachineProbe.Unreachable
                 if (info["orchestrationProtocolVersion"]?.jsonPrimitive?.intOrNull != 2 ||
                     info["environmentId"]?.jsonPrimitive?.contentOrNull != environment.id) return@withTimeoutOrNull MachineProbe.NeedsAttention
@@ -166,6 +175,7 @@ class EnvironmentProbe(
                     ?: return@withTimeoutOrNull MachineProbe.Unreachable
                 when {
                     status == 401 || status == 403 -> MachineProbe.AuthFailed
+                    status == 500 -> MachineProbe.ServerError
                     status != 200 -> MachineProbe.Unreachable
                     session?.get("authenticated")?.jsonPrimitive?.booleanOrNull == true -> MachineProbe.Online
                     else -> MachineProbe.AuthFailed

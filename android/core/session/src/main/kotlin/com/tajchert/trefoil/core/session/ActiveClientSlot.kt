@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 
 /**
@@ -42,6 +44,8 @@ class ActiveClientSlot(
 
     private val _state = MutableStateFlow(currentHandle.client.state.value)
     override val state: StateFlow<ClientState> = _state.asStateFlow()
+
+    private val activeClient = MutableStateFlow<T3Client?>(currentHandle.client)
 
     private val _serverMaintenance = MutableStateFlow(currentHandle.client.serverMaintenance.value)
     override val serverMaintenance: StateFlow<ServerMaintenance?> = _serverMaintenance.asStateFlow()
@@ -94,6 +98,7 @@ class ActiveClientSlot(
             forwardJobs.clear()
             _state.value = next.client.state.value
             _serverMaintenance.value = next.client.serverMaintenance.value
+            activeClient.value = if (closed) null else next.client
             val created = if (closed) emptyList() else createForwardersLocked(next, gen)
             forwardJobs.addAll(created)
             Triple(prev, old, created)
@@ -210,6 +215,9 @@ class ActiveClientSlot(
     override suspend fun startPortForward(remotePort: Int) = client.startPortForward(remotePort)
     override suspend fun stopPortForward(remotePort: Int) = client.stopPortForward(remotePort)
     override suspend fun loadActivity(itemId: String) = client.loadActivity(itemId)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun commandOutput(target: CommandOutputTarget): Flow<CommandOutput> =
+        activeClient.flatMapLatest { active -> active?.commandOutput(target) ?: emptyFlow() }
     override suspend fun loadEarlierHistory() = client.loadEarlierHistory()
     override suspend fun downloadFile(reference: RemoteFileReference, output: OutputStream, environmentId: String, threadId: String, onProgress: (FileDownloadProgress) -> Unit) =
         client.downloadFile(reference, output, environmentId, threadId, onProgress)
@@ -366,6 +374,7 @@ class ActiveClientSlot(
         val (oldJobs, h) = synchronized(lock) {
             closed = true
             bindGeneration++
+            activeClient.value = null
             val old = forwardJobs.toList()
             forwardJobs.clear()
             old to currentHandle

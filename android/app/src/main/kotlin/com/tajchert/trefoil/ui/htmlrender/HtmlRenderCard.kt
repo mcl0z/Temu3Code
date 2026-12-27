@@ -33,6 +33,8 @@ import com.tajchert.trefoil.ui.TrefoilType
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
 import com.tajchert.trefoil.ui.tr
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** What the inline card shows. [Ready] carries the page; its `toString` never prints content. */
 internal sealed interface HtmlRenderState {
@@ -191,6 +193,16 @@ internal fun HtmlRenderCardContent(
             BoxWithConstraints(Modifier.fillMaxWidth().background(c.bg)) {
                 // Measured at the card's own width (a pane or column, not the screen), so a resized pane never reuses a stale height.
                 var contentHeight by rememberHtmlRenderContentHeight(reference, maxWidth.value.toInt())
+                val width = maxWidth.value.toInt()
+                val scope = rememberCoroutineScope()
+                // Monotonic JVM clock (no Android-only clock dependency) so :desktop shares this composable.
+                val follower = remember(reference) {
+                    HtmlRenderHeightFollower({ System.nanoTime() / 1_000_000L }) { delayMs, action ->
+                        val job = scope.launch { delay(delayMs); action() }
+                        val cancel = { job.cancel() }
+                        cancel
+                    }
+                }
                 val fallback = htmlRenderFrameHeight(reference, maxWidth.value)
                 when (state) {
                     is HtmlRenderState.Ready -> {
@@ -209,7 +221,7 @@ internal fun HtmlRenderCardContent(
                                     network = network,
                                     networkKey = networkKey,
                                     fullScreen = false,
-                                    onContentHeight = { contentHeight = it },
+                                    onContentHeight = { follower.report(it, width) { height -> contentHeight = height } },
                                     onFailure = onPageFailure,
                                     modifier = Modifier.fillMaxSize().semantics { testTag = HTML_RENDER_WEBVIEW_TAG },
                                 )

@@ -27,7 +27,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /** Canonical GitHub release tag of this build, shared across Android and Desktop (independent of Windows MSI 1.x packaging version). */
-const val CURRENT_APP_RELEASE_TAG: String = "v0.42.8"
+const val CURRENT_APP_RELEASE_TAG: String = "v0.43.0"
 
 const val TEMU3CODE_GITHUB_RELEASES_API: String = "https://api.github.com/repos/mcl0z/Temu3Code/releases?per_page=8"
 const val TEMU3CODE_GITHUB_RELEASES_HTML: String = "https://github.com/mcl0z/Temu3Code/releases"
@@ -99,20 +99,28 @@ interface AppUpdatePrefsStore {
     fun writeLastSeenWhatsNewTag(tag: String)
 }
 
-internal val BUILT_IN_V0428_NOTES_ZH = """
-- **手机端右滑呼出电脑同款信息侧栏抽屉**：在手机聊天页任意非横滚区域从右向左滑，跟手拉出占右侧 2/3 宽度的圆角抽屉（左侧 1/3 柔和压暗并微幅视差退让），完整呈现电脑端右侧栏内容（设备/工作区路径、浏览工作区文件、本地 Dev Servers、关联 PR、Git 分支与 Diff 变更、子代理/旁支对话关系树及上下文进度条），支持向右滑回、点遮罩关闭、返回键优先关闭，且绝不干扰代码块/表格横向滚动。
-- **壁纸莫奈取色主题（Wallpaper Monet）**：外观设置新增「壁纸莫奈」动态主题色，基于跨端莫奈色相量化算法自动从你的自定义背景壁纸提取主色与协调表面层级（深浅双模式高对比度适配，Android 与桌面端全平台通用，更换壁纸实时联动变色）。
+internal val BUILT_IN_V0430_NOTES_ZH = """
+- **实时命令输出流 & Provider 重试进度**：同步上游 `v0.42.0` 实时命令输出流（Android 与桌面端全平台支持运行中命令实时输出、自动滚底与截断日志路径复制）以及 Provider 自动重试状态与进度展示。
+- **GitHub Copilot 支持 & 对话队列增强**：支持 Copilot 提供方与模型接入；支持对排队中消息执行 Steer（插队直发）、取消操作，并为未发送消息提供清晰标签提示。
+- **Diff 浏览位置记忆 & PR 评论草稿防丢**：自动记住每个回合 Diff 的滚动位置，重新进入即回到上次阅读处；PR 评论草稿在切换标签、关闭面板或切换 PR 后仍自动保留，直至成功发送。
+- **单会话错误隔离与重试**：服务端读取单个对话失败时不再断开整机连接，而是保留已加载记录并在对话内展示原因与一键「重试」按钮。
+- **手机端右滑 2/3 侧栏抽屉 & 壁纸莫奈取色主题**：手机聊天页右向左滑跟手拉出电脑同款 2/3 宽度对话概览抽屉；外观设置支持「壁纸莫奈」动态主题色，随自定义背景壁纸实时提取协调配色。
+- **启动兼容性与稳定性加固**：彻底重构主壳层大尺寸组合树，修复部分 Android 16 机型在 Release 构建下启动触发 `VerifyError` 的问题，并增强通用 MIME 场景下的 HEIC 图片识别。
 """.trimIndent()
 
-internal val BUILT_IN_V0428_NOTES_EN = """
-- **Mobile Right-to-Left Thread Context Drawer**: Swipe right-to-left over the phone conversation screen to smoothly slide in a 2/3-width trailing drawer hosting the full desktop thread overview sidebar (machine & workspace path, workspace file browser shortcut, live dev servers, linked PRs, Git branch & diff checkpoints, subagent/side-chat tree, and context window meter) with directional slop locking that never fights horizontal code blocks or tables.
-- **Wallpaper Monet Dynamic Palette**: Added a cross-platform "Wallpaper Monet" theme palette that extracts a cohesive dark & light Material You color scheme directly from your custom wallpaper image in real time across Android and Desktop.
+internal val BUILT_IN_V0430_NOTES_EN = """
+- **Live Command Output Streaming & Provider Retry Progress**: Synced upstream `v0.42.0` live command output streaming across Android and Desktop (with auto-scroll and truncated log path copy) plus live provider retry progress indicators.
+- **GitHub Copilot & Queue Controls**: Added Copilot provider support alongside Steer, Cancel, and clearer unsent-message badges for queued follow-ups.
+- **Diff Scroll Memory & Persistent PR Comment Drafts**: Turn diffs reopen right where you left off, and unsent pull request comments survive tab switches, panel closes, and PR switches until posted.
+- **Per-Thread Error Isolation & Retry**: Server read errors on a single thread no longer drop the machine connection; loaded messages stay visible with the server's reason and a one-tap Retry action.
+- **Mobile 2/3 Context Drawer & Wallpaper Monet Palette**: Swipe right-to-left on phone conversations to reveal the desktop thread overview sidebar, and enjoy cross-platform Wallpaper Monet dynamic theming extracted live from your backdrop image.
+- **Launch Compatibility & Stability Hardening**: Decomposed the root shell composition to eliminate Android 16 Release `VerifyError` crashes and improved HEIC image detection under generic provider MIME types.
 """.trimIndent()
 
 fun builtInCurrentReleaseEntry(chinese: Boolean = isChineseLanguage()): AppReleaseEntry = AppReleaseEntry(
     tagName = CURRENT_APP_RELEASE_TAG,
     title = if (chinese) "Temu3Code $CURRENT_APP_RELEASE_TAG 更新公告" else "Temu3Code $CURRENT_APP_RELEASE_TAG Release Notes",
-    bodyMarkdown = if (chinese) BUILT_IN_V0428_NOTES_ZH else BUILT_IN_V0428_NOTES_EN,
+    bodyMarkdown = if (chinese) BUILT_IN_V0430_NOTES_ZH else BUILT_IN_V0430_NOTES_EN,
     publishedAtIso = null,
     htmlUrl = "$TEMU3CODE_GITHUB_RELEASES_HTML/tag/$CURRENT_APP_RELEASE_TAG",
 )

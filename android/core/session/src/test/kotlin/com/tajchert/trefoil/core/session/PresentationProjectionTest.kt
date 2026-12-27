@@ -24,6 +24,36 @@ class PresentationProjectionTest {
         assertTrue(threadSummary(fixture("""{"id":"t"}""")).modelOptions.isEmpty())
     }
 
+    @Test fun structuredFileReadsShowTheFileTextInsteadOfJson() {
+        fun read(output: String, extra: String = "") = toolActivities(fixture(
+            """{"turnItems":[{"id":"i","type":"dynamic_tool","status":"completed","toolName":"Read","input":{"path":"/a.kt"},"output":$output$extra}]}""",
+        )).single()
+        val body = "val a = 1\n\n\tval b"
+        val escaped = """val a = 1\n\n\tval b"""
+        listOf(
+            """{"type":"ReadFile","FileContent":{"absolute_path":"/a.kt","raw_output":"$escaped\n","offset":1,"total_lines":4}}""",
+            """{"type":"text","file":{"filePath":"/a.kt","content":"$escaped","startLine":1,"numLines":3,"totalLines":3}}""",
+            """{"content":"$escaped\n","totalLines":4,"fileSize":22}""",
+            """{"message":"<file name=\"/a.kt\" language=\"kotlin\" >\n<content>\n$escaped\n</content>\n</file>"}""",
+        ).forEach { output ->
+            val activity = read(output)
+            assertEquals(output, body, activity.output)
+            assertEquals(body, activity.detail.substringAfter("\n\n"))
+        }
+        assertEquals("plain\ntext", read(""""plain\ntext"""").output)
+        // An empty file has no output rather than its JSON; a read past the line cap stays as it was.
+        assertNull(read("""{"type":"text","file":{"filePath":"/a.kt","content":"","startLine":1,"numLines":0}}""").output)
+        val huge = "x\\n".repeat(100_001)
+        assertTrue(read("""{"content":"$huge","totalLines":100001,"fileSize":200002}""").output!!.startsWith("{"))
+        // Unknown shapes, a line count that does not match and unfinished reads stay as they were.
+        listOf(
+            """{"other":1}""",
+            """{"type":"text","file":{"filePath":"/a.kt","content":"x","startLine":1,"numLines":3}}""",
+        ).forEach { assertEquals(it, read(it).output) }
+        val failed = toolActivities(fixture("""{"turnItems":[{"id":"i","type":"dynamic_tool","status":"failed","output":{"content":"x","totalLines":1,"fileSize":1},"input":{"path":"/a"}}]}""")).single()
+        assertTrue(failed.output!!.startsWith("{"))
+    }
+
     @Test fun toolImagesProjectReferencesWithoutBase64AndNormalizeViewedFileUrls() {
         val projection = fixture("""{"visibleTurnItems":[{"position":3,"sourceThreadId":"parent","sourceItemId":"source","item":{"id":"local","type":"dynamic_tool","viewedImagePath":"file:///tmp/a%20b.png","output":[{"type":"image","source":{"type":"base64","media_type":"IMAGE/PNG","data":"SECRET"}},{"type":"image","source":{"type":"url","url":"x"}},{"type":"image","mimeType":"image/svg+xml","data":"svg"}]}}]}""")
         val activity = toolActivities(projection).single()
@@ -54,6 +84,20 @@ class PresentationProjectionTest {
         assertEquals(listOf("final_answer", "commentary", null), messages.map { it.phase })
     }
 
+    @Test fun asyncNotesAreMarkedSoTheyNeverCountAsTheAnswer() {
+        val messages = conversationMessages(fixture("""{"messages":[],"visibleTurnItems":[
+            {"position":0,"item":{"id":"i1","type":"assistant_message","messageId":"m1","text":"Note","delivery":"async"}},
+            {"position":1,"item":{"id":"i2","type":"assistant_message","messageId":"m2","text":"Answer"}}]}"""))
+        assertEquals(listOf(true, false), messages.map { it.asyncDelivery })
+    }
+
+    @Test fun userMessagesCarryTheirTurnItemStatus() {
+        val messages = conversationMessages(fixture("""{"messages":[],"visibleTurnItems":[
+            {"position":0,"item":{"id":"i1","type":"user_message","messageId":"m1","text":"Go","status":"failed"}},
+            {"position":1,"item":{"id":"i2","type":"assistant_message","messageId":"m2","text":"Ok","status":"completed"}}]}"""))
+        assertEquals(listOf("failed", null), messages.map { it.itemStatus })
+    }
+
     @Test fun expiredOutputIsNotOfferedForLoadingButABodyReadEarlierStays() {
         val omitted = """{"id":"i","type":"dynamic_tool","status":"completed","input":"q","outputOmitted":true}"""
         val expired = fixture("""{"turnItems":[${omitted.replace("\"outputOmitted\"", "\"outputExpired\":true,\"outputOmitted\"")}]}""")
@@ -61,6 +105,35 @@ class PresentationProjectionTest {
         toolActivities(expired).single().let { assertTrue(it.outputExpired); assertTrue(it.outputOmitted) }
         val loaded = hydrateActivityProjection(fixture("{\"turnItems\":[$omitted]}"), "i", fixture("""{"id":"i","type":"dynamic_tool","output":"Full"}"""))
         toolActivities(retainHydratedActivities(expired, loaded)).single().let { assertEquals("Full", it.output); assertFalse(it.outputExpired) }
+    }
+
+    @Test fun savedOutputPathSaysACommandWasTruncatedEvenWhenNull() {
+        fun activity(fields: String, type: String = "command_execution") =
+            toolActivities(fixture("""{"turnItems":[{"id":"i","type":"$type","status":"completed","input":"q","output":"x"$fields}]}""")).single()
+        activity("").let { assertFalse(it.outputTruncated); assertNull(it.savedOutputPath) }
+        activity(""","savedOutputPath":null""").let { assertTrue(it.outputTruncated); assertNull(it.savedOutputPath) }
+        activity(""","savedOutputPath":"/tmp/run.log"""").let { assertTrue(it.outputTruncated); assertEquals("/tmp/run.log", it.savedOutputPath) }
+        assertFalse(activity(""","savedOutputPath":"/tmp/run.log"""", "dynamic_tool").outputTruncated)
+    }
+
+    @Test fun readingOmittedOutputBringsItsTruncationAlong() {
+        val compact = fixture("""{"turnItems":[{"id":"i","type":"command_execution","status":"completed","input":"q","outputOmitted":true}]}""")
+        assertFalse(toolActivities(compact).single().outputTruncated)
+        for ((wire, path) in listOf("null" to null, "\"/tmp/run.log\"" to "/tmp/run.log")) {
+            val full = fixture("""{"id":"i","type":"command_execution","status":"completed","input":"q","output":"tail","savedOutputPath":$wire}""")
+            toolActivities(hydrateActivityProjection(compact, "i", full)).single().let { assertTrue(it.outputTruncated); assertEquals(path, it.savedOutputPath) }
+        }
+    }
+
+    @Test fun providerRetryIsReadFromErrorItems() {
+        fun retry(fields: String, type: String = "error", failureClass: String = "provider_error") =
+            toolActivities(fixture("""{"turnItems":[{"id":"i","type":"$type","status":"running","failure":{"class":"$failureClass","message":"Overloaded"}$fields}]}""")).single().providerRetry
+        assertNull(retry(""))
+        assertNull(retry(""","retry":null"""))
+        assertNull(retry(""","retry":{"maxAttempts":5}"""))
+        assertNull(retry(""","retry":{"attempt":2}""", type = "dynamic_tool"))
+        assertEquals(ProviderRetry(2), retry(""","retry":{"attempt":2,"maxAttempts":null,"retryDelayMs":null}"""))
+        assertEquals(ProviderRetry(2, 5, 1500, usageLimit = true), retry(""","retry":{"attempt":2,"maxAttempts":5,"retryDelayMs":1500}""", failureClass = "usage_limit"))
     }
 
     @Test fun toolImageCapAndRevisionSensitiveIdentity() {

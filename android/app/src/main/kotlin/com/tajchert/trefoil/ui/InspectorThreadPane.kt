@@ -87,7 +87,7 @@ internal fun inspectorConversationState(state: ClientState, inspector: Inspector
         runs = own?.runs.orEmpty(), attempts = own?.attempts.orEmpty(), subagents = own?.subagents.orEmpty(), activeRunId = own?.activeRunId,
         backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false,
         promptSuggestion = null, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false,
-        busy = false, canWrite = false, canWriteThreads = false, settlementUndo = null,
+        busy = false, threadError = null, canWrite = false, canWriteThreads = false, settlementUndo = null,
     )
 }
 
@@ -107,7 +107,7 @@ internal fun InspectorThreadPane(
     val subject = if (kind == SideThreadKind.SideChat) tr("side chat", "旁支对话") else tr("subagent", "子代理")
     when (inspectorPaneMode(state.inspector, threadId)) {
         InspectorPaneMode.Rows -> Column(modifier.fillMaxSize().testTag("inspector-pane")) {
-            if (inspector?.error == InspectorError.RefreshFailed) InspectorRefreshBanner(onRetry)
+            if (inspector?.error == InspectorError.RefreshFailed) ThreadRetryBanner(tr("Couldn't refresh · showing the last copy", "无法刷新 · 显示上次缓存内容"), "inspector-refresh-banner", onRetry)
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 Conversation(
                     inspectorConversationState(state, inspector, threadId),
@@ -147,11 +147,11 @@ private fun InspectorStatus(tag: String, modifier: Modifier, content: @Composabl
 }
 
 @Composable
-private fun InspectorRefreshBanner(onRetry: () -> Unit) {
+internal fun ThreadRetryBanner(text: String, tag: String, onRetry: () -> Unit) {
     val c = Tf.colors
-    Surface(Modifier.fillMaxWidth().testTag("inspector-refresh-banner"), color = c.s1, contentColor = c.text) {
+    Surface(Modifier.fillMaxWidth().testTag(tag), color = c.s1, contentColor = c.text) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(tr("Couldn't refresh · showing the last copy", "无法刷新 · 显示上次缓存内容"), Modifier.weight(1f).padding(vertical = 10.dp), style = TrefoilType.meta, color = c.muted)
+            Text(text, Modifier.weight(1f).padding(vertical = 10.dp), style = TrefoilType.meta, color = c.muted)
             TextButton(onClick = onRetry) { Text(tr("Retry", "重试")) }
         }
     }

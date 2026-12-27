@@ -3,10 +3,13 @@
  */
 package com.tajchert.trefoil.ui
 
+import com.tajchert.trefoil.core.model.ProviderRetry
 import com.tajchert.trefoil.core.model.RemoteFileReference
 import com.tajchert.trefoil.core.model.ToolActivity
 import com.tajchert.trefoil.core.model.computeFileChangeLineCounts
 import com.tajchert.trefoil.core.model.toolTextIndicatesEditFailure
+import java.math.BigDecimal
+import java.math.RoundingMode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -64,6 +67,7 @@ private data class DisplayFailureCacheKey(
     val exitCode: Int?,
     val outputIndicatesFailure: Boolean?,
     val failure: String?,
+    val providerRetry: ProviderRetry?,
     val inputHash: Int,
     val outputLength: Int,
     val outputHash: Int,
@@ -76,6 +80,7 @@ private class DisplayFailureByIdEntry(
     val exitCode: Int?,
     val outputIndicatesFailure: Boolean?,
     val failure: String?,
+    val providerRetry: ProviderRetry?,
     val inputRef: String?,
     val outputRef: String?,
     val result: Boolean,
@@ -105,7 +110,8 @@ private object DisplayFailureCache {
                 fast.title == activity.title &&
                 fast.exitCode == activity.exitCode &&
                 fast.outputIndicatesFailure == activity.outputIndicatesFailure &&
-                fast.failure == activity.failure
+                fast.failure == activity.failure &&
+                fast.providerRetry == activity.providerRetry
             ) {
                 return fast.result
             }
@@ -118,6 +124,7 @@ private object DisplayFailureCache {
             exitCode = activity.exitCode,
             outputIndicatesFailure = activity.outputIndicatesFailure,
             failure = activity.failure,
+            providerRetry = activity.providerRetry,
             inputHash = input?.hashCode() ?: 0,
             outputLength = out?.length ?: -1,
             outputHash = out?.hashCode() ?: 0,
@@ -131,6 +138,7 @@ private object DisplayFailureCache {
                     exitCode = activity.exitCode,
                     outputIndicatesFailure = activity.outputIndicatesFailure,
                     failure = activity.failure,
+                    providerRetry = activity.providerRetry,
                     inputRef = input,
                     outputRef = out,
                     result = cached,
@@ -148,6 +156,7 @@ private object DisplayFailureCache {
                 exitCode = activity.exitCode,
                 outputIndicatesFailure = activity.outputIndicatesFailure,
                 failure = activity.failure,
+                providerRetry = activity.providerRetry,
                 inputRef = input,
                 outputRef = out,
                 result = computed,
@@ -160,10 +169,11 @@ private object DisplayFailureCache {
 /**
  * T3 `workEntryDisplayIndicatesToolFailure`: error items, failed/declined status, failure text, a failed T3 tool result,
  * then for commands the exit code (which outranks output text), outputIndicatesFailure and the output text heuristic.
- * Cancelled/interrupted/stopped are not failures. Reasoning prose is never scanned.
+ * Cancelled/interrupted/stopped are not failures, nor is a provider retry before it gives up. Reasoning prose is never scanned.
  */
 internal val ToolActivity.displayFailure: Boolean get() {
-    if (kind == "error" || status in failedStatuses) return true
+    if (severeFailure || status in failedStatuses) return true
+    if (providerRetry != null) return false
     if (kind == "reasoning" || kind in nonToolKinds) return false
     if (!failure.isNullOrBlank()) return true
     if (output.isNullOrEmpty()) {
@@ -181,8 +191,31 @@ internal val ToolActivity.displayFailure: Boolean get() {
     }
 }
 
-/** Provider error items (kind `error`) and other severe failures render prominently (destructive colour); everything else stays subtle. */
-internal val ToolActivity.severeFailure: Boolean get() = kind == "error"
+/** Provider error items (kind `error`) render prominently (destructive colour), a retried one only once it failed; everything else stays subtle. */
+internal val ToolActivity.severeFailure: Boolean get() = kind == "error" && (providerRetry == null || status == "failed")
+
+/** T3 `providerErrorPresentation` label of a retried provider error. */
+private fun providerRetryLabel(retry: ProviderRetry, status: String): String {
+    val progress = if (retry.maxAttempts == null) "${retry.attempt}" else "${retry.attempt}/${retry.maxAttempts}"
+    val retries = "$progress ${if (retry.attempt == 1) "retry" else "retries"}"
+    return when (status) {
+        "running" -> l10n("Retrying provider ($progress)", "正在重试供应商（$progress）")
+        "completed" -> l10n("Provider recovered ($retries)", "供应商已恢复（重试 $progress 次）")
+        "failed" -> if (retry.usageLimit) {
+            l10n("Usage limit reached after $retries", "重试 $progress 次后达到用量上限")
+        } else {
+            l10n("Provider error after $retries", "重试 $progress 次后供应商出错")
+        }
+        else -> l10n("Provider retry stopped ($progress)", "已停止供应商重试（$progress）")
+    }
+}
+
+/** The failure message, and while a provider retry waits, for how long (T3 `providerErrorPresentation` detail). */
+internal val ToolActivity.failureText: String? get() {
+    val delay = providerRetry?.delayMillis?.takeIf { status == "running" && it > 0 } ?: return failure
+    val wait = if (delay < 1_000) "${delay}ms" else BigDecimal(delay).movePointLeft(3).setScale(1, RoundingMode.HALF_UP).toPlainString().removeSuffix(".0") + "s"
+    return listOfNotNull(failure?.takeIf { it.isNotBlank() }, l10n("Waiting $wait before retry.", "等待 $wait 后重试。")).joinToString(" ")
+}
 
 /**
  * Activities shown inside a group: reasoning only with non-blank text (or omitted output the user can load). Everything else stays
@@ -759,6 +792,7 @@ internal fun workEntryLabel(activity: ToolActivity): String {
         }
     }
     if (activity.kind == "reasoning") return thoughtPreview(activity.reasoningText).ifBlank { l10n("Thought", "已思考") }
+    activity.providerRetry?.let { return providerRetryLabel(it, activity.status) }
     t3ToolDisplayName(activity, activity.lifecycle)?.let { return it }
     val command = activity.input?.takeIf { activity.kind == "command_execution" && it.isNotBlank() }
     if (command != null) return activity.commandDescription ?: when (activity.lifecycle) {
@@ -1074,8 +1108,16 @@ internal fun commandProgramName(command: String): String? {
     for (segment in shellSegments(withoutShellWrapper(command)) ?: return null) {
         val tokens = shellTokens(segment) ?: return null
         var index = 0
-        while (index < tokens.size && (envAssignment.matches(tokens[index]) || tokens[index] in commandPrefixes ||
-                (tokens[index].startsWith("-") && index > 0 && tokens[index - 1] in commandPrefixes))) index++
+        var prefix: String? = null
+        while (index < tokens.size) {
+            val word = tokens[index]
+            index += when {
+                envAssignment.matches(word) -> 1
+                word in commandPrefixes -> { prefix = word; 1 }
+                prefix != null && word.startsWith("-") -> if (prefixValueOptions[prefix]?.matches(word) == true) 2 else 1
+                else -> break
+            }
+        }
         val token = tokens.getOrNull(index) ?: continue
         if (token in navigationCommands) continue
         val program = token.split('/', '\\').last().removeSuffix(".exe").removeSuffix(".EXE")
@@ -1285,7 +1327,16 @@ private fun computeT3ToolName(activity: ToolActivity): String? = with(activity) 
         ?: namespacedToolName.find(label)?.groupValues?.get(1)
         ?: label.lowercase().replace(toolNameSeparators, "_")
     val action = input?.let { toolActionRegex.find(it)?.groupValues?.get(1) }
-    action?.let { resolveT3ActionToolName(name, it) }?.takeIf { it in t3Tools } ?: name.takeIf { it in t3Tools }
+    val resolvedName = action?.let { resolveT3ActionToolName(name, it) }?.takeIf { it in t3Tools } ?: name
+    // T3: a `schedule_task` call that names a task updates it.
+    val effectiveName = if (resolvedName == "schedule_task" && namesScheduledTask(input)) "update_scheduled_task" else resolvedName
+    return effectiveName.takeIf { it in t3Tools }
+}
+
+private fun namesScheduledTask(input: String?): Boolean {
+    val fields = input?.let { runCatching { Json.parseToJsonElement(it) }.getOrNull() } as? JsonObject ?: return false
+    val id = fields["scheduledTaskId"] ?: (fields["args"] as? JsonObject)?.get("scheduledTaskId")
+    return id != null && id !is JsonNull
 }
 
 /** T3 `parseT3McpToolName` on the title (Trefoil keeps the raw tool name there when the item has no title). */
@@ -1509,7 +1560,13 @@ private val sentenceEnd = Regex("""[.?!]["'”’)]?(?=\s)""")
 // region Shell parsing
 
 private val shellPrograms = setOf("bash", "sh", "zsh", "dash", "ksh", "fish")
-private val commandPrefixes = setOf("sudo", "env", "time", "exec", "command", "nohup", "nice", "builtin", "xargs")
+private val commandPrefixes = setOf("sudo", "env", "time", "exec", "command", "nohup", "nice", "builtin", "xargs",
+    "stdbuf", "setsid", "caffeinate", "ionice")
+/** T3 `OPTION_WRAPPERS`: the options of a prefix that take the next word as their value. */
+private val prefixValueOptions = mapOf(
+    "nice" to Regex("""-n|--adjustment"""), "stdbuf" to Regex("""-[ioe]|--(?:input|output|error)"""),
+    "caffeinate" to Regex("""-[dimsu]*[tw]"""), "ionice" to Regex("""-t?[cn]|--class(?:data)?"""),
+)
 private val navigationCommands = setOf("cd", "pushd", "popd", "export", "set", "unset", "source", ".", "true", ":", "wait")
 private val envAssignment = Regex("""^[A-Za-z_][A-Za-z0-9_]*=.*""")
 private val controlCharacters = Regex("""[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]""")

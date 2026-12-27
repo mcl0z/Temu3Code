@@ -87,5 +87,6 @@ internal fun ClientState.threadListView(): ClientState = copy(
     activeRunId = null,
     canSteer = false,
     canStop = false,
+    threadError = null,
     familiesRead = null,
 )

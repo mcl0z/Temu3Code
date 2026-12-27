@@ -22,7 +22,9 @@ import com.tajchert.trefoil.ui.files.WorkspaceFilesCoordinator
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.platform.platformElapsedRealtime
 import com.tajchert.trefoil.ui.platform.platformOpenExternalUrl
+import com.tajchert.trefoil.ui.diff.ChangesScrollMemory
 import com.tajchert.trefoil.ui.ports.PortForwardCoordinator
+import com.tajchert.trefoil.ui.pr.PullRequestCommentDrafts
 import com.tajchert.trefoil.ui.pr.PullRequestListCoordinator
 import com.tajchert.trefoil.ui.pr.PullRequestSender
 import com.tajchert.trefoil.ui.screens.ScreenSessionCoordinator
@@ -1162,6 +1164,10 @@ internal class DesktopAppModel(
         sendAction = { key, action, method -> mutationsInFlight.tracked { client.runPullRequestAction(key, action, method) } },
         sendComment = { key, body -> mutationsInFlight.tracked { client.commentOnPullRequest(key, body) } },
     )
+    /** Where each turn's diff was left, in memory: it outlives the Changes screen. */
+    val changesScrollMemory = ChangesScrollMemory()
+    /** Unsent PR comments, in memory: they outlive the panel. */
+    val pullRequestCommentDrafts = PullRequestCommentDrafts()
     val pullRequestBusy: StateFlow<Set<PullRequestKey>> = pullRequestSender.busy
     val pullRequestErrors: StateFlow<Map<PullRequestKey, String>> = pullRequestSender.errors
 
@@ -2452,6 +2458,7 @@ internal class DesktopAppModel(
             answerSubmissions.settled(requestId, success)
         }
     }
+    fun commandOutput(target: CommandOutputTarget): Flow<CommandOutput> = clientSlot.commandOutput(target)
     fun observeCommandOutput(threadId: String, itemId: String): Flow<LiveCommandOutput> =
         client.observeCommandOutput(threadId, itemId)
     suspend fun forceStopThread(threadId: String, runId: String? = null): Result<String> =
@@ -2661,7 +2668,11 @@ internal class DesktopAppModel(
 
     fun disconnect() {
         alertDriver.cancelAll()
-        state.value.environment?.id?.let(pastedKeys::clear)
+        state.value.environment?.id?.let { id ->
+            pastedKeys.clear(id)
+            pullRequestCommentDrafts.forget(id)
+            changesScrollMemory.forget(id)
+        }
         dropPendingOpen()
         connectionEpoch++; autoReconnectJob?.cancel(); connectionJob?.cancel()
         scope.launch { connectionMutex.withLock { portForwards.releaseAll(); disconnectCurrent() } }
@@ -2690,6 +2701,8 @@ internal class DesktopAppModel(
     fun forget(environment: SavedEnvironment) = action(l10n("Could not remove machine.", "无法移除机器。")) {
         val id = environment.id
         pastedKeys.clear(id)
+        pullRequestCommentDrafts.forget(id)
+        changesScrollMemory.forget(id)
         _authRejected.update { it - id }
         shellCacheRead += id
         if (pendingOpen?.environmentId == id) dropPendingOpen()

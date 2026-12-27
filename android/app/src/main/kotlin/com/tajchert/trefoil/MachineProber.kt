@@ -13,7 +13,8 @@ interface ProbeTunnel { val baseUrl: String; fun close() }
  * Races [routes] concurrently in preference order (staggered by [PROBE_STAGGER_MS] when an earlier route is still in
  * flight) with [single] (a one-address probe): the first [MachineProbe.Online] wins and cancels remaining routes, an
  * [MachineProbe.AuthFailed] is decisive (the token is the same on every route) and stops, and an identity mismatch or
- * blocked address ([MachineProbe.NeedsAttention]) moves on but is reported if no route ends up online. Each route gets
+ * blocked address ([MachineProbe.NeedsAttention]) moves on but is reported if no route ends up online, then a server that
+ * answered with an error ([MachineProbe.ServerError]). Each route gets
  * [preflightTimeoutMillis]-sized budget (Lan/Tailnet 3 s, others [publicTimeoutMillis]) so a dead LAN address cannot
  * starve the tunnel ([probeRouteTimeoutMillis]). Adapter over the single-route `EnvironmentProbe.probe`; the session's multi-route probe has the
  * same contract and may replace it.
@@ -27,6 +28,7 @@ suspend fun probeRoutes(routes: List<EnvironmentRoute>, publicTimeoutMillis: Lon
         var nextIndex = 0
         var latestIndex = -1
         var attention = false
+        var serverError = false
 
         fun launchNext() {
             val index = nextIndex++
@@ -48,7 +50,11 @@ suspend fun probeRoutes(routes: List<EnvironmentRoute>, publicTimeoutMillis: Lon
 
         fun recordNonDecisive(result: MachineProbe) {
             inFlight--
-            if (result == MachineProbe.NeedsAttention) attention = true
+            when (result) {
+                MachineProbe.NeedsAttention -> attention = true
+                MachineProbe.ServerError -> serverError = true
+                else -> {}
+            }
         }
 
         launchNext()
@@ -88,7 +94,7 @@ suspend fun probeRoutes(routes: List<EnvironmentRoute>, publicTimeoutMillis: Lon
                 recordNonDecisive(arrived.value)
             }
         }
-        if (attention) MachineProbe.NeedsAttention else MachineProbe.Unreachable
+        if (attention) MachineProbe.NeedsAttention else if (serverError) MachineProbe.ServerError else MachineProbe.Unreachable
     }
 }
 
@@ -148,8 +154,8 @@ class MachineProber(
             if (result == MachineProbe.Online || result == MachineProbe.AuthFailed) return result
             results += result
         }
-        // Nothing online: report what needs the user first (SSH login, then identity/trust, then missing credentials).
-        return listOf(MachineProbe.AuthFailed, MachineProbe.NeedsAttention, MachineProbe.Unknown).firstOrNull { it in results } ?: MachineProbe.Unreachable
+        // Nothing online: report what needs the user first (SSH login, then identity/trust), then a server error, then missing credentials.
+        return listOf(MachineProbe.AuthFailed, MachineProbe.NeedsAttention, MachineProbe.ServerError, MachineProbe.Unknown).firstOrNull { it in results } ?: MachineProbe.Unreachable
     }
 
     /** Second: true when the T3 server itself rejected the token (decisive for every route), not the SSH login. */
