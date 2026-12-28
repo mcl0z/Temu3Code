@@ -36,6 +36,7 @@ import java.security.spec.X509EncodedKeySpec
 import java.util.EnumSet
 import java.util.Properties
 import java.util.UUID
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.crypto.AEADBadTagException
@@ -598,6 +599,37 @@ object DesktopComposerDraftStore {
     }
 }
 
+/** Caller holds the store lock when scheduling. Edits during a write enqueue one more snapshot. */
+private class DesktopPropertiesWriter(
+    private val file: File,
+    private val lock: Any,
+    private val props: Properties,
+    private val title: String,
+    private val executor: ExecutorService,
+) {
+    private var pending = false
+
+    fun scheduleLocked() {
+        if (pending) return
+        pending = true
+        executor.execute {
+            val snapshot = synchronized(lock) {
+                pending = false
+                props.clone() as Properties
+            }
+            runCatching {
+                val out = ByteArrayOutputStream()
+                out.writer(Charsets.UTF_8).use { snapshot.store(it, title) }
+                atomicWriteBytes(file, out.toByteArray(), ownerOnly = true)
+            }
+        }
+    }
+
+    fun flushSync(timeoutMs: Long) {
+        runCatching { executor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS) }
+    }
+}
+
 /**
  * Lightweight atomic [Properties]-backed preferences store for Desktop.
  */
@@ -607,6 +639,7 @@ class DesktopPrefs(
     private val file = File(dataDir, "prefs.properties")
     private val lock = Any()
     private val props = Properties()
+    private val writer = DesktopPropertiesWriter(file, lock, props, "Trefoil Desktop Preferences", writerExecutor)
 
     init {
         synchronized(lock) {
@@ -644,7 +677,7 @@ class DesktopPrefs(
         get() = synchronized(lock) {
             props.getProperty(KEY_CLIENT_ACTIVITY_ID)?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().also {
                 props.setProperty(KEY_CLIENT_ACTIVITY_ID, it)
-                flushLocked()
+                writer.scheduleLocked()
             }
         }
 
@@ -662,7 +695,7 @@ class DesktopPrefs(
         synchronized(lock) {
             if (props.getProperty(key) == value) return
             if (value == null) props.remove(key) else props.setProperty(key, value)
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
@@ -675,7 +708,7 @@ class DesktopPrefs(
             val encoded = value.toString()
             if (props.getProperty(key) == encoded) return
             props.setProperty(key, encoded)
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
@@ -688,7 +721,7 @@ class DesktopPrefs(
             val encoded = value.toString()
             if (props.getProperty(key) == encoded) return
             props.setProperty(key, encoded)
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
@@ -703,30 +736,15 @@ class DesktopPrefs(
             if (edited == snapshot) return
             props.clear()
             edited.forEach { (k, v) -> props.setProperty(k, v) }
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
     fun remove(key: String) = synchronized(lock) {
-        if (props.remove(key) != null) flushLocked()
+        if (props.remove(key) != null) writer.scheduleLocked()
     }
 
-    fun flushSync(timeoutMs: Long = 1_500L) {
-        runCatching {
-            writerExecutor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
-        }
-    }
-
-    private fun flushLocked() {
-        val out = ByteArrayOutputStream()
-        out.writer(Charsets.UTF_8).use { writer ->
-            props.store(writer, "Trefoil Desktop Preferences")
-        }
-        val bytes = out.toByteArray()
-        writerExecutor.execute {
-            runCatching { atomicWriteBytes(file, bytes, ownerOnly = true) }
-        }
-    }
+    fun flushSync(timeoutMs: Long = 1_500L) = writer.flushSync(timeoutMs)
 
     companion object {
         private const val KEY_LAST_ENVIRONMENT_ID = "lastEnvironmentId"
@@ -757,6 +775,7 @@ class DesktopPaneLayoutStore(
     private val file = File(dataDir, "desktop-pane-layout.properties")
     private val lock = Any()
     private val props = Properties()
+    private val writer = DesktopPropertiesWriter(file, lock, props, "Trefoil Desktop Pane Layout", writerExecutor)
 
     init {
         synchronized(lock) {
@@ -775,7 +794,7 @@ class DesktopPaneLayoutStore(
         synchronized(lock) {
             if (props.getProperty(KEY_LEFT_WIDTH) == sanitized) return
             if (sanitized == null) props.remove(KEY_LEFT_WIDTH) else props.setProperty(KEY_LEFT_WIDTH, sanitized)
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
@@ -788,20 +807,11 @@ class DesktopPaneLayoutStore(
         synchronized(lock) {
             if (props.getProperty(KEY_RIGHT_WIDTH) == sanitized) return
             if (sanitized == null) props.remove(KEY_RIGHT_WIDTH) else props.setProperty(KEY_RIGHT_WIDTH, sanitized)
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
-    private fun flushLocked() {
-        val out = ByteArrayOutputStream()
-        out.writer(Charsets.UTF_8).use { writer ->
-            props.store(writer, "Trefoil Desktop Pane Layout")
-        }
-        val bytes = out.toByteArray()
-        writerExecutor.execute {
-            runCatching { atomicWriteBytes(file, bytes, ownerOnly = true) }
-        }
-    }
+    fun flushSync(timeoutMs: Long = 1_500L) = writer.flushSync(timeoutMs)
 
     private companion object {
         const val KEY_LEFT_WIDTH = "left_sidebar_width_dp"

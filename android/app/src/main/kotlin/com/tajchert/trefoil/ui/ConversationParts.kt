@@ -671,16 +671,13 @@ private fun AssistantMessageActionBar(
             }
             val forkReply = LocalForkReply.current?.takeIf { it.messageId == message.id }
             if (forkReply != null && !message.streaming) {
-                ForkReplyButton(
-                    reply = forkReply,
-                    inFlight = LocalForkUi.current.state.inFlight,
-                )
+                ForkReplyButton(reply = forkReply)
             } else {
                 val forking = LocalAssistantForking.current
                 val forkRunId = message.runId?.trim()?.takeIf { it.isNotEmpty() }
                 if (forking.onForkFromRun != null && forkRunId != null && !message.streaming) {
                     val isThisForking = forking.busyRunId == forkRunId
-                    val anyForking = forking.busyRunId != null
+                    val anyForking = forking.busyRunId != null || LocalForkUi.current.state.busy
                     if (isThisForking) {
                         Box(
                             modifier = Modifier

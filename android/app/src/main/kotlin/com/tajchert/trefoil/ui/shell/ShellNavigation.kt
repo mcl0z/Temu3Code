@@ -485,13 +485,15 @@ private fun AppMenuButton(model: ShellNavModel) {
 }
 
 /** 300dp modal drawer for two panes without a rail (600-779dp): the rail's destinations and machine actions. */
+internal val ShellDrawerWidth = 300.dp
+
 @Composable
 internal fun ShellDrawerSheet(model: ShellNavModel, drawerState: DrawerState, close: () -> Unit) {
     val c = Tf.colors
     val entries = model.entries
     var showUpdates by remember { mutableStateOf(false) }
     val navTitle = tr("Navigation", "导航")
-    ModalDrawerSheet(drawerState, Modifier.width(300.dp).semantics { paneTitle = navTitle }, drawerContainerColor = c.sheet, drawerContentColor = c.text) {
+    ModalDrawerSheet(drawerState, Modifier.width(ShellDrawerWidth).semantics { paneTitle = navTitle }, drawerContainerColor = c.sheet, drawerContentColor = c.text) {
         Column(Modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 12.dp)) {
             Row(Modifier.padding(start = 16.dp, top = 8.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TrefoilMark(Modifier.size(28.dp), color = c.accent)

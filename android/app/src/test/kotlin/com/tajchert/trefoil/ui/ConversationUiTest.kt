@@ -37,6 +37,25 @@ class ConversationUiTest {
 
     private fun clickLabeled(label: String) = SemanticsMatcher("onClickLabel == $label") { it.config.getOrNull(SemanticsActions.OnClick)?.label == label }
 
+    @Test fun artifactBadgeIsPresentWhileTimelineIsDeferred() {
+        val sliding = mutableStateOf(true)
+        val state = ClientState(selectedThreadId = "fixture", messages = listOf(
+            ConversationMessage("a", "assistant", "Download /build/app.apk"),
+            ConversationMessage("b", "assistant", "Download /build/app.apk and /build/other.zip"),
+        ))
+        compose.setContent {
+            CompositionLocalProvider(LocalDeferConversationTimeline provides sliding.value) {
+                MaterialTheme { Conversation(state, {}, {}, { _, _, _ -> }) }
+            }
+        }
+        val button = compose.onNodeWithTag("conversation-artifacts-button")
+        button.assertIsDisplayed().assert(hasContentDescription("2", substring = true))
+        val before = button.fetchSemanticsNode().boundsInRoot
+        compose.runOnIdle { sliding.value = false }
+        button.assertIsDisplayed().assert(hasContentDescription("2", substring = true))
+        assertEquals(before, button.fetchSemanticsNode().boundsInRoot)
+    }
+
     @Test fun failedCommandStaysCollapsedUntilTheEntryIsOpened() {
         val activity = mutableStateOf(ToolActivity("command", "Run", kind = "command_execution", status = "running", input = "check"))
         compose.setContent { MaterialTheme { WorkGroup(listOf(activity.value), live = true) } }

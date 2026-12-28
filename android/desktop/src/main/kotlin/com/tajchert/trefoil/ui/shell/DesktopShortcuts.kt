@@ -99,12 +99,14 @@ internal data class Chord(
             "Meta".takeIf { meta && !isMacOs },
         ) + keyName).joinToString("+")
 
-    val parts: List<String> get() = label.split('+')
+    val parts: List<String> get() = label.removeSuffix(keyName).split('+').filter { it.isNotEmpty() } + keyName
 
     val safeForGlobal: Boolean get() = primary || ctrl || alt || meta || key == Key.Escape || key in FunctionKeys
 
     fun matches(event: KeyEvent): Boolean {
-        if (event.key != key || event.isShiftPressed != shift || event.isAltPressed != alt) return false
+        // On a US keyboard the main-row plus is Shift+=. Keep Ctrl+= and keypad + too.
+        val shiftedPlus = primary && !shift && (key == Key.Equals || key == Key.Plus) && event.isShiftPressed
+        if (event.key != key || (!shiftedPlus && event.isShiftPressed != shift) || event.isAltPressed != alt) return false
         return if (primary && isMacOs) {
             // On macOS, match Cmd only so Ctrl+N/F/K remain free for native text editing.
             event.isMetaPressed && !event.isCtrlPressed

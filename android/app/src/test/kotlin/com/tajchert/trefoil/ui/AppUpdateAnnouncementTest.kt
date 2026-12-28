@@ -89,10 +89,30 @@ class AppUpdateAnnouncementTest {
         assertEquals("30.0 MB", androidTop.primaryAsset?.formattedSize)
         assertNull(androidTop.secondaryAsset)
 
-        val windowsParsed = parseGitHubReleasesJson(sampleJson, AppUpdatePlatform.Windows)
+        val windowsParsed = parseGitHubReleasesJson(sampleJson, AppUpdatePlatform.Windows, runtimeArch = "amd64")
         val winTop = windowsParsed.single()
         assertEquals("Temu3Code-windows-x64.msi", winTop.primaryAsset?.name)
         assertEquals("Temu3Code-windows-x64-portable.zip", winTop.secondaryAsset?.name)
+    }
+
+    @Test
+    fun windowsDownloadsMatchTheRunningArchitectureEvenWhenAssetsAreInterleaved() {
+        fun asset(name: String) = AppReleaseAsset(name, "https://example.test/$name")
+        val x64Msi = asset("Temu3Code-windows-x64.msi")
+        val x64Zip = asset("Temu3Code-windows-x64-portable.zip")
+        val armMsi = asset("Temu3Code-windows-arm64.msi")
+        val armZip = asset("Temu3Code-windows-arm64-portable.zip")
+        val assets = listOf(asset("source.zip"), armMsi, x64Zip, x64Msi, armZip)
+        for (arch in listOf("amd64", "x86_64", "x64")) {
+            assertEquals(x64Msi to x64Zip, selectPlatformAssets(assets, AppUpdatePlatform.Windows, arch))
+        }
+        for (arch in listOf("aarch64", "ARM64")) {
+            assertEquals(armMsi to armZip, selectPlatformAssets(assets, AppUpdatePlatform.Windows, arch))
+        }
+        assertEquals(null to null, selectPlatformAssets(assets, AppUpdatePlatform.Windows, "unknown"))
+        assertEquals(null to null, selectPlatformAssets(listOf(x64Msi, x64Zip), AppUpdatePlatform.Windows, "arm64"))
+        assertEquals(armZip to null, selectPlatformAssets(listOf(x64Msi, armZip), AppUpdatePlatform.Windows, "arm64"))
+        assertEquals(x64Msi to null, selectPlatformAssets(listOf(armZip, x64Msi), AppUpdatePlatform.Windows, "amd64"))
     }
 
     @Test

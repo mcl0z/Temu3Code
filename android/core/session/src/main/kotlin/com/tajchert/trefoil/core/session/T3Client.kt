@@ -160,7 +160,7 @@ class T3Client(
     private val releaseCheckTimeoutMillis: Long = 20_000,
     /** How long [updateServer] follows the server's download and install before its outcome counts as unknown. */
     private val serverUpdateTimeoutMillis: Long = 900_000,
-) : TrefoilClient {
+) : TrefoilClient, ServerToolRunner, AdvancedSettingsRunner {
     private val ownsDiskCache = threadDiskCache == null && threadDiskStore != null
     private val threadDiskCache: ThreadDiskCache? = threadDiskCache ?: threadDiskStore?.let { ThreadDiskCache(it, scope) }
     private val clientActivityId = clientActivityId?.takeIf(::clientActivityIdValid)
@@ -507,7 +507,7 @@ class T3Client(
             retainedRawThreads.remove(id)
             retainedRawThreads[id] = rawShellThreads
             environmentStates.remove(id)
-            environmentStates[id] = current.copy(threadError = null, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = null, screens = ScreenCatalog(), localServers = LocalServerCatalog(), portForwards = emptyList(), promptSuggestion = null, inspector = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, commandOutputStreamingSupported = false, pastedSecretFilesSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, canManageProviders = false, usageAccessAnswers = null, serverSettings = ServerSettingsState(), threads = visibleShellThreads(rawShellThreads, false), olderSettled = current.olderSettled?.idle(), archived = current.archived.idle(), threadGroupsSupported = false, threadGroupsEnabled = false)
+            environmentStates[id] = current.copy(threadError = null, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = null, screens = ScreenCatalog(), localServers = LocalServerCatalog(), portForwards = emptyList(), promptSuggestion = null, inspector = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, commandOutputStreamingSupported = false, pastedSecretFilesSupported = false, storageCleanupSupported = false, settledWorktreeCleanupSupported = false, storageCleanupRunSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, canManageProviders = false, usageAccessAnswers = null, serverSettings = ServerSettingsState(), threads = visibleShellThreads(rawShellThreads, false), olderSettled = current.olderSettled?.idle(), archived = current.archived.idle(), threadGroupsSupported = false, threadGroupsEnabled = false)
             evictRetained()
         }
     }
@@ -935,7 +935,7 @@ class T3Client(
             clearProjection()
             // The inspector's stream ended with the old connection; a reconnect to the same environment keeps its stale rows.
             val staleInspector = state.value.inspector?.takeIf { state.value.environment?.id == environment.id }?.copy(ready = false)
-            update { retained.copy(threadError = null, inspector = staleInspector, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, commandOutputStreamingSupported = false, pastedSecretFilesSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, canManageProviders = false, usageAccessAnswers = null, environment = environment, connection = ConnectionStatus.Connecting, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = null, settlementUndo = null, threadActionsConfigured = false, activeRoute = null,
+            update { retained.copy(threadError = null, inspector = staleInspector, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, commandOutputStreamingSupported = false, pastedSecretFilesSupported = false, storageCleanupSupported = false, settledWorktreeCleanupSupported = false, storageCleanupRunSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, canManageProviders = false, usageAccessAnswers = null, environment = environment, connection = ConnectionStatus.Connecting, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = null, settlementUndo = null, threadActionsConfigured = false, activeRoute = null,
                 localServers = LocalServerCatalog(), previewTunnelSetting = null, previewTunnelDisabled = false, portForwards = emptyList(), promptSuggestion = null, threads = shownShellThreads(rawShellThreads, false), olderSettled = retained.olderSettled?.let { if (shellExtras.isEmpty) it.copy(pages = emptyMap()) else it.idle() }, familiesRead = retained.familiesRead?.let { if (keepsExtras) it else emptySet() }, archived = if (retained.environment?.id == environment.id) retained.archived.idle() else ArchivedThreadsState(), threadGroupsSupported = false, threadGroupsEnabled = false) }
             committedThreadId = state.value.selectedThreadId
             optimisticThreadId = null
@@ -1125,6 +1125,9 @@ class T3Client(
                         projectDefaults = projectDefaults,
                         modelPreferences = preferences,
                         serverSettings = parsedServerSettings,
+                        storageCleanupSupported = envCaps["storageCleanup"] == JsonPrimitive(true),
+                        settledWorktreeCleanupSupported = envCaps["settledWorktreeCleanup"] == JsonPrimitive(true),
+                        storageCleanupRunSupported = envCaps["storageCleanupRun"] == JsonPrimitive(true),
                         serverVersion = serverVer,
                         serverDatabaseMigration = serverDbMigration,
                         npmReleaseLookupSupported = npmReleaseLookup,
@@ -1362,7 +1365,7 @@ class T3Client(
         streamProviders(event, configProviders)?.let(::applyConfigProviders)
         when (event.string("type")) {
             "settingsUpdated" -> ((event["payload"] as? JsonObject)?.get("settings") as? JsonObject)?.let { applyAddProjectSource(addProjectSourceWithSettings(addProjectSource, it)); applyTunnelConfig(tunnelConfig.withSettings(it)); applyModelPreferences(it); applyPromptSuggestionsSetting(promptSuggestionsSetting(it)); applyThreadGroupsSetting(threadGroupsSetting(it)); applyServerSettings(it) }
-            "snapshot" -> (event["config"] as? JsonObject)?.let { applyServerMaintenance(environmentId, it); applyAddProjectSource(it); applyTunnelConfig(tunnelConfig.withConfig(it)); applyModelPreferences(it["settings"] as? JsonObject); applyPromptSuggestionsSetting(promptSuggestionsSetting(it["settings"] as? JsonObject)); applyThreadGroupsConfig(it); applyPastedSecretFiles(it); applyServerSettings(it["settings"] as? JsonObject); parseHostPressure(it["hostPressure"])?.let(::applyHostPressure) }
+            "snapshot" -> (event["config"] as? JsonObject)?.let { applyServerMaintenance(environmentId, it); applyAddProjectSource(it); applyTunnelConfig(tunnelConfig.withConfig(it)); applyModelPreferences(it["settings"] as? JsonObject); applyPromptSuggestionsSetting(promptSuggestionsSetting(it["settings"] as? JsonObject)); applyThreadGroupsConfig(it); applyStorageCapabilities(it); applyPastedSecretFiles(it); applyServerSettings(it["settings"] as? JsonObject); parseHostPressure(it["hostPressure"])?.let(::applyHostPressure) }
             "hostPressureUpdated" -> parseHostPressure(event["payload"])?.let(::applyHostPressure)
         }
         if (event.string("type") != "snapshot") return
@@ -1447,7 +1450,7 @@ class T3Client(
     }
 
     /** Adopts [ServerSettingsState] and new-thread defaults from server [settings]. Caller holds [lifecycleLock]. */
-    private fun applyServerSettings(settings: JsonObject?) {
+    private fun applyServerSettings(settings: JsonObject?, fullSnapshot: Boolean = true) {
         if (settings == null) return
         val next = parseServerSettings(settings, state.value.serverSettings)
         val defaultMode = RuntimeMode.fromWire(settings.string("defaultRuntimeMode"))
@@ -1457,7 +1460,8 @@ class T3Client(
             it.copy(
                 serverSettings = next,
                 defaultRuntimeMode = defaultMode ?: it.defaultRuntimeMode,
-                defaultThreadEnvMode = if ("defaultThreadEnvMode" in settings) defaultEnvMode else it.defaultThreadEnvMode,
+                // T3 omits this field when a complete settings snapshot inherits the project configuration.
+                defaultThreadEnvMode = if (fullSnapshot || "defaultThreadEnvMode" in settings) defaultEnvMode else it.defaultThreadEnvMode,
                 defaultModelSelection = if ("defaultModelSelection" in settings) defaultModel else it.defaultModelSelection,
                 projectDefaults = if ("projectSettingsOverrides" in settings) projDefaults else it.projectDefaults,
             )
@@ -1532,6 +1536,15 @@ class T3Client(
         if (state.value.threadGroupsSupported != supported || state.value.threadGroupsEnabled != enabled || shown !== state.value.threads) {
             update { it.copy(threadGroupsSupported = supported, threadGroupsEnabled = enabled, threads = shown) }
         }
+    }
+
+    private fun applyStorageCapabilities(config: JsonObject) {
+        val caps = config.obj("environment").obj("capabilities")
+        update { it.copy(
+            storageCleanupSupported = caps["storageCleanup"] == JsonPrimitive(true),
+            settledWorktreeCleanupSupported = caps["settledWorktreeCleanup"] == JsonPrimitive(true),
+            storageCleanupRunSupported = caps["storageCleanupRun"] == JsonPrimitive(true),
+        ) }
     }
 
     /** Adopts `pastedSecretFiles` from a config snapshot. Caller holds [lifecycleLock]. */
@@ -2059,13 +2072,13 @@ class T3Client(
         undoPlan = null; pendingModelSelections = null; serverPreferences = ModelPreferences(); pendingFavorites.clear(); pendingHiddenModels.clear()
         olderCountJob?.cancel(); olderCountJob = null
         threadGroupsEnabled = false
-        update { it.copy(connection =ConnectionStatus.Error, threadError = null, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = message, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, commandOutputStreamingSupported = false, pastedSecretFilesSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
+        update { it.copy(connection =ConnectionStatus.Error, threadError = null, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = message, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, commandOutputStreamingSupported = false, pastedSecretFilesSupported = false, storageCleanupSupported = false, settledWorktreeCleanupSupported = false, storageCleanupRunSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
         pending.values.forEach { it.completeExceptionally(IllegalStateException(message)) }; pending.clear()
         streams.clear(); endCommandOutputStreams(); heartbeat?.cancel(); stopReplyWatch(); socket?.cancel(); socket = null
         pullRequestSessionLost()
     }
     private fun stopReplyWatch() { replyWatch?.cancel(); replyWatch = null; awaitingReply = false }
-    private fun resetRoute() { synchronized(childApprovalLock) { childApprovalJob?.cancel(); childApprovalJob = null; lastChildApprovalSig = null }; maintenance.value = null; maintenanceSession = null; prefetchJob?.cancel(); prefetchJob = null; diskWarmupJob?.cancel(); diskWarmupJob = null; endDiscovery(); cloneSubscription = null; addProjectSource = null; tunnelConfig = PreviewTunnelConfig(); activeBase = null; liveShellOrigin = null; pendingRouteHints = null; directEndpoints = null; initialHintSent = false; endpointsProvisional = false; configSubscription = null
+    private fun resetRoute() { synchronized(childApprovalLock) { childApprovalJob?.cancel(); childApprovalJob = null; lastChildApprovalSig = null }; stagedUpdate = null; maintenance.value = null; maintenanceSession = null; prefetchJob?.cancel(); prefetchJob = null; diskWarmupJob?.cancel(); diskWarmupJob = null; endDiscovery(); cloneSubscription = null; addProjectSource = null; tunnelConfig = PreviewTunnelConfig(); activeBase = null; liveShellOrigin = null; pendingRouteHints = null; directEndpoints = null; initialHintSent = false; endpointsProvisional = false; configSubscription = null
         firstConfig?.completeExceptionally(IllegalStateException("Connection was cancelled")); firstConfig = null; configPublished = false; earlyConfigEvents.clear(); configProviders = emptyList(); scratchRoot = null; settingsProviderInstances = null; linkStateJob?.cancel(); linkStateJob = null; renewJob?.cancel(); renewJob = null
         // The socket is gone with its streams; the next connection reads the setting again.
         promptSuggestionsEnabled = false; stopPromptSuggestion()
@@ -2095,7 +2108,7 @@ class T3Client(
         undoPlan = null; pendingModelSelections = null; serverPreferences = ModelPreferences(); pendingFavorites.clear(); pendingHiddenModels.clear()
         olderCountJob?.cancel(); olderCountJob = null
         threadGroupsEnabled = false
-        update { it.copy(connection =ConnectionStatus.Disconnected, threadError = null, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = reason ?: it.error, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, commandOutputStreamingSupported = false, pastedSecretFilesSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
+        update { it.copy(connection =ConnectionStatus.Disconnected, threadError = null, canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, modelPreferences = ModelPreferences(), serverSettings = ServerSettingsState(), canRead = false, shellLive = false, canReadUsage = false, queuedMessages = emptyList(), queueHeld = false, runResume = null, forkPoint = null, canSteer = false, canStop = false, busy = false, error = reason ?: it.error, threadActionsConfigured = false, settlementUndo = null, activeRoute = null, sideChatsSupported = false, threadWorkspaceMovesSupported = false, threadHandoffSupported = false, commandOutputStreamingSupported = false, pastedSecretFilesSupported = false, storageCleanupSupported = false, settledWorktreeCleanupSupported = false, storageCleanupRunSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), hostPressure = null, issuesSupported = false, issueLinkedThreadsSupported = false, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false, threads = shownShellThreads(rawShellThreads, false), olderSettled = it.olderSettled?.idle(), archived = it.archived.idle()) }
     }
 
     private fun usageEnvironment(): SavedEnvironment {
@@ -6437,29 +6450,240 @@ class T3Client(
         )
     }
 
+    override fun pendingLogin(environmentId: String, instance: String): PendingLogin? = synchronized(lifecycleLock) {
+        if (mcpFresh(environmentId) && state.value.canManageProviders) ServerTools.login(instance,configProviders) else null
+    }
+
+    private val toolWriteLock = Mutex()
+    private var stagedUpdate: Pair<Long, String>? = null
+
+    override suspend fun <T> runTool(environmentId: String, tool: ServerTool<T>): T {
+        fun allowed(): Boolean {
+            if (!mcpFresh(environmentId) || !tool.allowed(state.value, maintenance.value)) return false
+            if (tool.write && linkStale()) return false
+            return when (tool.method) {
+                "server.acceptAcpRegistryUrlAuth" -> pendingLogin(environmentId, tool.payload.string("instanceId"))?.id == tool.payload.string("elicitationId")
+                "server.updateServer" -> !crossesT3ReleaseTrack(checkNotNull(maintenance.value).serverVersion, tool.payload.string("targetVersion"))
+                else -> true
+            }
+        }
+        val epoch = synchronized(lifecycleLock) { check(allowed()); generation }
+        suspend fun sendOnce(): T {
+            synchronized(lifecycleLock) {
+                check(epoch == generation && allowed())
+                if (tool.method == "server.commitDesktopUpdate") {
+                    check(stagedUpdate == (epoch to tool.payload.string("requestId")))
+                    stagedUpdate = null
+                }
+                if (tool.method == "server.updateServer") stagedUpdate = null
+            }
+            if (tool.method == "server.signalProcess") {
+                val current = runTool(environmentId, ServerTools.processes())
+                check(current.any { JsonPrimitive(it.pid) == tool.payload["pid"] && JsonPrimitive(it.started) == tool.payload["startTimeMs"] })
+            }
+            val reply = rpc(tool.method, tool.payload, epoch, guard = ::allowed,
+                timeoutMillis = if (tool.write) maxOf(requestTimeoutMillis, 180_000L) else requestTimeoutMillis,
+                interruptOnAbandon = !tool.write)
+            val result = withContext(Dispatchers.Default) { tool.decode(reply) }
+            synchronized(lifecycleLock) {
+                check(epoch == generation && mcpFresh(environmentId) && tool.allowed(state.value, maintenance.value))
+                if (result is StagedDesktop) stagedUpdate = epoch to result.token
+            }
+            return result
+        }
+        if (!tool.write) return sendOnce()
+        check(toolWriteLock.tryLock()) { "Another server operation is pending" }
+        try { return mutating { sendOnce() } } finally { toolWriteLock.unlock() }
+    }
+
+    private val settingsWriteMutex = Mutex()
+
+    suspend fun providerRuntimeModeLimits(target: ProjectRuntimeTarget): Map<RuntimeMode, RuntimeModeLimitReason> {
+        fun fresh() = mcpFresh(target.environmentId) && state.value.projectRuntimeTarget(target.projectId) == target
+        val epoch = synchronized(lifecycleLock) { check(fresh()); generation }
+        val payload = buildJsonObject {
+            put("instanceId", target.instanceId)
+            put("cwd", target.cwd)
+        }
+        val reply = rpc("server.getProviderRuntimeModeLimits", payload, epoch, guard = ::fresh)
+        synchronized(lifecycleLock) { check(generation == epoch && fresh()) }
+        return (reply as? JsonObject)?.objects("limits").orEmpty().mapNotNull { item ->
+            val mode = RuntimeMode.fromWire(item.string("mode")) ?: return@mapNotNull null
+            val reason = RuntimeModeLimitReason.entries.firstOrNull { it.wire == item.string("reason") }
+                ?: return@mapNotNull null
+            mode to reason
+        }.toMap()
+    }
+
+    /** Discover models of a registered generator by ID. Never send a config, API key or test prompt. */
+    suspend fun listTextGeneratorModels(environmentId: String, id: String, refresh: Boolean): List<ModelOption> {
+        fun allowed() = mcpFresh(environmentId) && state.value.canWriteSettings &&
+            state.value.serverSettings.textGenerators[id]?.enabled == true
+        val epoch = synchronized(lifecycleLock) { check(allowed()); generation }
+        val payload = buildJsonObject {
+            put("id", id)
+            if (refresh) put("refresh", true)
+        }
+        val reply = rpc("server.listTextGeneratorModels", payload, epoch, guard = ::allowed)
+        val models = textGeneratorModels(id, reply.jsonObject)
+        synchronized(lifecycleLock) { check(generation == epoch && allowed()) }
+        return models
+    }
+
+    override suspend fun readAdvanced(environmentId: String, field: HostField, project: String?): HostSetting {
+        require(project == null || field.input == SettingInput.Project || field == HostField.Cleanup)
+        require(field.input != SettingInput.Project || project != null)
+        val epoch = synchronized(lifecycleLock) { check(mcpFresh(environmentId)); generation }
+        fun valid() = epoch == generation && mcpFresh(environmentId) &&
+            (project == null || state.value.projects.any { it.id == project })
+        val raw = rpc("server.getSettings", buildJsonObject {}, epoch, guard = ::valid).jsonObject
+        synchronized(lifecycleLock) { check(valid()) }
+        return HostSetting(environmentId, epoch, field, project, raw)
+    }
+
+    override suspend fun saveAdvanced(edit: HostEdit): HostSetting = mutating {
+        val base = edit.base
+        fun valid() = base.epoch == generation && mcpFresh(base.environment) &&
+            edit.allowed(state.value) && !linkStale()
+        settingsWriteMutex.withLock {
+            synchronized(lifecycleLock) { check(valid()) }
+            val live = rpc("server.getSettings", buildJsonObject {}, base.epoch, guard = ::valid).jsonObject
+            val patch = edit.patch(live)
+            fun maySend() = valid() && edit.allowedPatch(state.value, patch)
+            synchronized(lifecycleLock) { check(maySend()) }
+            val result = rpc("server.updateSettings", buildJsonObject { put("patch", patch) },
+                base.epoch, guard = ::maySend, interruptOnAbandon = false).jsonObject
+            val next = HostSetting(base.environment, base.epoch, base.field, base.project, result)
+            synchronized(lifecycleLock) {
+                check(valid())
+                if (edit.field == HostField.Migrate) applyModelPreferences(result)
+                val changed = patch.keys + edit.field.readKey + when (edit.field.input) {
+                    SettingInput.Seconds -> setOf("backgroundActivity", "backgroundActivityProfile")
+                    else -> emptySet()
+                }
+                applyServerSettings(JsonObject(result.filterKeys { it in changed }), fullSnapshot = false)
+            }
+            check(edit.confirmed(next)) { "Change not confirmed" }
+            next
+        }
+    }
+
     override suspend fun updateServerSettings(patch: Map<String, Any?>): Unit = mutating {
         val epoch = synchronized(lifecycleLock) {
-            check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Connect before changing settings" }
-            check(state.value.canWriteSettings) { "This session cannot change server settings" }
+            check(socket != null && state.value.mayPatchSettings(patch.keys)) { "This session cannot change these settings" }
             generation
         }
-        val patchJson = buildJsonObject { patch.forEach { (k, v) -> put(k, anyToJsonElement(v)) } }
-        val payload = buildJsonObject { put("patch", patchJson) }
-        val reply = rpc(
-            "server.updateSettings",
-            payload,
-            epoch,
-            guard = { state.value.canWriteSettings && state.value.connection == ConnectionStatus.Connected },
-        )
-        val replyObj = reply as? JsonObject
+        val requested = buildJsonObject { patch.forEach { (k, v) -> put(k, anyToJsonElement(v)) } }
+        require("setProviderModelOrder" !in requested || requested.size == 1)
+        fun writable() = epoch == generation && state.value.mayPatchSettings(requested.keys) &&
+            ("setProviderModelOrder" !in requested || "providerModelPreferences" in state.value.serverSettings.reportedKeys)
+        settingsWriteMutex.withLock {
+            val patchJson = if ("projectSettingsOverrides" in requested) {
+                require(requested.size == 1)
+                val live = rpc("server.getSettings", buildJsonObject {}, epoch, guard = ::writable).jsonObject
+                projectDefaultsPatch(live, requested.getValue("projectSettingsOverrides").jsonObject)
+            } else requested
+            val reply = rpc("server.updateSettings", buildJsonObject { put("patch", patchJson) }, epoch, guard = ::writable)
+                as? JsonObject ?: error("The server did not confirm the settings change")
+            // An ordering operation returns providerModelPreferences, never the patch operation itself.
+            if ("setProviderModelOrder" in requested) {
+                val change = requested.getValue("setProviderModelOrder").jsonObject
+                val provider = change.getValue("provider").jsonPrimitive.content
+                val expected = change.getValue("modelOrder").jsonArray.map { it.jsonPrimitive.content }
+                check("providerModelPreferences" in reply && modelPreferences(reply, ModelPreferences()).modelOrder[provider].orEmpty() == expected)
+                synchronized(lifecycleLock) {
+                    if (writable()) applyModelPreferences(buildJsonObject { put("providerModelPreferences", reply.getValue("providerModelPreferences")) })
+                }
+                return@withLock
+            }
+            // updateSettings returns ServerSettings. Do not simulate success for fields ignored by old servers.
+            check(requested.keys.all { it in reply || (it == "defaultThreadEnvMode" && requested[it] is JsonNull) }) {
+                "This server did not return the requested setting"
+            }
+            synchronized(lifecycleLock) {
+                if (!writable()) return@synchronized
+                val updated = JsonObject(requested.keys.associateWith { reply[it] ?: JsonNull })
+                if ("enablePreviewTunnel" in updated) applyTunnelConfig(tunnelConfig.withSettings(updated))
+                if ("promptSuggestionsEnabled" in updated) applyPromptSuggestionsSetting(promptSuggestionsSetting(updated))
+                if ("threadGroupsEnabled" in updated) applyThreadGroupsSetting(threadGroupsSetting(updated))
+                applyServerSettings(updated, fullSnapshot = false)
+            }
+        }
+    }
+
+    private suspend fun diagnosticReply(environmentId: String, method: String): JsonObject {
+        fun allowed() = mcpFresh(environmentId) && state.value.canReadUsage
+        val epoch = synchronized(lifecycleLock) { check(allowed()); generation }
+        val reply = rpc(method, buildJsonObject {}, epoch, guard = ::allowed)
         synchronized(lifecycleLock) {
-            if (epoch == generation) {
-                val updatedSettings = if (replyObj != null && replyObj.isNotEmpty()) JsonObject(patchJson + replyObj) else patchJson
-                if ("enablePreviewTunnel" in updatedSettings) applyTunnelConfig(tunnelConfig.withSettings(updatedSettings))
-                if ("promptSuggestionsEnabled" in updatedSettings) applyPromptSuggestionsSetting(promptSuggestionsSetting(updatedSettings))
-                if ("threadGroupsEnabled" in updatedSettings) applyThreadGroupsSetting(threadGroupsSetting(updatedSettings))
-                applyServerSettings(updatedSettings)
-                applyModelPreferences(updatedSettings)
+            check(generation == epoch && allowed())
+            if (method == "server.refreshUsageRates") usageCache.clear()
+        }
+        return reply.jsonObject
+    }
+
+    suspend fun loadDiagnostics(environmentId: String): ServerDiagnostics =
+        parseServerDiagnostics(diagnosticReply(environmentId, "server.getProcessDiagnostics"))
+
+    suspend fun loadTraceDiagnostics(environmentId: String): ServerTraceDiagnostics =
+        parseServerTraceDiagnostics(diagnosticReply(environmentId, "server.getTraceDiagnostics"))
+
+    suspend fun refreshUsageRates(environmentId: String): UsagePriceStatus =
+        parseUsagePriceStatus(diagnosticReply(environmentId, "server.refreshUsageRates"))
+
+    private fun canMaintainDatabase(environmentId: String) =
+        maintenanceFresh(environmentId) && maintenance.value?.canMaintain == true && !linkStale()
+
+    suspend fun readDatabaseSpace(environmentId: String): DatabaseSpace? {
+        val space = storageSnapshot(environmentId, "server.getDatabaseStorage")?.let(::parseDatabaseSpace) ?: return null
+        return synchronized(lifecycleLock) {
+            space.copy(canReclaim = space.canReclaim && canMaintainDatabase(environmentId))
+        }
+    }
+
+    private val reclaimMutex = Mutex()
+
+    /** May restart the server. Never queue a second request or retry after a lost connection. */
+    suspend fun reclaimDatabaseSpace(environmentId: String): Unit = mutating {
+        check(reclaimMutex.tryLock()) { "Database maintenance in progress" }
+        try {
+            val epoch = synchronized(lifecycleLock) { check(canMaintainDatabase(environmentId)); generation }
+            val current = readDatabaseSpace(environmentId)
+            check(current != null && current.canReclaim && current.reclaimableBytes > 0)
+            rpc("server.reclaimDatabaseSpace", buildJsonObject {}, epoch,
+                guard = { canMaintainDatabase(environmentId) }, interruptOnAbandon = false)
+        } finally {
+            reclaimMutex.unlock()
+        }
+    }
+
+    suspend fun readCleanupSummary(environmentId: String): CleanupSummary? =
+        storageSnapshot(environmentId, "server.getStorageCleanupReport")?.let(::parseCleanupSummary)
+
+    /** Storage RPCs replay a nullable snapshot and stay open. Stop the subscription after its first value. */
+    private suspend fun storageSnapshot(environmentId: String, method: String): JsonObject? {
+        val first = CompletableDeferred<JsonElement>()
+        val id = serial.incrementAndGet().toString()
+        val epoch = synchronized(lifecycleLock) {
+            check(mcpFresh(environmentId) && requestStreams.size < 64)
+            requestStreams[id] = RequestStream(
+                onValue = { first.complete(it) },
+                onEnd = { first.completeExceptionally(IllegalStateException("Storage report unavailable")) },
+            )
+            try { send(EffectRpc.request(id, method, buildJsonObject {})) }
+            catch (e: Exception) { requestStreams.remove(id); chunkAcks.ended(id); throw e }
+            generation
+        }
+        try {
+            val result = withTimeoutOrNull(requestTimeoutMillis) { first.await() } ?: error("Storage request timed out")
+            synchronized(lifecycleLock) { check(epoch == generation && mcpFresh(environmentId)) }
+            return if (result is JsonNull) null else result.jsonObject
+        } finally {
+            synchronized(lifecycleLock) {
+                if (requestStreams.remove(id) != null && generation == epoch) {
+                    chunkAcks.ended(id)
+                    runCatching { send(EffectRpc.signal("Interrupt", id)) }
+                }
             }
         }
     }
@@ -6606,17 +6830,19 @@ class T3Client(
         }
     }
 
-    override suspend fun runStorageCleanup(): String? {
+    override suspend fun runStorageCleanup(): String? = runStorageCleanup(checkNotNull(state.value.environment).id)
+
+    suspend fun runStorageCleanup(environmentId: String): String? {
+        fun allowed() = mcpFresh(environmentId) && state.value.canWriteSettings && state.value.storageCleanupRunSupported && !linkStale()
         val epoch = synchronized(lifecycleLock) {
-            check(socket != null && state.value.connection == ConnectionStatus.Connected) { "Connect before running storage cleanup" }
-            check(state.value.canWriteSettings) { "This session cannot run storage cleanup" }
+            check(socket != null && allowed()) { "This session cannot run storage cleanup" }
             generation
         }
         val reply = rpc(
             "server.runStorageCleanup",
             JsonObject(emptyMap()),
             epoch,
-            guard = { state.value.canWriteSettings && state.value.connection == ConnectionStatus.Connected },
+            guard = ::allowed,
             timeoutMillis = maxOf(requestTimeoutMillis, 120_000L),
         )
         val report = reply as? JsonObject ?: return null
@@ -7293,7 +7519,7 @@ class T3Client(
         retainedRawThreads[id] = shell.threads
         if (shown) { rawShellThreads = shell.threads; threadGroupsEnabled = false }
         val restored = base.copy(projects = shell.projects, threads = visibleShellThreads(shell.threads, groupsEnabled = false), shellLoaded = true, shellLive = false,
-            canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, commandOutputStreamingSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), canRead = false, canReadUsage = false, busy = false, promptSuggestion = null, pastedSecretFilesSupported = false, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false)
+            canWrite = false, canWriteThreads = false, canWriteSettings = false, canReadAccess = false, canWriteAccess = false, canWriteSourceControl = false, canReadFiles = false, addProjectConfig = null, projectClones = emptyMap(), projectClonesLoaded = false, pullRequestsSupported = false, pullRequestChecksSupported = false, commandOutputStreamingSupported = false, storageCleanupSupported = false, settledWorktreeCleanupSupported = false, storageCleanupRunSupported = false, peerLinksSupported = false, peerLinkPairingCodesSupported = false, directEndpointUrls = emptyList(), canRead = false, canReadUsage = false, busy = false, promptSuggestion = null, pastedSecretFilesSupported = false, hostPressure = null, canManageProviders = false, usageAccessAnswers = null, threadGroupsSupported = false, threadGroupsEnabled = false)
         if (shown) mutable.value = restored
         environmentStates.remove(id)
         environmentStates[id] = restored
@@ -7838,10 +8064,66 @@ internal fun parseServerSettings(settings: JsonObject?, fallback: ServerSettings
             it == "merge" || it == "squash" || it == "rebase"
         }
     }
+    fun selection(key: String, previous: ModelDefault?) =
+        if (key in settings) modelDefault(settings[key]) else previous
+    fun choice(key: String, previous: String, vararg allowed: String) =
+        text(key, previous).takeIf { it in allowed } ?: previous
+    val legacyIdle = settings["compactIdleThreads"] as? JsonPrimitive
+    val idle = (settings["idleCompaction"] as? JsonPrimitive)?.contentOrNull
+        ?: legacyIdle?.takeIf { it.isString }?.content
+        ?: legacyIdle?.booleanOrNull?.let { if (it) "beforeCacheExpires" else "onReturn" }
+    val projects = settings["projectSettingsOverrides"] as? JsonObject
     val writingStyle = settings["sourceControlWritingStyle"] as? JsonObject
+    val legacyInstructions = text("sourceControlWritingStyle", "")
+    val activity = settings["backgroundActivity"] as? JsonObject
+    val retention = settings["usageHistoryRetentionDays"] as? JsonPrimitive
+    val settle = settings["sidebarAutoSettleAfterDays"]
+
     val customInstructions = (writingStyle?.get("customInstructions") as? JsonPrimitive)?.takeIf { it.isString }?.content
-        ?: fallback.sourceControlCustomInstructions
+        ?: if (settings["sourceControlWritingStyle"] is JsonPrimitive) legacyInstructions else fallback.sourceControlCustomInstructions
     return ServerSettingsState(
+        reportedKeys = fallback.reportedKeys + settings.keys,
+        storageCleanup = parseStorageCleanupPolicy(settings["storageCleanup"], fallback.storageCleanup),
+        disabledProjectProviders = projects?.mapNotNull { (projectId, value) ->
+            val instances = (value as? JsonObject)?.get("providerInstances") as? JsonObject ?: return@mapNotNull null
+            val disabled = instances.filterValues { (it as? JsonObject)?.get("enabled") == JsonPrimitive(false) }.keys
+            if (disabled.isEmpty()) null else projectId to disabled.toSet()
+        }?.toMap() ?: fallback.disabledProjectProviders,
+        automaticModelProjects = projects?.filterValues { (it as? JsonObject)?.get("defaultModelSelection") is JsonNull }?.keys?.toSet()
+            ?: fallback.automaticModelProjects,
+        fallbackModelSelection = selection("fallbackModelSelection", fallback.fallbackModelSelection),
+        sourceControlWriterModelSelection = selection("sourceControlWriterModelSelection", fallback.sourceControlWriterModelSelection),
+        textGenerationModelSelection = selection("textGenerationModelSelection", fallback.textGenerationModelSelection),
+        textGenerators = if ("textGenerators" in settings) textGenerators(settings["textGenerators"]) else fallback.textGenerators,
+        reviewGuideModelSelection = selection("reviewGuideModelSelection", fallback.reviewGuideModelSelection),
+        responseStreamingMode = choice("responseStreamingMode", fallback.responseStreamingMode, "turn", "paragraph"),
+        idleCompaction = idle?.takeIf { it in setOf("onReturn", "off", "beforeCacheExpires") } ?: fallback.idleCompaction,
+        legacyIdleModeString = legacyIdle?.isString ?: fallback.legacyIdleModeString,
+        sidebarAutoSettleAfterDays = if (settle is JsonNull) null else (settle as? JsonPrimitive)?.intOrNull?.takeIf { it in 1..90 } ?: fallback.sidebarAutoSettleAfterDays,
+        sidebarAutoSettleKeepPullRequests = bool("sidebarAutoSettleKeepPullRequests", fallback.sidebarAutoSettleKeepPullRequests),
+        telemetryTier = if ("telemetryTier" in settings) text("telemetryTier", "").takeIf { it in setOf("off", "minimal", "full") } else fallback.telemetryTier,
+        autoUpdateProviders = bool("autoUpdateProviders", fallback.autoUpdateProviders),
+        workflowsEnabled = bool("workflowsEnabled", fallback.workflowsEnabled),
+        workflowSkippedRunsKept = (settings["workflowSkippedRunsKept"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 0..10000 } ?: fallback.workflowSkippedRunsKept,
+        defaultAutoPull = bool("defaultAutoPull", fallback.defaultAutoPull),
+        worktreeSubmodules = if ("worktreeSubmodules" in settings) text("worktreeSubmodules", "").takeIf { it in setOf("recursive", "top-level", "none") } else fallback.worktreeSubmodules,
+        worktreesDirectory = text("worktreesDirectory", fallback.worktreesDirectory),
+        addProjectBaseDirectory = text("addProjectBaseDirectory", fallback.addProjectBaseDirectory),
+        ghqCloneLayout = bool("ghqCloneLayout", fallback.ghqCloneLayout),
+        branchNamingMode = choice("branchNamingMode", fallback.branchNamingMode, "static", "semantic", "custom"),
+        branchNameInstructions = text("branchNameInstructions", fallback.branchNameInstructions),
+        sourceControlWritingMode = (writingStyle?.get("mode") as? JsonPrimitive)?.contentOrNull
+            ?: if (legacyInstructions.isNotEmpty()) "custom" else fallback.sourceControlWritingMode,
+        followChangeRequestTemplates = (writingStyle?.get("followChangeRequestTemplates") as? JsonPrimitive)?.booleanOrNull ?: fallback.followChangeRequestTemplates,
+        reviewGuidesEnabled = bool("reviewGuidesEnabled", fallback.reviewGuidesEnabled),
+        reviewGuideInstructions = text("reviewGuideInstructions", fallback.reviewGuideInstructions),
+        backgroundActivityProfile = (activity?.get("profile") as? JsonPrimitive)?.contentOrNull ?: text("backgroundActivityProfile", fallback.backgroundActivityProfile),
+        enableAgentBrowserAccess = bool("enableAgentBrowserAccess", fallback.enableAgentBrowserAccess),
+        enableDeviceSupport = bool("enableDeviceSupport", fallback.enableDeviceSupport),
+        enableAgentDeviceAccess = bool("enableAgentDeviceAccess", fallback.enableAgentDeviceAccess),
+        requireConnectDeviceApproval = bool("requireConnectDeviceApproval", fallback.requireConnectDeviceApproval),
+        agentFeedbackMode = ((settings["agentFeedback"] as? JsonObject)?.get("mode") as? JsonPrimitive)?.contentOrNull ?: fallback.agentFeedbackMode,
+        usageHistoryRetentionDays = if (retention?.contentOrNull == "unlimited") null else retention?.intOrNull?.takeIf { it > 0 } ?: fallback.usageHistoryRetentionDays,
         promptSuggestionsEnabled = bool("promptSuggestionsEnabled", fallback.promptSuggestionsEnabled),
         enableProviderUpdateChecks = bool("enableProviderUpdateChecks", fallback.enableProviderUpdateChecks),
         continueThreadsAfterServerUpdate = bool("continueThreadsAfterServerUpdate", fallback.continueThreadsAfterServerUpdate),

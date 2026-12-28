@@ -3,6 +3,7 @@
  */
 package com.tajchert.trefoil.ui
 
+import com.tajchert.trefoil.ui.settings.LocalClientAppearance
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -104,7 +105,7 @@ internal fun threadConnectionIndicator(thread: ThreadSummary, connection: Connec
 internal fun threadIndicator(thread: ThreadSummary, connection: ConnectionStatus = ConnectionStatus.Connected): ThreadIndicator {
     val own = thread.pendingRequestKind?.lowercase(Locale.ROOT)
     val child = thread.pendingChildRequestKind?.lowercase(Locale.ROOT)
-    val status = (if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status).lowercase(Locale.ROOT)
+    val status = threadIndicatorStatus(thread)
     val offline = threadConnectionIndicator(thread, connection)
     return when {
         own == "user_input" -> ThreadIndicator(l10n("Needs input", "需要输入"), "input")
@@ -142,7 +143,13 @@ internal fun relativeThreadTime(value: String?, now: Long = System.currentTimeMi
  * [environmentId] once its continuation is listed too (T3 `movedThreadCopyKeys`).
  */
 internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String? = null): List<ThreadSummary> {
-    val active = threads.filter { !it.archived && it.archivedAt == null && it.deletedAt == null }.distinctBy { it.id }
+    val hasChildRequests = threads.any {
+        it.parentThreadId != null && (it.sideChat || it.relationshipToParent == "subagent") &&
+            (it.pendingRequestKind != null || it.backgroundWorkNeedsUserAction)
+    }
+    val active = if (hasChildRequests) {
+        threads.filter { !it.archived && it.archivedAt == null && it.deletedAt == null }.distinctBy { it.id }
+    } else emptyList()
     val byId = active.associateBy { it.id }
     val requests = mutableMapOf<String, String>()
     fun flag(id: String, kind: String) { if (requests[id] != "approval") requests[id] = kind }
@@ -176,13 +183,13 @@ internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String?
         }
     }
     val movedCopies = movedThreadCopyIds(threads, environmentId)
-    return threads
-        .filter { it.deletedAt == null && it.relationshipToParent != "subagent" && !it.sideChat && !it.workflowStep && it.id !in movedCopies }
-        .distinctBy { it.id }
-        .map {
-            val request = requests[it.id] ?: it.pendingChildRequestKind
-            if (request == it.pendingChildRequestKind) it else it.copy(pendingChildRequestKind = request)
-        }
+    val seenIds = HashSet<String>(threads.size)
+    return threads.mapNotNull {
+        if (it.deletedAt != null || it.relationshipToParent == "subagent" || it.sideChat ||
+            it.workflowStep || it.id in movedCopies || !seenIds.add(it.id)) return@mapNotNull null
+        val request = requests[it.id] ?: it.pendingChildRequestKind
+        if (request == it.pendingChildRequestKind) it else it.copy(pendingChildRequestKind = request)
+    }
 }
 
 internal fun parsedTimestamp(value: String?): Long? = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
@@ -365,7 +372,15 @@ internal enum class ThreadFilter { All, NeedsYou, Working }
 /** A presentation group of the list. [folded] groups render as a single expandable row (Settled, Archived). */
 internal data class ThreadSection(val title: String, val threads: List<ThreadSummary>, val folded: Boolean = false)
 
-internal fun threadNeedsYou(thread: ThreadSummary): Boolean = threadIndicator(thread).kind in NeedsYouIndicatorKinds
+private fun threadIndicatorStatus(thread: ThreadSummary): String =
+    (if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status).lowercase(Locale.ROOT)
+
+// Also used on worker threads. Avoid creating localized indicator labels just to test membership.
+internal fun threadNeedsYou(thread: ThreadSummary): Boolean {
+    if (thread.pendingRequestKind != null || thread.pendingChildRequestKind != null || thread.backgroundWorkNeedsUserAction) return true
+    val status = threadIndicatorStatus(thread)
+    return status.contains("approval") || status in AwaitingInputStatuses
+}
 
 private fun normalizeThreadSectionGroups(rows: List<ThreadSummary>): List<ThreadSummary> {
     if (rows.size <= 2) return rows
@@ -3316,7 +3331,7 @@ internal fun ThreadList(
             initialName = groupToEdit.groupName,
             memberCount = groupToEdit.memberCount,
             initialIcon = groupToEdit.icon,
-            tintEnabled = slice.sidebarThreadGroupTint,
+            tintEnabled = LocalClientAppearance.current.sidebarThreadGroupTint ?: slice.sidebarThreadGroupTint,
             onDismiss = { editingGroup = null },
             onSave = { groupId, name, icon -> onUpdateGroup(groupId, name, icon) },
         )

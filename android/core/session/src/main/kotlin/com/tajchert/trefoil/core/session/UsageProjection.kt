@@ -13,6 +13,11 @@ private fun JsonObject.text(key: String): String? = (get(key) as? JsonPrimitive)
 private fun JsonObject.number(key: String): Double? = (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull?.takeIf { it.isFinite() }
 private fun JsonObject.count(key: String): Long? = (get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull?.takeIf { it >= 0 }
 
+private fun JsonObject.limitScope(key: String): List<String>? {
+    if (key !in this) return null
+    return (this[key] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.takeIf { it.isString }?.content }
+}
+
 internal fun providerUsageLimits(value: JsonObject): ProviderUsageLimits? {
     val checkedAt = value.text("checkedAt") ?: return null
     val windows = value.objects("windows").mapNotNull { window ->
@@ -21,6 +26,7 @@ internal fun providerUsageLimits(value: JsonObject): ProviderUsageLimits? {
             window.text("label") ?: return@mapNotNull null, window.number("usedPercent") ?: return@mapNotNull null,
             window.text("resetsAt"), (window["windowDurationMins"] as? JsonPrimitive)?.intOrNull,
             (window["overageAllowed"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true,
+            modelIds = window.limitScope("modelIds"), providerIds = window.limitScope("providerIds"),
         )
     }
     return ProviderUsageLimits(checkedAt, windows, value.obj("unavailable").text("reason"), value.obj("unavailable").text("message"),

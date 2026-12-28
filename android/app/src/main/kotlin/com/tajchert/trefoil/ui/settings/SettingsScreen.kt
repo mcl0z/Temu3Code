@@ -1,10 +1,22 @@
 package com.tajchert.trefoil.ui.settings
 
+import com.tajchert.trefoil.core.session.DatabaseSpace
+import com.tajchert.trefoil.core.session.CleanupSummary
+import com.tajchert.trefoil.core.session.ServerDiagnostics
+import com.tajchert.trefoil.core.session.ServerTraceDiagnostics
+import com.tajchert.trefoil.core.session.UsagePriceStatus
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.SharedTransitionScope
+import com.tajchert.trefoil.ui.pageElementTravel
+import com.tajchert.trefoil.ui.sharedTitle
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import com.tajchert.trefoil.ui.rememberAnimationsOff
+import com.tajchert.trefoil.ui.contentTransformFor
+import com.tajchert.trefoil.ui.TransitionMotion
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -60,6 +72,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -100,6 +113,8 @@ import com.tajchert.trefoil.core.model.ModelKey
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.PeerLinkAccess
 import com.tajchert.trefoil.core.model.ProviderInstance
+import com.tajchert.trefoil.core.model.ProjectRuntimeTarget
+import com.tajchert.trefoil.core.model.RuntimeModeLimitReason
 import com.tajchert.trefoil.core.model.RouteKind
 import com.tajchert.trefoil.core.model.RuntimeMode
 import com.tajchert.trefoil.core.model.SavedEnvironment
@@ -176,8 +191,17 @@ data class SettingsActions(
     val onToggleModelFavorite: (ModelKey, Boolean) -> Unit = { _, _ -> },
     val onToggleModelHidden: (ModelKey, Boolean) -> Unit = { _, _ -> },
     val onUpdateServerSettings: (Map<String, Any?>) -> Unit = {},
+    val onListTextGeneratorModels: suspend (String, String, Boolean) -> List<ModelOption> = { _, _, _ -> error("Unavailable") },
+    val onRuntimeModeLimits: suspend (ProjectRuntimeTarget) -> Map<RuntimeMode, RuntimeModeLimitReason> = { emptyMap() },
     val onSetDefaultRuntimeMode: (RuntimeMode) -> Unit = {},
-    val onRunStorageCleanup: () -> Unit = {},
+    val onRunStorageCleanup: (String) -> Unit = {},
+    val serverToolRunner: () -> com.tajchert.trefoil.core.session.ServerToolRunner? = { null },
+    val onLoadDiagnostics: suspend (String) -> ServerDiagnostics = { error("Unavailable") },
+    val onLoadTraceDiagnostics: suspend (String) -> ServerTraceDiagnostics = { error("Unavailable") },
+    val onReclaimDatabaseSpace: suspend (String) -> Unit = { error("Unavailable") },
+    val onReadDatabaseSpace: suspend (String) -> DatabaseSpace? = { error("Unavailable") },
+    val onReadCleanupSummary: suspend (String) -> CleanupSummary? = { error("Unavailable") },
+    val onRefreshUsageRates: suspend (String) -> UsagePriceStatus = { error("Unavailable") },
     val onLoadArchivedThreads: (force: Boolean, includePooled: Boolean) -> Unit = { _, _ -> },
     val onOpenArchivedThread: (environmentId: String, threadId: String) -> Unit = { _, _ -> },
     val onUnarchiveThread: (ThreadTarget) -> Unit = {},
@@ -223,7 +247,15 @@ internal enum class SettingsSection(val group: SettingsGroup) {
     Templates(SettingsGroup.Workspace),
     Providers(SettingsGroup.Workspace),
     PeerLinks(SettingsGroup.Workspace),
+    Defaults(SettingsGroup.Workspace),
+    Git(SettingsGroup.Workspace),
     Server(SettingsGroup.Workspace),
+    Automation(SettingsGroup.Workspace),
+    Registry(SettingsGroup.Workspace),
+    History(SettingsGroup.System),
+    Host(SettingsGroup.System),
+    Advanced(SettingsGroup.System),
+    Diagnostics(SettingsGroup.System),
     Archived(SettingsGroup.Workspace),
     About(SettingsGroup.System),
 }
@@ -236,6 +268,14 @@ private fun SettingsSection.title(): String = when (this) {
     SettingsSection.Templates -> tr("Quick templates", "快捷模板")
     SettingsSection.Providers -> tr("Providers & models", "供应商与模型")
     SettingsSection.PeerLinks -> tr("Linked machines", "设备互联")
+    SettingsSection.Defaults -> tr("Model & project defaults", "模型与项目默认值")
+    SettingsSection.Git -> tr("Git & worktrees", "Git 与工作树")
+    SettingsSection.Automation -> tr("Background & tools", "后台与工具")
+    SettingsSection.Registry -> tr("ACP registry", "ACP 注册表")
+    SettingsSection.History -> tr("Resource history", "资源历史")
+    SettingsSection.Advanced -> tr("Advanced host settings", "高级主机设置")
+    SettingsSection.Host -> tr("Host tools", "主机工具")
+    SettingsSection.Diagnostics -> tr("Diagnostics & storage", "诊断与存储")
     SettingsSection.Server -> tr("Threads & server", "对话与服务端")
     SettingsSection.Archived -> tr("Archived threads", "已归档对话")
     SettingsSection.About -> tr("Maintenance & about", "维护与关于")
@@ -249,7 +289,15 @@ private fun SettingsSection.subtitle(): String = when (this) {
     SettingsSection.Templates -> tr("Composer chips, / commands & variables", "输入框胶囊、/ 模板命令与动态变量")
     SettingsSection.Providers -> tr("Runtime status, upgrades, aliases & visibility", "运行状态、升级、别名与模型管理")
     SettingsSection.PeerLinks -> tr("Bidirectional linking for thread handoff across machines", "一键双向互联设备，用于跨电脑迁移对话与续跑模型")
-    SettingsSection.Server -> tr("Default runtime mode, suggestions & server policies", "默认权限、提示词建议与服务端策略")
+    SettingsSection.Defaults -> tr("Models, permissions and project overrides", "默认模型、运行权限与项目单独设置")
+    SettingsSection.Git -> tr("Branches, pull requests, commits and review guides", "分支命名、PR、提交文案与审查指南")
+    SettingsSection.Automation -> tr("Workflows, background activity and device access", "工作流、后台活动与设备访问")
+    SettingsSection.Registry -> tr("Agents, native sessions and connections", "代理、原生会话与服务配置")
+    SettingsSection.History -> tr("Connection, CPU, memory and yearly activity", "连接、CPU、内存与年度回顾")
+    SettingsSection.Advanced -> tr("Machine, speech, devices, usage and MCP", "机器、语音、设备、用量和 MCP")
+    SettingsSection.Host -> tr("Shortcuts, telemetry and troubleshooting", "快捷键、遥测与故障排查")
+    SettingsSection.Diagnostics -> tr("Process usage, database, cleanup reports and pricing", "进程占用、数据库、清理报告与用量费率")
+    SettingsSection.Server -> tr("Responses, compaction and thread lifecycle", "回复显示、上下文压缩与对话整理")
     SettingsSection.Archived -> tr("Browse, restore or delete archived conversations", "查看、恢复或永久删除已归档的对话")
     SettingsSection.About -> tr("Storage cleanup, diagnostics & version", "存储清理、连接诊断与版本信息")
 }
@@ -261,6 +309,14 @@ private fun SettingsSection.icon(): ImageVector = when (this) {
     SettingsSection.Templates -> TfIcons.Bolt
     SettingsSection.Providers -> TfIcons.Sparkle
     SettingsSection.PeerLinks -> TfIcons.Link
+    SettingsSection.Defaults -> TfIcons.Folder
+    SettingsSection.Git -> TfIcons.Branch
+    SettingsSection.Automation -> TfIcons.Bolt
+    SettingsSection.Registry -> TfIcons.Globe
+    SettingsSection.History -> TfIcons.Cloud
+    SettingsSection.Advanced -> TfIcons.Settings
+    SettingsSection.Host -> TfIcons.Terminal
+    SettingsSection.Diagnostics -> TfIcons.Gauge
     SettingsSection.Server -> TfIcons.Server
     SettingsSection.Archived -> TfIcons.Archive
     SettingsSection.About -> Icons.Default.Info
@@ -309,7 +365,7 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
             title(), subtitle(),
             "zoom", "缩放", "页面缩放", "放大", "缩小", "ctrl", "scale", "字号",
             "font", "字体", "粗细", "weight", "inter", "serif", "monospace", "jetbrains",
-            "chat width", "阅读宽度", "side thread", "子线程", "分屏",
+            "chat width", "阅读宽度", "side thread", "子线程", "分屏", "group tint", "分组背景", "着色",
         )
         SettingsSection.Templates -> listOf(
             title(), subtitle(),
@@ -327,7 +383,16 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
             "peer", "link", "linked", "handoff", "move", "transfer", "pair", "bidirectional",
             "设备互联", "互联", "关联", "迁移", "跨机", "双向", "配对码",
         )
+        SettingsSection.Defaults -> listOf(title(), subtitle(), "fallback", "备用", "生成", "限额", "权限", "runtime", "模型", "项目", "project", "worktree", "工作树") + state.projects.map { it.title }
+        SettingsSection.Git -> listOf(title(), subtitle(), "clone", "submodule", "auto pull", "自动拉取", "子模块", "克隆", "合并", "署名", "前缀", "命名", "模板", "worktree", "merge", "git")
+        SettingsSection.Automation -> listOf(title(), subtitle(), "browser", "浏览器", "feedback", "反馈", "更新", "省电", "审批", "approval", "agents", "连接", "scheduled")
+        SettingsSection.Registry -> listOf(title(), subtitle(), "install", "安装", "导入", "登录", "供应商", "provider", "session")
+        SettingsSection.History -> listOf(title(), subtitle(), "probe", "进程", "process", "wrapped", "统计")
+        SettingsSection.Advanced -> listOf(title(), subtitle()) + advancedSearchTerms()
+        SettingsSection.Host -> listOf(title(), subtitle(), "OTLP", "secret", "密钥", "desktop", "更新", "keybinding", "triage")
+        SettingsSection.Diagnostics -> listOf(title(), subtitle(), "cpu", "memory", "内存", "空间", "历史", "usage", "rate", "价格", "费率", "日志", "cleanup", "清理", "storage", "存储", "trace", "追踪", "reclaim", "回收")
         SettingsSection.Server -> listOf(
+            "分组", "groups", "stream", "流式", "settle", "收拢", "段落", "标题", "title", "闲置",
             title(), subtitle(),
             "runtime", "权限", "supervised", "auto", "full access",
             "prompt suggestion", "提示词建议", "provider update", "自动检查",
@@ -342,7 +407,7 @@ private fun SettingsSection.matches(query: String, state: ClientState): Boolean 
         )
         SettingsSection.About -> listOf(
             title(), subtitle(),
-            "cleanup", "清理", "storage", "存储", "about", "关于",
+            "about", "关于",
             "version", "版本", "route", "路由",
         )
     }
@@ -419,13 +484,13 @@ internal fun SettingsScreen(
                 )
             }
         } else {
-            AnimatedContent(
-                targetState = mobileOpenSection,
-                transitionSpec = { fadeIn() togetherWith fadeOut() },
-                label = "settings_mobile_nav",
-            ) { opened ->
+            val animationsOff = rememberAnimationsOff()
+            val menuState = rememberLazyListState()
+            val renderPage: @Composable (SettingsSection?, SectionLinks?) -> Unit = { opened, links ->
                 if (opened == null) {
                     SettingsMobileMenu(
+                        listState = menuState,
+                        links = links,
                         sections = matchingSections,
                         appearance = appearance,
                         actions = actions,
@@ -437,9 +502,11 @@ internal fun SettingsScreen(
                         state = state,
                     )
                 } else {
-                    Column(Modifier.fillMaxSize()) {
+                    Column(Modifier.fillMaxSize().background(c.screenBg)) {
                         SettingsTopBar(
                             title = opened.title(),
+                            section = opened,
+                            links = links,
                             subtitle = state.environment?.name,
                             onBack = { mobileOpenSection = null },
                         )
@@ -457,6 +524,24 @@ internal fun SettingsScreen(
                             modifier = Modifier.weight(1f).fillMaxWidth(),
                         )
                     }
+                }
+            }
+            if (animationsOff) {
+                renderPage(mobileOpenSection, null)
+            } else SharedTransitionLayout(Modifier.fillMaxSize()) {
+                AnimatedContent(
+                    targetState = mobileOpenSection,
+                    transitionSpec = {
+                        val motion = when {
+                            initialState == null -> TransitionMotion.Push
+                            targetState == null -> TransitionMotion.Pop
+                            else -> TransitionMotion.Lateral
+                        }
+                        contentTransformFor(motion, animationsOff = false, sharedBackdrop = c.hasBackdrop)
+                    },
+                    label = "settings_mobile_nav",
+                ) { opened ->
+                    renderPage(opened, SectionLinks(this@SharedTransitionLayout, this))
                 }
             }
         }
@@ -494,8 +579,37 @@ internal fun SettingsScreen(
     }
 }
 
+private class SectionLinks(
+    val shared: SharedTransitionScope,
+    val visibility: AnimatedVisibilityScope,
+) {
+    @Composable
+    fun icon(section: SettingsSection): Modifier = with(shared) {
+        Modifier.sharedElement(
+            rememberSharedContentState("settings-icon:$section"), visibility, boundsTransform = pageElementTravel,
+        )
+    }
+
+    @Composable
+    fun title(section: SettingsSection): Modifier =
+        Modifier.sharedTitle(shared, visibility, "settings-title:$section")
+}
+
+@Composable
+private fun SectionTile(section: SettingsSection, links: SectionLinks?) {
+    val c = Tf.colors
+    Box(
+        (links?.icon(section) ?: Modifier).size(34.dp).clip(RoundedCornerShape(10.dp)).background(c.s2),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(section.icon(), null, Modifier.size(18.dp), tint = c.accent)
+    }
+}
+
 @Composable
 private fun SettingsTopBar(
+    section: SettingsSection? = null,
+    links: SectionLinks? = null,
     title: String,
     subtitle: String? = null,
     onBack: (() -> Unit)? = null,
@@ -508,8 +622,13 @@ private fun SettingsTopBar(
         if (onBack != null) {
             TfIconButton(TfIcons.Back, tr("Back", "返回"), onBack, iconSize = 21.dp, tint = c.text)
         }
+        if (section != null) {
+            SectionTile(section, links)
+            Spacer(Modifier.width(6.dp))
+        }
         Column(Modifier.weight(1f).padding(start = if (onBack != null) 4.dp else 0.dp)) {
-            Text(title, Modifier.semantics { heading() }, style = TrefoilType.rowTitle.copy(fontSize = 15.5.sp), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val titleLink = if (section != null) links?.title(section) else null
+            Text(title, (titleLink ?: Modifier).semantics { heading() }, style = TrefoilType.rowTitle.copy(fontSize = 15.5.sp), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (!subtitle.isNullOrBlank()) {
                 Text(subtitle, style = TrefoilType.meta.copy(fontSize = 11.5.sp), color = c.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -637,6 +756,8 @@ private fun SettingsSidebar(
 
 @Composable
 private fun SettingsMobileMenu(
+    listState: LazyListState,
+    links: SectionLinks?,
     sections: List<SettingsSection>,
     appearance: ClientAppearanceSettings,
     actions: SettingsActions,
@@ -664,6 +785,7 @@ private fun SettingsMobileMenu(
         HorizontalDivider(color = c.line)
         LazyColumn(
             Modifier.fillMaxSize(),
+            state = listState,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -753,15 +875,13 @@ private fun SettingsMobileMenu(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         ) {
-                                            Box(
-                                                Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(c.s2),
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                Icon(section.icon(), null, Modifier.size(18.dp), tint = c.accent)
-                                            }
+                                            SectionTile(section, links)
                                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                                                 Text(
                                                     section.title(),
+                                                    modifier = links?.title(section) ?: Modifier,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
                                                     style = TrefoilType.rowTitle.copy(fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold),
                                                     color = c.text,
                                                 )
@@ -915,11 +1035,24 @@ private fun SettingsDetailPane(
                         onSwipeActionsChange = onSwipeActionsChange,
                     )
                     SettingsSection.Appearance -> ThemeBackdropSettingsSection(appearance, actions)
-                    SettingsSection.Display -> DisplayTypographySettingsSection(appearance, actions)
+                    SettingsSection.Display -> DisplayTypographySettingsSection(appearance, actions, state.serverSettings.sidebarThreadGroupTint)
                     SettingsSection.Templates -> PromptTemplatesSettingsContent()
                     SettingsSection.Providers -> ProvidersSettingsSection(state, actions, searchQuery)
                     SettingsSection.PeerLinks -> PeerLinksSettingsSection(state, actions)
-                    SettingsSection.Server -> ServerSettingsSection(state, actions)
+                    SettingsSection.Defaults -> key(state.environment?.id) {
+                        DefaultsSection(state, actions)
+                    }
+                    SettingsSection.Git -> key(state.environment?.id) { GitSection(state, actions) }
+                    SettingsSection.Automation -> key(state.environment?.id) { BackgroundSettings(state, actions) }
+                    SettingsSection.Advanced -> AdvancedHostSettings(state, actions, searchQuery)
+                    SettingsSection.Registry, SettingsSection.History, SettingsSection.Host -> HostTools(state, actions, section)
+                    SettingsSection.Diagnostics -> key(state.environment?.id) {
+                        ServerDiagnosticsSettings(state, actions)
+                        ServerStorageSettings(state, actions)
+                        UsageRetentionSettings(state, actions)
+                        StoragePolicySettings(state, actions)
+                    }
+                    SettingsSection.Server -> key(state.environment?.id) { ServerSettingsSection(state, actions) }
                     SettingsSection.Archived -> ArchivedThreadsSettingsSection(state, actions)
                     SettingsSection.About -> AboutSettingsSection(state, actions)
                 }
@@ -950,7 +1083,7 @@ private fun SettingsNoticeBanner(message: String) {
 }
 
 @Composable
-private fun SettingsCard(
+internal fun SettingsCard(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -970,7 +1103,7 @@ private fun SettingsCard(
 }
 
 @Composable
-private fun SettingsSwitchRow(
+internal fun SettingsSwitchRow(
     title: String,
     subtitle: String? = null,
     checked: Boolean,
@@ -1012,7 +1145,7 @@ private fun SettingsSwitchRow(
 }
 
 @Composable
-private fun <T> SettingsSegmentedSelector(
+internal fun <T> SettingsSegmentedSelector(
     options: List<Pair<T, String>>,
     selected: T,
     onSelect: (T) -> Unit,
@@ -1905,6 +2038,7 @@ private fun ThemeBackdropSettingsSection(
 private fun DisplayTypographySettingsSection(
     appearance: ClientAppearanceSettings,
     actions: SettingsActions,
+    legacyGroupTint: Boolean,
 ) {
     val c = Tf.colors
     val currentZoom = normalizeUiZoom(appearance.uiZoom)
@@ -2566,6 +2700,14 @@ private fun DisplayTypographySettingsSection(
                 onSelect = { actions.onUpdateAppearance(appearance.copy(sideThreadOpenMode = it)) },
             )
         }
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Thread group background tint", "对话分组背景色调"),
+            subtitle = tr("Use the group icon color to tint grouped threads on this device.", "在本机使用分组图标的颜色为组内对话添加背景色。"),
+            checked = appearance.sidebarThreadGroupTint ?: legacyGroupTint,
+            enabled = true,
+            onCheckedChange = { actions.onUpdateAppearance(appearance.copy(sidebarThreadGroupTint = it)) },
+        )
     }
 }
 
@@ -3128,12 +3270,20 @@ private fun ProviderInstanceCard(
                         )
                     } else {
                         val hiddenSet = state.modelPreferences.hiddenModels[provider.instanceId].orEmpty()
+                        val canEditPrefs = connected && state.shellLive && state.canWriteSettings && state.modelPreferences.synced
+                        val savedOrder = state.modelPreferences.modelOrder[provider.instanceId].orEmpty()
+                        if (canEditPrefs && "providerModelPreferences" in state.serverSettings.reportedKeys) {
+                            key(state.environment?.id) { ProviderModelOrder(provider.instanceId, models, savedOrder, actions) }
+                        }
+                        val ordered = remember(models, savedOrder) {
+                            val ranks = savedOrder.withIndex().associate { it.value to it.index }
+                            if (ranks.isEmpty()) models else models.sortedBy { ranks[it.model] ?: Int.MAX_VALUE }
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            models.forEach { model ->
+                            ordered.forEach { model ->
                                 val key = ModelKey.of(model)
                                 val isFav = state.modelPreferences.isFavorite(model)
                                 val isHidden = model.model in hiddenSet
-                                val canEditPrefs = connected && state.canWriteSettings
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     color = c.s2,
@@ -3217,12 +3367,160 @@ private fun localizedProviderStatus(status: String): String = when (status.lower
 }
 
 @Composable
+private fun DefaultsSection(state: ClientState, actions: SettingsActions) {
+    val c = Tf.colors
+    val canWriteSettings = state.connection == ConnectionStatus.Connected && state.canWriteSettings && state.shellLive
+    ModelDefaultsSettings(state, actions, canWriteSettings)
+    SectionLabel(tr("Default runtime permission", "默认运行权限"))
+    SettingsCard {
+        Text(
+            tr(
+                "Applied when starting a new thread unless overridden per project.",
+                "新建对话时默认采用该运行权限级别（项目单独覆盖除外）。",
+            ),
+            style = TrefoilType.meta,
+            color = c.muted,
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            RuntimeMode.entries.forEach { mode ->
+                val isSelected = state.defaultRuntimeMode == mode
+                Surface(
+                    onClick = { actions.onSetDefaultRuntimeMode(mode) },
+                    enabled = canWriteSettings,
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isSelected) c.accentSoft else c.s2,
+                    border = BorderStroke(1.dp, if (isSelected) c.accent else c.line),
+                    modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(12.dp)).handPointer(canWriteSettings),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = null,
+                            enabled = canWriteSettings,
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                localizedRuntimeModeLabel(mode),
+                                style = TrefoilType.rowTitle.copy(fontSize = 14.sp),
+                                color = if (canWriteSettings || isSelected) c.text else c.muted,
+                            )
+                            Text(
+                                localizedRuntimeModeDesc(mode),
+                                style = TrefoilType.meta,
+                                color = c.muted,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SectionLabel(tr("Default new thread environment", "默认新建对话环境"))
+    SettingsCard {
+        val currentEnvMode = state.defaultThreadEnvMode
+        Text(
+            tr(
+                "Choose whether new threads work directly in the project folder or in an isolated Git worktree.",
+                "选择新建对话时默认直接在本地项目目录工作，还是在独立分支的隔离 Worktree 中启动。",
+            ),
+            style = TrefoilType.meta,
+            color = c.muted,
+        )
+        SettingsSegmentedSelector(
+            options = listOf(
+                null to tr("Inherit", "继承"),
+                ThreadEnvMode.Local to tr("Local directory", "本地目录"),
+                ThreadEnvMode.Worktree to tr("Isolated worktree", "隔离工作树"),
+            ),
+            selected = currentEnvMode,
+            enabled = canWriteSettings,
+            onSelect = { mode ->
+                actions.onUpdateServerSettings(mapOf("defaultThreadEnvMode" to mode?.wire))
+            },
+        )
+    }
+}
+
+@Composable
+private fun GitSection(state: ClientState, actions: SettingsActions) {
+    val c = Tf.colors
+    val canWriteSettings = state.connection == ConnectionStatus.Connected && state.canWriteSettings && state.shellLive
+    val serverSettings = state.serverSettings
+    GitPreferences(state, actions, canWriteSettings)
+    SectionLabel(tr("Git worktrees & PR policy", "Git Worktree 与 PR 策略"))
+    SettingsCard {
+        SettingsSwitchRow(
+            title = tr("Start new worktrees from origin", "新工作树基于远端分支"),
+            subtitle = tr("Base new worktrees on the remote tracking branch when available.", "创建新 Worktree 时优先基于远端跟踪分支切出。"),
+            checked = serverSettings.newWorktreesStartFromOrigin,
+            enabled = canWriteSettings && "newWorktreesStartFromOrigin" in serverSettings.reportedKeys,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("newWorktreesStartFromOrigin" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Fast worktree checkout", "快速检出 Worktree"),
+            subtitle = tr("Use faster checkout strategies when preparing isolated worktrees.", "准备隔离 Worktree 时启用更快的检出策略。"),
+            checked = serverSettings.fastWorktreeCheckout,
+            enabled = canWriteSettings && "fastWorktreeCheckout" in serverSettings.reportedKeys,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("fastWorktreeCheckout" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                tr("Default PR merge method", "PR 默认合并方式"),
+                style = TrefoilType.rowTitle.copy(fontSize = 15.sp),
+                color = if (canWriteSettings) c.text else c.muted,
+            )
+            Text(
+                tr("Preselect how pull requests are merged from this machine.", "为本机发起的 PR 合并操作预设默认策略。"),
+                style = TrefoilType.meta,
+                color = c.muted,
+            )
+            SettingsSegmentedSelector(
+                options = listOf(
+                    null to tr("Default", "默认"),
+                    "squash" to tr("Squash", "压缩合并"),
+                    "merge" to tr("Merge", "常规合并"),
+                    "rebase" to tr("Rebase", "变基合并"),
+                ),
+                selected = serverSettings.pullRequestMergeMethod,
+                enabled = canWriteSettings && "pullRequestMergeMethod" in serverSettings.reportedKeys,
+                onSelect = { method ->
+                    actions.onUpdateServerSettings(mapOf("pullRequestMergeMethod" to method))
+                },
+            )
+        }
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Remove agent credits on merge", "合并时移除 Agent 署名"),
+            subtitle = tr("Strip automated co-author trailers when merging pull requests.", "合并 PR 时自动移除提交信息中的 Agent 协作署名。"),
+            checked = serverSettings.removeAgentCreditsOnMerge,
+            enabled = canWriteSettings && "removeAgentCreditsOnMerge" in serverSettings.reportedKeys,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("removeAgentCreditsOnMerge" to it)) },
+        )
+        HorizontalDivider(color = c.line)
+        SettingsSwitchRow(
+            title = tr("Auto-settle thread on PR merge", "PR 合并后自动归档收拢对话"),
+            subtitle = tr("Automatically settle threads once their linked pull request merges.", "关联的 PR 合并后自动将对应对话收拢到已处理列表。"),
+            checked = serverSettings.sidebarAutoSettleOnMerge,
+            enabled = canWriteSettings && "sidebarAutoSettleOnMerge" in serverSettings.reportedKeys,
+            onCheckedChange = { actions.onUpdateServerSettings(mapOf("sidebarAutoSettleOnMerge" to it)) },
+        )
+    }
+}
+
+@Composable
 private fun ServerSettingsSection(
     state: ClientState,
     actions: SettingsActions,
 ) {
     val c = Tf.colors
-    val connected = state.connection == ConnectionStatus.Connected
+    val connected = state.connection == ConnectionStatus.Connected && state.shellLive
     val canWriteSettings = connected && state.canWriteSettings
     val canWriteAccess = connected && state.canWriteAccess
     val serverSettings = state.serverSettings
@@ -3286,251 +3584,37 @@ private fun ServerSettingsSection(
         CurrentMachineUpdateDialog(state) { showUpdatesDialog = false }
     }
 
-    SectionLabel(tr("Default runtime permission", "默认运行权限"))
-    SettingsCard {
-        Text(
-            tr(
-                "Applied when starting a new thread unless overridden per project.",
-                "新建对话时默认采用该运行权限级别（项目单独覆盖除外）。",
-            ),
-            style = TrefoilType.meta,
-            color = c.muted,
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            RuntimeMode.entries.forEach { mode ->
-                val isSelected = state.defaultRuntimeMode == mode
-                Surface(
-                    onClick = { actions.onSetDefaultRuntimeMode(mode) },
-                    enabled = canWriteSettings,
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (isSelected) c.accentSoft else c.s2,
-                    border = BorderStroke(1.dp, if (isSelected) c.accent else c.line),
-                    modifier = Modifier.fillMaxWidth().focusRing(RoundedCornerShape(12.dp)).handPointer(canWriteSettings),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        RadioButton(
-                            selected = isSelected,
-                            onClick = null,
-                            enabled = canWriteSettings,
-                        )
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                localizedRuntimeModeLabel(mode),
-                                style = TrefoilType.rowTitle.copy(fontSize = 14.sp),
-                                color = if (canWriteSettings || isSelected) c.text else c.muted,
-                            )
-                            Text(
-                                localizedRuntimeModeDesc(mode),
-                                style = TrefoilType.meta,
-                                color = c.muted,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    SectionLabel(tr("Default new thread environment", "默认新建对话环境"))
-    SettingsCard {
-        val currentEnvMode = state.defaultThreadEnvMode ?: ThreadEnvMode.Local
-        Text(
-            tr(
-                "Choose whether new threads work directly in the project folder or in an isolated Git worktree.",
-                "选择新建对话时默认直接在本地项目目录工作，还是在独立分支的隔离 Worktree 中启动。",
-            ),
-            style = TrefoilType.meta,
-            color = c.muted,
-        )
-        SettingsSegmentedSelector(
-            options = listOf(
-                ThreadEnvMode.Local to tr("Local directory", "本地目录"),
-                ThreadEnvMode.Worktree to tr("Isolated worktree", "隔离工作树"),
-            ),
-            selected = currentEnvMode,
-            enabled = canWriteSettings,
-            onSelect = { mode ->
-                actions.onUpdateServerSettings(mapOf("defaultThreadEnvMode" to mode.wire))
-            },
-        )
-    }
-
+    ConversationPolicySettings(state, actions)
     SectionLabel(tr("Context & runtime", "上下文与运行"))
     SettingsCard {
         SettingsSwitchRow(
             title = tr("Background compaction", "后台自动压缩上下文"),
             subtitle = tr("Automatically compact growing thread contexts in the background.", "在后台自动压缩不断增长的对话上下文以保持响应流畅。"),
             checked = serverSettings.backgroundCompactionEnabled,
-            enabled = canWriteSettings,
+            enabled = canWriteSettings && "backgroundCompactionEnabled" in serverSettings.reportedKeys,
             onCheckedChange = { actions.onUpdateServerSettings(mapOf("backgroundCompactionEnabled" to it)) },
-        )
-        HorizontalDivider(color = c.line)
-        SettingsSwitchRow(
-            title = tr("Compact idle threads", "空闲对话自动压缩"),
-            subtitle = tr("Compact inactive threads to reduce token and memory footprint.", "对长时间空闲的对话执行压缩，降低令牌与内存占用。"),
-            checked = serverSettings.compactIdleThreads,
-            enabled = canWriteSettings,
-            onCheckedChange = { actions.onUpdateServerSettings(mapOf("compactIdleThreads" to it)) },
         )
         HorizontalDivider(color = c.line)
         SettingsSwitchRow(
             title = tr("Keep awake while agents work", "代理工作时防休眠"),
             subtitle = tr("Prevent the host machine from sleeping during active runs.", "在有代理任务执行时阻止主机进入休眠。"),
             checked = serverSettings.keepAwakeWhileAgentsWork,
-            enabled = canWriteSettings,
+            enabled = canWriteSettings && "keepAwakeWhileAgentsWork" in serverSettings.reportedKeys,
             onCheckedChange = { actions.onUpdateServerSettings(mapOf("keepAwakeWhileAgentsWork" to it)) },
         )
-        HorizontalDivider(color = c.line)
-        SettingsSwitchRow(
+        if ("mcpGatewayEnabled" in serverSettings.reportedKeys) SettingsSwitchRow(
             title = tr("MCP gateway", "MCP 网关服务"),
             subtitle = tr("Expose configured MCP servers through the host's unified gateway.", "通过主机上的统一网关代理已配置的 MCP 工具服务。"),
             checked = serverSettings.mcpGatewayEnabled,
-            enabled = canWriteSettings,
+            enabled = canWriteSettings && "mcpGatewayEnabled" in serverSettings.reportedKeys,
             onCheckedChange = { actions.onUpdateServerSettings(mapOf("mcpGatewayEnabled" to it)) },
         )
     }
 
-    SectionLabel(tr("Git worktrees & PR policy", "Git Worktree 与 PR 策略"))
-    SettingsCard {
-        SettingsSwitchRow(
-            title = tr("Start new worktrees from origin", "新工作树基于远端分支"),
-            subtitle = tr("Base new worktrees on the remote tracking branch when available.", "创建新 Worktree 时优先基于远端跟踪分支切出。"),
-            checked = serverSettings.newWorktreesStartFromOrigin,
-            enabled = canWriteSettings,
-            onCheckedChange = { actions.onUpdateServerSettings(mapOf("newWorktreesStartFromOrigin" to it)) },
-        )
-        HorizontalDivider(color = c.line)
-        SettingsSwitchRow(
-            title = tr("Fast worktree checkout", "快速检出 Worktree"),
-            subtitle = tr("Use faster checkout strategies when preparing isolated worktrees.", "准备隔离 Worktree 时启用更快的检出策略。"),
-            checked = serverSettings.fastWorktreeCheckout,
-            enabled = canWriteSettings,
-            onCheckedChange = { actions.onUpdateServerSettings(mapOf("fastWorktreeCheckout" to it)) },
-        )
-        HorizontalDivider(color = c.line)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                tr("Default PR merge method", "PR 默认合并方式"),
-                style = TrefoilType.rowTitle.copy(fontSize = 15.sp),
-                color = if (canWriteSettings) c.text else c.muted,
-            )
-            Text(
-                tr("Preselect how pull requests are merged from this machine.", "为本机发起的 PR 合并操作预设默认策略。"),
-                style = TrefoilType.meta,
-                color = c.muted,
-            )
-            SettingsSegmentedSelector(
-                options = listOf(
-                    null to tr("Default", "默认"),
-                    "squash" to tr("Squash", "压缩合并"),
-                    "merge" to tr("Merge", "常规合并"),
-                    "rebase" to tr("Rebase", "变基合并"),
-                ),
-                selected = serverSettings.pullRequestMergeMethod,
-                enabled = canWriteSettings,
-                onSelect = { method ->
-                    actions.onUpdateServerSettings(mapOf("pullRequestMergeMethod" to method))
-                },
-            )
-        }
-        HorizontalDivider(color = c.line)
-        SettingsSwitchRow(
-            title = tr("Remove agent credits on merge", "合并时移除 Agent 署名"),
-            subtitle = tr("Strip automated co-author trailers when merging pull requests.", "合并 PR 时自动移除提交信息中的 Agent 协作署名。"),
-            checked = serverSettings.removeAgentCreditsOnMerge,
-            enabled = canWriteSettings,
-            onCheckedChange = { actions.onUpdateServerSettings(mapOf("removeAgentCreditsOnMerge" to it)) },
-        )
-        HorizontalDivider(color = c.line)
-        SettingsSwitchRow(
-            title = tr("Auto-settle thread on PR merge", "PR 合并后自动归档收拢对话"),
-            subtitle = tr("Automatically settle threads once their linked pull request merges.", "关联的 PR 合并后自动将对应对话收拢到已处理列表。"),
-            checked = serverSettings.sidebarAutoSettleOnMerge,
-            enabled = canWriteSettings,
-            onCheckedChange = { actions.onUpdateServerSettings(mapOf("sidebarAutoSettleOnMerge" to it)) },
-        )
-    }
-
-    SectionLabel(tr("Naming & instructions", "命名与自定义指令"))
-    SettingsCard {
-        val textFieldColors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = c.accent,
-            unfocusedBorderColor = c.line,
-            focusedTextColor = c.text,
-            unfocusedTextColor = c.text,
-            focusedLabelColor = c.accent,
-            unfocusedLabelColor = c.muted,
-            disabledBorderColor = c.line.copy(alpha = 0.6f),
-            disabledTextColor = c.muted,
-            disabledLabelColor = c.muted,
-        )
-        var branchPrefixDraft by remember(serverSettings.branchNamePrefix) {
-            mutableStateOf(serverSettings.branchNamePrefix)
-        }
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedTextField(
-                value = branchPrefixDraft,
-                onValueChange = { branchPrefixDraft = it },
-                singleLine = true,
-                enabled = canWriteSettings,
-                label = { Text(tr("Branch name prefix", "分支名前缀")) },
-                placeholder = { Text("t3") },
-                colors = textFieldColors,
-                modifier = Modifier.weight(1f),
-            )
-            Button(
-                onClick = {
-                    actions.onUpdateServerSettings(mapOf("branchNamePrefix" to branchPrefixDraft.trim()))
-                },
-                enabled = canWriteSettings && branchPrefixDraft.trim() != serverSettings.branchNamePrefix,
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
-            ) {
-                Text(tr("Save", "保存"))
-            }
-        }
-        HorizontalDivider(color = c.line)
-        var titleInstructionsDraft by remember(serverSettings.threadTitleInstructions) {
-            mutableStateOf(serverSettings.threadTitleInstructions)
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = titleInstructionsDraft,
-                onValueChange = { titleInstructionsDraft = it },
-                minLines = 2,
-                maxLines = 5,
-                enabled = canWriteSettings,
-                label = { Text(tr("Thread title instructions", "对话标题生成指令")) },
-                placeholder = {
-                    Text(
-                        tr(
-                            "Optional guidance for how new thread titles are generated.",
-                            "可选：指导服务端如何自动生成新对话标题。",
-                        ),
-                    )
-                },
-                colors = textFieldColors,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                Button(
-                    onClick = {
-                        actions.onUpdateServerSettings(mapOf("threadTitleInstructions" to titleInstructionsDraft))
-                    },
-                    enabled = canWriteSettings && titleInstructionsDraft != serverSettings.threadTitleInstructions,
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.onAccent),
-                ) {
-                    Text(tr("Save instructions", "保存指令"))
-                }
+    if ("threadTitleInstructions" in serverSettings.reportedKeys) {
+        SettingsCard {
+            ServerTextSetting(tr("Thread title instructions", "对话标题生成指令"), serverSettings.threadTitleInstructions, canWriteSettings) {
+                actions.onUpdateServerSettings(mapOf("threadTitleInstructions" to it))
             }
         }
     }
@@ -3541,7 +3625,7 @@ private fun ServerSettingsSection(
             title = tr("Prompt suggestions", "提示词建议"),
             subtitle = tr("Predict likely follow-up prompts after a turn completes.", "在轮次完成后智能预测并提示下一条常用指令。"),
             checked = serverSettings.promptSuggestionsEnabled,
-            enabled = canWriteSettings,
+            enabled = canWriteSettings && "promptSuggestionsEnabled" in serverSettings.reportedKeys,
             onCheckedChange = { actions.onUpdateServerSettings(mapOf("promptSuggestionsEnabled" to it)) },
         )
         HorizontalDivider(color = c.line)
@@ -3549,7 +3633,7 @@ private fun ServerSettingsSection(
             title = tr("Automatic provider update checks", "自动检查供应商更新"),
             subtitle = tr("Periodically check installed agent CLIs for newer versions.", "定期检查主机上各代理 CLI 是否有新版本可用。"),
             checked = serverSettings.enableProviderUpdateChecks,
-            enabled = canWriteSettings,
+            enabled = canWriteSettings && "enableProviderUpdateChecks" in serverSettings.reportedKeys,
             onCheckedChange = { actions.onUpdateServerSettings(mapOf("enableProviderUpdateChecks" to it)) },
         )
         HorizontalDivider(color = c.line)
@@ -3557,7 +3641,7 @@ private fun ServerSettingsSection(
             title = tr("Continue sessions after server update", "服务端更新后继续会话"),
             subtitle = tr("Automatically resume interrupted runs when the server restarts.", "服务端升级重启后自动恢复先前中断的执行会话。"),
             checked = serverSettings.continueThreadsAfterServerUpdate,
-            enabled = canWriteSettings,
+            enabled = canWriteSettings && "continueThreadsAfterServerUpdate" in serverSettings.reportedKeys,
             onCheckedChange = { actions.onUpdateServerSettings(mapOf("continueThreadsAfterServerUpdate" to it)) },
         )
         HorizontalDivider(color = c.line)
@@ -3565,7 +3649,7 @@ private fun ServerSettingsSection(
             title = tr("Auto-resume after usage limit", "限额恢复后自动继续"),
             subtitle = tr("Resume paused threads once provider rate limits reset.", "当供应商速率或额度限制解除时自动恢复暂停的对话。"),
             checked = serverSettings.autoResumeLimitedThreads,
-            enabled = canWriteSettings,
+            enabled = canWriteSettings && "autoResumeLimitedThreads" in serverSettings.reportedKeys,
             onCheckedChange = { actions.onUpdateServerSettings(mapOf("autoResumeLimitedThreads" to it)) },
         )
         HorizontalDivider(color = c.line)
@@ -3573,19 +3657,9 @@ private fun ServerSettingsSection(
             title = tr("Auto-snooze on usage limit", "触及限额自动延后"),
             subtitle = tr("Snooze threads waiting on usage limits until the reset window.", "对话触及额度上限时自动延后提醒直至重置窗口。"),
             checked = serverSettings.snoozeLimitedThreads,
-            enabled = canWriteSettings,
+            enabled = canWriteSettings && "snoozeLimitedThreads" in serverSettings.reportedKeys,
             onCheckedChange = { actions.onUpdateServerSettings(mapOf("snoozeLimitedThreads" to it)) },
         )
-        if (state.threadGroupsSupported) {
-            HorizontalDivider(color = c.line)
-            SettingsSwitchRow(
-                title = tr("Thread group background tint", "对话分组背景色调"),
-                subtitle = tr("Softly tint grouped threads in the list using each group's icon color.", "根据分组图标配色，为列表中的分组对话叠加柔和背景色。"),
-                checked = serverSettings.sidebarThreadGroupTint,
-                enabled = canWriteSettings,
-                onCheckedChange = { actions.onUpdateServerSettings(mapOf("sidebarThreadGroupTint" to it)) },
-            )
-        }
     }
 
     if (state.previewTunnelSetting != null) {
@@ -3626,46 +3700,6 @@ private fun AboutSettingsSection(
     actions: SettingsActions,
 ) {
     val c = Tf.colors
-    val connected = state.connection == ConnectionStatus.Connected
-
-    SectionLabel(tr("Server maintenance", "服务端维护"))
-    SettingsCard {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column(Modifier.weight(1f).padding(end = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(tr("Server storage cleanup", "清理服务端存储"), style = TrefoilType.rowTitle.copy(fontSize = 15.sp), color = c.text)
-                Text(
-                    tr(
-                        "Prune expired caches, orphan attachments and stale temporary workspaces.",
-                        "清理过期缓存、孤立附件与陈旧的临时工作区快照。",
-                    ),
-                    style = TrefoilType.meta,
-                    color = c.muted,
-                )
-            }
-            val cleaningStorage = "storage_cleanup" in actions.providerActionBusy
-            val canRunCleanup = connected && !cleaningStorage
-            OutlinedButton(
-                onClick = actions.onRunStorageCleanup,
-                enabled = canRunCleanup,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, c.line),
-            ) {
-                if (cleaningStorage) {
-                    WorkingSpinner(size = 14.dp, color = c.accent)
-                    Spacer(Modifier.width(6.dp))
-                    Text(tr("Cleaning…", "正在清理…"), color = c.muted)
-                } else {
-                    Icon(TfIcons.Trash, null, Modifier.size(15.dp), tint = if (canRunCleanup) c.text else c.muted)
-                    Spacer(Modifier.width(6.dp))
-                    Text(tr("Run cleanup", "立即清理"), color = if (canRunCleanup) c.text else c.muted)
-                }
-            }
-        }
-    }
 
     SectionLabel(tr("Active environment", "当前连接信息"))
     SettingsCard {
@@ -3834,7 +3868,7 @@ private fun AboutSettingsSection(
 }
 
 @Composable
-private fun SettingsInfoRow(label: String, value: String) {
+internal fun SettingsInfoRow(label: String, value: String) {
     val c = Tf.colors
     Row(
         Modifier.fillMaxWidth(),
@@ -3847,7 +3881,7 @@ private fun SettingsInfoRow(label: String, value: String) {
 }
 
 @Composable
-private fun localizedRuntimeModeLabel(mode: RuntimeMode): String = when (mode) {
+internal fun localizedRuntimeModeLabel(mode: RuntimeMode): String = when (mode) {
     RuntimeMode.ApprovalRequired -> tr("Supervised", "受监管（操作前询问）")
     RuntimeMode.AutoAcceptEdits -> tr("Auto-accept edits", "自动接受文件编辑")
     RuntimeMode.Auto -> tr("Auto", "自动")

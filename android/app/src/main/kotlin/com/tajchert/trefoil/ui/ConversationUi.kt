@@ -817,6 +817,13 @@ internal fun Conversation(
         if (draft != null) null else state.findThread(state.selectedThreadId)
     }
     val providerSubagent = thread != null && thread.isProviderNativeSubagentThread()
+    if (!isWatchMode && !providerSubagent && writable && composerDrafts.loaded && currentEnvId != null && composerKey != null) {
+        LocalComposerFolderDrop.current?.Bind(currentEnvId, composerKey) { paths ->
+            val next = appendFolderPaths(textHolder.text, paths) ?: return@Bind false
+            editText(next)
+            true
+        }
+    }
     val isChinese = tr("0", "1") == "1"
     val hasMoreHistory = history.hasMore && history.threadId == state.selectedThreadId
     PrewarmTimelineDuringSlideEffect(
@@ -1301,7 +1308,8 @@ internal fun Conversation(
     )
     val activeThreadId = if (draft == null) state.selectedThreadId else null
     var headerIconEditorOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
-    val artifactGroups = rememberThreadArtifactGroups(draft == null && !deferSlideTimeline, state.environment?.id, activeThreadId, state.messages)
+    // The count also determines which header actions fit. Keep it stable throughout the slide.
+    val artifactGroups = rememberThreadArtifactGroups(draft == null, state.environment?.id, activeThreadId, state.messages)
     val artifactCount = remember(artifactGroups) { artifactGroups.sumOf { it.files.size } }
     var artifactsSheetOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
     var lastHandledArtifactsSignal by rememberSaveable(currentEnvId, activeThreadId) { mutableIntStateOf(openArtifactsSignal) }
@@ -1339,7 +1347,7 @@ internal fun Conversation(
     }
     var forkingRunId by remember(state.selectedThreadId) { mutableStateOf<String?>(null) }
     val threadArchived = thread != null && (thread.archived || thread.archivedAt != null)
-    val canForkAssistant = !readOnly && draft == null && thread != null && thread.deletedAt == null && !threadArchived &&
+    val canForkAssistant = !readOnly && !providerSubagent && draft == null && thread != null && thread.deletedAt == null && !threadArchived &&
         state.canWrite && state.connection == ConnectionStatus.Connected && !state.busy && extras.onForkThread != null
     val assistantForking = remember(canForkAssistant, forkingRunId, extras.onForkThread, scope) {
         AssistantForkingUi(
@@ -2813,7 +2821,7 @@ private fun ConversationHeader(
                 ) {
                     Text(
                         title,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier.weight(1f, fill = false).travelWithThread(environmentId, threadId.takeUnless { isDraft }),
                         style = TrefoilType.rowTitle.copy(
                             fontSize = if (compact) 15.5.sp else 17.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -7306,6 +7314,7 @@ private fun rememberConversationWaveBridge(
         ForkReply(
             messageId = forkPoint.messageId,
             enabled = canForkNow && !forkBusy,
+            inFlight = forkUi.state.inFlight && forkUi.state.source == forkSource && forkUi.state.messageId == forkPoint.messageId,
             onFork = onForkReply,
         )
     } else null

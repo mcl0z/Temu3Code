@@ -78,6 +78,19 @@ class ThreadContextSideDrawerTest {
         // Unmounted at rest for zero idle overhead.
         compose.onNodeWithTag("thread-context-drawer").assertDoesNotExist()
 
+        // A fast short swipe held still before release must settle by distance, not stale speed.
+        compose.onNodeWithTag("conversation-body").performTouchInput {
+            down(center)
+            moveBy(Offset(-width * 0.06f, 0f), delayMillis = 12)
+            moveBy(Offset(-width * 0.06f, 0f), delayMillis = 12)
+            advanceEventTime(300)
+            up()
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("thread-context-drawer").assertDoesNotExist()
+
+        val body = compose.onNodeWithTag("conversation-body")
+        val resting = body.fetchSemanticsNode().boundsInRoot
         // Swipe right-to-left over the conversation body.
         compose.onNodeWithTag("conversation-body").performTouchInput {
             swipeLeft(startX = right - 40f, endX = left + 40f, durationMillis = 180L)
@@ -93,12 +106,16 @@ class ThreadContextSideDrawerTest {
         assertTrue("Drawer width should be ~2/3 of 400dp (actual=$widthDp)", widthDp in 255f..278f)
         assertTrue("Drawer should sit anchored to trailing edge (right=${bounds.right.value})", kotlin.math.abs(bounds.right.value - 400f) < 4f)
 
+        val recessed = body.fetchSemanticsNode().boundsInRoot
+        assertTrue("Conversation should recede below the drawer", recessed.top > resting.top && recessed.height < resting.height)
+
         // Tapping the exposed leading ~1/3 scrim area (x = 40px < 133px) closes and unmounts the drawer.
         compose.onNodeWithTag("thread-context-drawer-scrim").performTouchInput {
             click(Offset(40f, centerY))
         }
         compose.waitForIdle()
         compose.onNodeWithTag("thread-context-drawer").assertDoesNotExist()
+        org.junit.Assert.assertEquals(resting, body.fetchSemanticsNode().boundsInRoot)
     }
 
     @Test

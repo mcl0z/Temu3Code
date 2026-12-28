@@ -73,6 +73,7 @@ sourceSets {
 }
 
 dependencies {
+    testImplementation(libs.junit)
     implementation(project(":core:model"))
     implementation(project(":core:protocol"))
     implementation(project(":core:session"))

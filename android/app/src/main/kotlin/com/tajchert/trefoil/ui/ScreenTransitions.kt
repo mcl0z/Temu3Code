@@ -1,5 +1,11 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.BoundsTransform
+import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -19,6 +25,8 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -27,9 +35,58 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
+
+internal class ThreadTitleLinks(val shared: SharedTransitionScope, val page: AnimatedVisibilityScope)
+internal val LocalThreadTitleLinks = staticCompositionLocalOf<ThreadTitleLinks?> { null }
+private data class ThreadTitleKey(val environment: String, val thread: String)
+
+@Composable
+internal fun ThreadTitleHost(singlePane: Boolean, content: @Composable (SharedTransitionScope?) -> Unit) {
+    if (singlePane) SharedTransitionLayout { content(this) } else content(null)
+}
+
+@Composable
+internal fun Modifier.travelWithThread(environmentId: String?, threadId: String?): Modifier {
+    val links = LocalThreadTitleLinks.current ?: return this
+    if (environmentId == null || threadId == null) return this
+    return sharedTitle(links.shared, links.page, ThreadTitleKey(environmentId, threadId))
+}
+
+// Keep the row's weight outside the moving text. Scale the measured line from its
+// leading edge instead of centering it in the spare space or reshaping it each frame.
+@Composable
+internal fun Modifier.sharedTitle(shared: SharedTransitionScope, page: AnimatedVisibilityScope, key: Any): Modifier =
+    with(shared) {
+        this@sharedTitle.wrapContentWidth(Alignment.Start).sharedBounds(
+            rememberSharedContentState(key), page,
+            resizeMode = SharedTransitionScope.ResizeMode.scaleToBounds(ContentScale.Fit, Alignment.CenterStart),
+            boundsTransform = pageElementTravel,
+            enter = fadeIn(tween(120, delayMillis = 90)),
+            exit = fadeOut(tween(120, delayMillis = 90)),
+        )
+    }
+
+/** Read progress in the layer so dragging a drawer never remeasures the conversation. */
+internal fun Modifier.recedingPage(
+    horizontalShiftPx: Float = 0f,
+    progress: () -> Float,
+): Modifier = graphicsLayer {
+    val depth = progress().coerceIn(0f, 1f)
+    scaleX = 1f - 0.06f * depth
+    scaleY = scaleX
+    translationX = horizontalShiftPx * depth
+    translationY = minOf(size.height * 0.015f, 12.dp.toPx()) * depth
+    cameraDistance = 24f * density
+    rotationX = 1.4f * depth
+    shadowElevation = if (horizontalShiftPx != 0f) 6.dp.toPx() * depth else 0f
+    clip = depth > 0f
+    if (clip) shape = RoundedCornerShape((20f * depth).dp)
+}
 
 /** Destinations hosted outside the thread list and conversation. */
 internal enum class SecondaryRoute { Inbox, Usage, Machines, DevServers, Issues, Screens, Settings }
@@ -54,6 +111,7 @@ internal val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
 
 // Telegram-grade single-clock deceleration curve, critically damped slide spring, and parallax tuning.
 internal val TelegramDecelerate = CubicBezierEasing(0.199194729f, 0.010644531f, 0.27920937f, 0.9102539f)
+internal val pageElementTravel = BoundsTransform { _, _ -> tween(300, easing = TelegramDecelerate) }
 internal val TelegramSlideSpring: SpringSpec<IntOffset> = spring(
     dampingRatio = 0.96f,
     stiffness = 540f,

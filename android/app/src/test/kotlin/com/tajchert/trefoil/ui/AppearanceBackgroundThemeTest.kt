@@ -20,6 +20,14 @@ import org.junit.Test
 
 class AppearanceBackgroundThemeTest {
 
+    @Test fun groupTintKeepsLegacyDefaultUntilTheDeviceMakesAChoice() {
+        assertEquals(null, ClientAppearanceSettings.fromWireMap(emptyMap()).sidebarThreadGroupTint)
+        for (choice in listOf(true, false, null)) {
+            val saved = ClientAppearanceSettings(sidebarThreadGroupTint = choice).toWireMap()
+            assertEquals(choice, ClientAppearanceSettings.fromWireMap(saved).sidebarThreadGroupTint)
+        }
+    }
+
     @Test
     fun allColorPalettesResolveDistinctDarkAndLightThemesAndLabels() {
         assertEquals(17, AppColorPalette.entries.size)

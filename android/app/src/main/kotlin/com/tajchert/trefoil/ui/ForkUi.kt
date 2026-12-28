@@ -47,6 +47,8 @@ import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /** The thread a fork created, and where it was asked for. */
 data class ForkCreated(val environmentId: String, val sourceThreadId: String, val threadId: String)
@@ -55,9 +57,26 @@ data class ForkCreated(val environmentId: String, val sourceThreadId: String, va
  * `/fork`: whether one is being sent (one at a time) and the last thread it created, until a conversation consumes it.
  * [left]: the conversation that asked was left before the fork was ready, so its thread is not opened.
  */
-data class ForkState(val inFlight: Boolean = false, val created: ForkCreated? = null, val left: Boolean = false) {
+data class ForkState(
+    val inFlight: Boolean = false,
+    val created: ForkCreated? = null,
+    val left: Boolean = false,
+    val source: ThreadTarget? = null,
+    val messageId: String? = null,
+) {
     /** No other fork starts until the last one has ended and its thread was consumed. */
     val busy: Boolean get() = inFlight || created != null
+}
+
+/** Both fork entry points share one atomic reservation. Only a reply fork owns a spinner. */
+internal class ForkGuard {
+    private val current = MutableStateFlow(ForkState())
+    val state = current.asStateFlow()
+
+    fun begin(source: ThreadTarget? = null, messageId: String? = null): Boolean =
+        current.compareAndSet(ForkState(), ForkState(inFlight = true, source = source, messageId = messageId))
+
+    fun finish() { current.value = ForkState() }
 }
 
 /** What the conversation needs to fork its thread; [start] takes the thread and reply as they were shown. Failures are shown as the app's notice. */
@@ -78,7 +97,7 @@ internal fun forkAvailable(state: ClientState, isDraft: Boolean): Boolean =
 
 /** The fork button of the reply [messageId], the only one a fork can start from; null where nothing can be forked. */
 @Immutable
-internal data class ForkReply(val messageId: String, val enabled: Boolean, val onFork: () -> Unit)
+internal data class ForkReply(val messageId: String, val enabled: Boolean, val inFlight: Boolean, val onFork: () -> Unit)
 
 internal val LocalForkReply = compositionLocalOf<ForkReply?> { null }
 
@@ -87,8 +106,8 @@ internal val LocalForkReply = compositionLocalOf<ForkReply?> { null }
 internal fun ForkReplyButton(
     reply: ForkReply,
     modifier: Modifier = Modifier,
-    inFlight: Boolean = false,
 ) {
+    val inFlight = reply.inFlight
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val enabled = reply.enabled && !inFlight

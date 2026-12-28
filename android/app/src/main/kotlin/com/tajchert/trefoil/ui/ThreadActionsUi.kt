@@ -140,7 +140,7 @@ internal fun ThreadActionsDropdown(
             val extras = LocalConversationExtras.current
             val onForkThread = extras.onForkThread
             val hasForkableHistory = thread.latestUserMessageAt != null || thread.latestRunId != null || state.messages.any { it.role == "user" || it.role == "assistant" }
-            val canForkThread = onForkThread != null && thread.id == state.selectedThreadId && writable && state.canWrite && hasForkableHistory
+            val canForkThread = onForkThread != null && !thread.isProviderNativeSubagentThread() && thread.id == state.selectedThreadId && writable && state.canWrite && hasForkableHistory
             if (canForkThread) {
                 DropdownMenuItem(
                     text = { Text(if (forking) tr("Forking…", "正在分叉…") else tr("Fork conversation", "分叉当前对话")) },

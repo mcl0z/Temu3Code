@@ -114,6 +114,7 @@ import com.tajchert.trefoil.ui.contextWindowCompactAvailable
 import com.tajchert.trefoil.ui.contextWindowTone
 import com.tajchert.trefoil.ui.formatSubagentDisplayTitle
 import com.tajchert.trefoil.ui.l10n
+import com.tajchert.trefoil.ui.recedingPage
 import com.tajchert.trefoil.ui.rememberAnimationsOff
 import com.tajchert.trefoil.ui.rememberThreadWorkClock
 import com.tajchert.trefoil.ui.subagentShortModelLine
@@ -1591,7 +1592,7 @@ internal const val CONTEXT_DRAWER_OPEN_SNAP_THRESHOLD: Float = 0.28f
 internal const val CONTEXT_DRAWER_CLOSE_SNAP_THRESHOLD: Float = 0.72f
 internal const val CONTEXT_DRAWER_FLING_VELOCITY_DP_PER_SEC: Float = 360f
 private const val CONTEXT_DRAWER_SCRIM_MAX_ALPHA: Float = 0.48f
-private const val CONTEXT_DRAWER_CONTENT_PARALLAX_FRACTION: Float = 0.14f
+private const val CONTEXT_DRAWER_CONTENT_PARALLAX_FRACTION: Float = 0.06f
 
 /** Computes the phone right-side context drawer width (~2/3 of viewport, leaving comfortable scrim tap space on small screens). */
 internal fun computeContextDrawerWidthDp(containerWidthDp: Float): Float {
@@ -1621,12 +1622,14 @@ internal class ThreadContextDrawerState {
     var isDragging: Boolean by mutableStateOf(false)
         internal set
 
-    val isOpen: Boolean
-        get() = progress.targetValue > 0.5f || progress.value > 0.5f
+    val isOpen by androidx.compose.runtime.derivedStateOf {
+        progress.targetValue > 0.5f || progress.value > 0.5f
+    }
 
     /** True only while dragging, animating, or open; keeps the drawer tree completely unmounted at rest. */
-    val isVisible: Boolean
-        get() = isDragging || progress.value > 0.001f || progress.targetValue > 0.001f
+    val isVisible by androidx.compose.runtime.derivedStateOf {
+        isDragging || progress.value > 0.001f || progress.targetValue > 0.001f
+    }
 
     suspend fun snapTo(fraction: Float) {
         progress.snapTo(fraction.coerceIn(0f, 1f))
@@ -1745,18 +1748,9 @@ internal fun ThreadContextSideDrawerHost(
                         val event = awaitPointerEvent(PointerEventPass.Main)
                         val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull() ?: break
                         if (!change.pressed) {
-                            if (locked) {
-                                val velocityX = runCatching { velocityTracker.calculateVelocity().x }.getOrDefault(0f)
-                                scope.launch {
-                                    drawerState.settle(
-                                        startedOpen = startedOpen,
-                                        velocityXPxPerSec = velocityX,
-                                        drawerWidthPx = drawerWidthPx,
-                                        flingThresholdPxPerSec = flingThresholdPx,
-                                        animationsOff = animationsOff,
-                                    )
-                                }
-                            }
+                            // Include the stationary time before release, otherwise a brief swipe
+                            // followed by a long hold still flings the drawer.
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
                             break
                         }
 
@@ -1815,11 +1809,10 @@ internal fun ThreadContextSideDrawerHost(
 
         Box(Modifier.fillMaxSize().then(gestureMod)) {
             val drawerVisible = enabled && drawerState.isVisible
-            val contentParallaxMod = if (drawerVisible) {
-                Modifier.graphicsLayer {
-                    val p = drawerState.progress.value.coerceIn(0f, 1f)
-                    translationX = -drawerWidthPx * CONTEXT_DRAWER_CONTENT_PARALLAX_FRACTION * p
-                }
+            val contentParallaxMod = if (drawerVisible && !animationsOff) {
+                Modifier.recedingPage(-drawerWidthPx * CONTEXT_DRAWER_CONTENT_PARALLAX_FRACTION) {
+                    drawerState.progress.value
+                }.background(c.screenBg)
             } else {
                 Modifier
             }

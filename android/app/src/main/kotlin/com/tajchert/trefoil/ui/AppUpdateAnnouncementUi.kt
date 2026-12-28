@@ -27,7 +27,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 /** Canonical GitHub release tag of this build, shared across Android and Desktop (independent of Windows MSI 1.x packaging version). */
-const val CURRENT_APP_RELEASE_TAG: String = "v0.43.2"
+const val CURRENT_APP_RELEASE_TAG: String = "v0.43.3"
 
 const val TEMU3CODE_GITHUB_RELEASES_API: String = "https://api.github.com/repos/mcl0z/Temu3Code/releases?per_page=8"
 const val TEMU3CODE_GITHUB_RELEASES_HTML: String = "https://github.com/mcl0z/Temu3Code/releases"
@@ -163,6 +163,7 @@ internal fun cleanReleaseNotesMarkdown(raw: String): String {
 internal fun selectPlatformAssets(
     assets: List<AppReleaseAsset>,
     platform: AppUpdatePlatform,
+    runtimeArch: String = System.getProperty("os.arch").orEmpty(),
 ): Pair<AppReleaseAsset?, AppReleaseAsset?> {
     if (assets.isEmpty()) return null to null
     return when (platform) {
@@ -171,10 +172,16 @@ internal fun selectPlatformAssets(
             apk to null
         }
         AppUpdatePlatform.Windows -> {
-            val msi = assets.firstOrNull { it.name.endsWith(".msi", ignoreCase = true) }
-            val zip = assets.firstOrNull {
-                it.name.contains("windows", ignoreCase = true) && it.name.endsWith(".zip", ignoreCase = true)
-            } ?: assets.firstOrNull { it.name.endsWith(".zip", ignoreCase = true) }
+            // Match the bundled JVM, including x64 clients running under Windows ARM emulation.
+            // If an architecture is still building, leave the release page as the only download.
+            val arch = when (runtimeArch.lowercase()) {
+                "aarch64", "arm64" -> "arm64"
+                "amd64", "x86_64", "x64" -> "x64"
+                else -> return null to null
+            }
+            val prefix = "Temu3Code-windows-$arch"
+            val msi = assets.firstOrNull { it.name.equals("$prefix.msi", ignoreCase = true) }
+            val zip = assets.firstOrNull { it.name.equals("$prefix-portable.zip", ignoreCase = true) }
             if (msi != null) msi to zip else zip to null
         }
         AppUpdatePlatform.MacOs -> {
@@ -199,6 +206,7 @@ private val releaseJsonParser = Json { ignoreUnknownKeys = true }
 internal fun parseGitHubReleasesJson(
     rawJson: String,
     platform: AppUpdatePlatform,
+    runtimeArch: String = System.getProperty("os.arch").orEmpty(),
 ): List<AppReleaseEntry> {
     val array = releaseJsonParser.parseToJsonElement(rawJson) as? JsonArray ?: return emptyList()
     val entries = ArrayList<AppReleaseEntry>(array.size)
@@ -219,7 +227,7 @@ internal fun parseGitHubReleasesJson(
             val size = assetObj["size"]?.jsonPrimitive?.longOrNull ?: 0L
             AppReleaseAsset(name = assetName, downloadUrl = url, sizeBytes = size)
         }
-        val (primary, secondary) = selectPlatformAssets(rawAssets, platform)
+        val (primary, secondary) = selectPlatformAssets(rawAssets, platform, runtimeArch)
         entries += AppReleaseEntry(
             tagName = tagName,
             title = name,

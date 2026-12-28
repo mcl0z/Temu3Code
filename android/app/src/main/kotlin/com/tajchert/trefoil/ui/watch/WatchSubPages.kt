@@ -245,7 +245,7 @@ internal fun WatchThreadInfoScreen(
                 val target = ThreadTarget(envId, thread.id)
                 val pinned = thread.pinnedAt != null
                 val archived = thread.archived || thread.archivedAt != null
-                val canFork = draft == null &&
+                val canFork = draft == null && !thread.isProviderNativeSubagentThread() &&
                     !archived &&
                     thread.deletedAt == null &&
                     state.connection == ConnectionStatus.Connected &&

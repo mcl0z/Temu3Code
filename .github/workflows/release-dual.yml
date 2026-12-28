@@ -15,7 +15,7 @@ on:
         type: boolean
         default: false
       build_windows:
-        description: "Build Windows Desktop (.zip portable + .msi installer)"
+        description: "Build Windows x64 and ARM64 (portable ZIP and MSI)"
         type: boolean
         default: true
 
@@ -45,43 +45,50 @@ jobs:
 
   windows-desktop:
     if: ${{ github.event_name == 'push' || inputs.build_windows }}
-    runs-on: windows-latest
+    name: Windows Desktop (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            distribution: temurin
+          - arch: arm64
+            runner: windows-11-arm
+            distribution: microsoft
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: write
+    env:
+      WINDOWS_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: ${{ matrix.distribution }}
+          architecture: ${{ matrix.arch }}
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-home-cache-cleanup: true
-      - name: Speed up Windows runner (disable Defender realtime scan)
+      - name: Build native Windows application
         shell: pwsh
-        run: |
-          try { Set-MpPreference -DisableRealtimeMonitoring $true } catch { Write-Host "Skip Defender tweak: $_" }
-      - name: Build Windows Portable & MSI
-        shell: bash
         working-directory: android
-        run: ./gradlew :desktop:createDistributable :desktop:packageMsi --no-daemon "-Dorg.gradle.jvmargs=-Xmx3g" "-Dkotlin.daemon.jvm.options=-Xmx7g"
-      - name: Package Windows Portable ZIP
-        shell: pwsh
         run: |
-          $appDir = "android/desktop/build/compose/binaries/main/app/Temu3Code"
-          if (-not (Test-Path $appDir)) {
-            $appDir = Get-ChildItem "android/desktop/build/compose/binaries/main/app" -Directory | Select-Object -First 1 -ExpandProperty FullName
-          }
-          Compress-Archive -Path "$appDir\*" -DestinationPath "Temu3Code-windows-x64-portable.zip" -Force
-          $msi = Get-ChildItem "android/desktop/build/compose/binaries/main/msi" -Filter "*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($msi) { Copy-Item $msi.FullName "Temu3Code-windows-x64.msi" -Force }
+          $tasks = @(':desktop:createDistributable')
+          if ($env:WINDOWS_ARCH -eq 'x64') { $tasks += ':desktop:packageMsi' }
+          .\gradlew.bat @tasks --no-daemon --configure-on-demand "-Dorg.gradle.jvmargs=-Xmx3g" "-Dkotlin.daemon.jvm.options=-Xmx7g"
+      - name: Verify native binaries and package ZIP and MSI
+        shell: pwsh
+        run: .\.github\scripts\package-windows.ps1 -Arch $env:WINDOWS_ARCH
       - name: Upload Windows Desktop artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: temu3code-windows-desktop
+          name: temu3code-windows-desktop-${{ matrix.arch }}
+          if-no-files-found: error
           path: |
-            Temu3Code-windows-x64-portable.zip
-            Temu3Code-windows-x64.msi
+            Temu3Code-windows-${{ matrix.arch }}-portable.zip
+            Temu3Code-windows-${{ matrix.arch }}.msi
       - name: Attach Windows builds to Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -96,7 +103,5 @@ jobs:
             exit 0
           }
           Write-Host "Attaching Windows builds to release $tag..."
-          gh release upload "$tag" Temu3Code-windows-x64-portable.zip --clobber
-          if (Test-Path "Temu3Code-windows-x64.msi") {
-            gh release upload "$tag" Temu3Code-windows-x64.msi --clobber
-          }
+          $prefix = "Temu3Code-windows-$env:WINDOWS_ARCH"
+          gh release upload "$tag" "$prefix-portable.zip" "$prefix.msi" --clobber

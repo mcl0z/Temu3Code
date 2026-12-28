@@ -50,6 +50,29 @@ import okhttp3.OkHttpClient
 import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image as SkiaImage
 
+// ComposerDraftStore replaces only edited drafts. Keep a single snapshot per collector so that
+// typing in one editor doesn't reparse citations and secret references in all the other drafts.
+internal fun Flow<Map<ComposerDraftKey, ComposerDraft>>.replyPreviews(): Flow<Map<ComposerDraftKey, ComposerDraft>> = flow {
+    var previous = emptyMap<ComposerDraftKey, ComposerDraft>()
+    var previews = emptyMap<ComposerDraftKey, ComposerDraft>()
+    collect { drafts ->
+        val next = LinkedHashMap<ComposerDraftKey, ComposerDraft>()
+        for ((key, draft) in drafts) {
+            if (key !is ComposerDraftKey.Reply) continue
+            next[key] = if (previous[key] === draft) {
+                previews.getValue(key)
+            } else {
+                val preview = pastedSecretReferencesToNames(assistantCitationsToPlainText(draft.text))
+                    .lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+                draft.copy(text = preview, updatedAtMillis = 0)
+            }
+        }
+        previous = drafts
+        previews = next
+        emit(next)
+    }
+}
+
 /**
  * Desktop application state & session controller driving the exact same shared [TrefoilApp] UI
  * as Android, backed by [T3Client], shared pure-JVM controllers, and [DesktopStorage].
@@ -982,20 +1005,36 @@ internal class DesktopAppModel(
         }
     }
 
+    fun serverToolRunner(): com.tajchert.trefoil.core.session.ServerToolRunner = client
+    suspend fun loadDiagnostics(environmentId: String) = client.loadDiagnostics(environmentId)
+    suspend fun listTextGeneratorModels(environmentId: String, id: String, refresh: Boolean) =
+        client.listTextGeneratorModels(environmentId, id, refresh)
+    suspend fun providerRuntimeModeLimits(target: ProjectRuntimeTarget) = client.providerRuntimeModeLimits(target)
+    suspend fun loadTraceDiagnostics(environmentId: String) = client.loadTraceDiagnostics(environmentId)
+    suspend fun reclaimDatabaseSpace(environmentId: String) {
+        val target = client
+        mutationsInFlight.tracked { target.reclaimDatabaseSpace(environmentId) }
+    }
+    suspend fun readDatabaseSpace(environmentId: String) = client.readDatabaseSpace(environmentId)
+    suspend fun readCleanupSummary(environmentId: String) = client.readCleanupSummary(environmentId)
+    suspend fun refreshUsageRates(environmentId: String) = client.refreshUsageRates(environmentId)
+
     fun updateServerSettings(patch: Map<String, Any?>) {
-        val startEnvId = state.value.environment?.id
+        val target = client
+        val envId = target.state.value.environment?.id ?: return
+        fun current() = client === target && state.value.environment?.id == envId
         scope.launch {
+            if (!current()) return@launch
             _settingsNotice.value = null
             try {
-                mutationsInFlight.tracked { client.updateServerSettings(patch) }
-                if (state.value.environment?.id == startEnvId) {
-                    _settingsNotice.value = l10n("Server settings updated.", "服务端设置已同步。")
-                }
+                mutationsInFlight.tracked { target.updateServerSettings(patch) }
+                if (current()) _settingsNotice.value = l10n("Server settings updated.", "服务端设置已同步。")
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                if (state.value.environment?.id == startEnvId) {
-                    _settingsNotice.value = e.message ?: l10n("Could not update server settings.", "更新服务端设置失败。")
-                }
+            catch (_: Exception) {
+                if (current()) _settingsNotice.value = l10n(
+                    "The change was not confirmed. Check the server version, permissions and connection before retrying.",
+                    "未能确认设置变更。请检查服务端版本、权限与连接后再试。",
+                )
             }
         }
     }
@@ -1006,23 +1045,21 @@ internal class DesktopAppModel(
         mutationsInFlight.tracked { client.updateThreadGroup(groupId, name, icon) }
     }
 
-    fun runStorageCleanup() {
+    fun runStorageCleanup(environmentId: String) {
+        val target = client
         val busyKey = "storage_cleanup"
-        if (busyKey in _providerActionBusy.value) return
-        val startEnvId = state.value.environment?.id
+        fun current() = client === target && state.value.environment?.id == environmentId && target.state.value.environment?.id == environmentId
+        if (!current() || busyKey in _providerActionBusy.value) return
         scope.launch {
+            if (!current() || busyKey in _providerActionBusy.value) return@launch
             _settingsNotice.value = null
             _providerActionBusy.update { it + busyKey }
             try {
-                val summary = mutationsInFlight.tracked { client.runStorageCleanup() }
-                if (state.value.environment?.id == startEnvId) {
-                    _settingsNotice.value = summary ?: l10n("Storage cleanup complete.", "服务端存储清理完成。")
-                }
+                val summary = mutationsInFlight.tracked { target.runStorageCleanup(environmentId) }
+                if (current()) _settingsNotice.value = summary ?: l10n("No cleanup report returned.", "未收到清理报告。")
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                if (state.value.environment?.id == startEnvId) {
-                    _settingsNotice.value = e.message ?: l10n("Storage cleanup failed.", "存储清理失败。")
-                }
+            catch (_: Exception) {
+                if (current()) _settingsNotice.value = l10n("Cleanup was not confirmed. Check the last report.", "清理结果未确认，请查看上次清理报告。")
             } finally {
                 _providerActionBusy.update { it - busyKey }
             }
@@ -1047,16 +1084,7 @@ internal class DesktopAppModel(
         .flowOn(Dispatchers.Default)
         .stateIn(scope, SharingStarted.Eagerly, emptyMap())
     val replyDraftPreviews = composerDraftStore.drafts
-        .map { all ->
-            all.filterKeys { it is ComposerDraftKey.Reply }.mapValues { (_, d) ->
-                val preview = pastedSecretReferencesToNames(assistantCitationsToPlainText(d.text))
-                    .lineSequence()
-                    .map { it.trim() }
-                    .firstOrNull { it.isNotEmpty() }
-                    .orEmpty()
-                d.copy(text = preview, updatedAtMillis = 0)
-            }
-        }
+        .replyPreviews()
         .distinctUntilChanged()
         .flowOn(Dispatchers.Default)
         .stateIn(scope, SharingStarted.Eagerly, emptyMap())
@@ -1231,6 +1259,7 @@ internal class DesktopAppModel(
             val pendingLaunchKeys = composerDraftStore.drafts
                 .map { all -> all.entries.mapNotNull { (k, d) -> if (d.pendingLaunch != null) k else null }.toSet() }
                 .distinctUntilChanged()
+                .flowOn(Dispatchers.Default)
             @OptIn(ExperimentalCoroutinesApi::class)
             pendingLaunchKeys
                 .flatMapLatest { keys ->
@@ -2275,14 +2304,15 @@ internal class DesktopAppModel(
     fun consumeSideChatResult() { _sideChat.update { it.copy(result = null) } }
     fun deleteSideChat(target: ThreadTarget) = mutation(l10n("Could not delete side chat.", "无法删除子对话。")) { client.deleteSideChat(target) }
 
-    private val forkInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val forkGuard = ForkGuard()
+    val forkState = forkGuard.state
     suspend fun forkThread(source: ThreadTarget, point: ThreadForkPoint): Result<String> {
         val current = client.state.value
         if (current.environment?.id != source.environmentId || current.selectedThreadId != source.threadId) {
             val msg = l10n("The conversation changed before forking. Open it and try again.", "分叉前对话已切换，请回到原对话重试。")
             return Result.failure(IllegalStateException(msg))
         }
-        if (!forkInFlight.compareAndSet(false, true)) {
+        if (!forkGuard.begin(source, point.messageId)) {
             return Result.failure(IllegalStateException(l10n("Already forking this thread.", "正在分叉当前对话，请稍候。")))
         }
         return try {
@@ -2306,14 +2336,14 @@ internal class DesktopAppModel(
             _notice.value = msg
             Result.failure(IllegalStateException(msg, e))
         } finally {
-            forkInFlight.set(false)
+            forkGuard.finish()
         }
     }
     suspend fun forkThread(runId: String? = null): Result<String> {
         val current = client.state.value
         val environmentId = current.environment?.id
             ?: return Result.failure(IllegalStateException(l10n("No active server.", "当前没有已连接的服务器。")))
-        if (!forkInFlight.compareAndSet(false, true)) {
+        if (!forkGuard.begin()) {
             return Result.failure(IllegalStateException(l10n("Already forking this thread.", "正在分叉当前对话，请稍候。")))
         }
         return try {
@@ -2334,7 +2364,7 @@ internal class DesktopAppModel(
             _notice.value = msg
             Result.failure(IllegalStateException(msg, e))
         } finally {
-            forkInFlight.set(false)
+            forkGuard.finish()
         }
     }
 

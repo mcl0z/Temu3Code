@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.ui
 
+import com.tajchert.trefoil.ui.settings.LocalClientAppearance
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -1991,7 +1992,7 @@ internal fun ThreadRow(
     val lineX = if (tabletChrome) 16.dp else 22.dp
     val groupColorSpec = remember(outline?.icon) { threadGroupColorSpec(threadGroupIconColor(outline?.icon)) }
     val groupLineColor = groupColorSpec?.line(c.isDark) ?: c.line
-    val groupTintColor = if (outline != null && env.sidebarThreadGroupTint && groupColorSpec != null) {
+    val groupTintColor = if (outline != null && (LocalClientAppearance.current.sidebarThreadGroupTint ?: env.sidebarThreadGroupTint) && groupColorSpec != null) {
         groupColorSpec.tint(c.isDark)
     } else {
         Color.Transparent
@@ -2449,7 +2450,7 @@ internal fun ThreadRow(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     title,
-                                    Modifier.weight(1f),
+                                    Modifier.weight(1f).travelWithThread(env.environmentId, thread.id),
                                     style = if (unread || selected) rowStyles.phoneTitleEmphasized else rowStyles.phoneTitleRegular,
                                     color = c.text,
                                     maxLines = 1,

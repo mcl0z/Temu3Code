@@ -149,10 +149,11 @@ internal class ThreadArtifactIndex {
     }
 }
 
-private val EXPLICIT_VERSION_SUFFIX_REGEX = Regex("""(?:[-_ ]v\d+(?:\.\d+)*|\s+\(\d+\))$""")
+private val EXPLICIT_VERSION_SUFFIX_REGEX = Regex("""(?:[-_ ](?:v\d+(?:\.\d+)*|\d+(?:\.\d+)+)|\s+\(\d+\))$""")
+private val CUSTOM_BUILD_REGEX = Regex("""(?<=\d)-custom\d+(?=-(?:release|debug)$)""")
 
 /**
- * Strips explicit version suffixes (`-v1.2`, `_v3`, ` v2`, ` (1)`) before the file extension so
+ * Normalizes custom build numbers and strips version suffixes (`-v1.2`, `_v3`, ` v2`, ` (1)`) before the file extension so
  * `app-v1.2.apk` and `app-v1.3.apk` compare equal while `part1.zip` / `part2.zip` stay distinct.
  */
 internal fun versionlessName(fileName: String): String {
@@ -161,7 +162,7 @@ internal fun versionlessName(fileName: String): String {
     val hasExt = dot > 0 && dot < lower.lastIndex
     val stem = if (hasExt) lower.substring(0, dot) else lower
     val ext = if (hasExt) lower.substring(dot) else ""
-    var normalized = stem
+    var normalized = stem.replace(CUSTOM_BUILD_REGEX, "-custom")
     while (true) {
         val stripped = normalized.replace(EXPLICIT_VERSION_SUFFIX_REGEX, "")
         if (stripped == normalized || stripped.isBlank()) break

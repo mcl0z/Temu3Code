@@ -66,6 +66,8 @@ import com.tajchert.trefoil.ui.LocalCommandOutputStream
 import com.tajchert.trefoil.ui.LocalConversationExtras
 import com.tajchert.trefoil.ui.LocalMcpSettings
 import com.tajchert.trefoil.ui.LocalMcpSignIn
+import com.tajchert.trefoil.ui.ForkUi
+import com.tajchert.trefoil.ui.LocalForkUi
 import com.tajchert.trefoil.ui.LocalPastedKeys
 import com.tajchert.trefoil.ui.LocalPromptTemplates
 import com.tajchert.trefoil.ui.LocalProviderUpdate
@@ -686,6 +688,7 @@ class MainActivity : ComponentActivity() {
                 Unit
             }
         }
+        val forkState by model.forkState.collectAsStateWithLifecycle()
         val onForkFromPoint = remember(model) {
             { source: com.tajchert.trefoil.core.model.ThreadTarget, point: com.tajchert.trefoil.core.model.ThreadForkPoint ->
                 lifecycleScope.launch { model.forkThread(source, point) }
@@ -878,6 +881,15 @@ class MainActivity : ComponentActivity() {
                 onUpdateServerSettings = model::updateServerSettings,
                 onSetDefaultRuntimeMode = model::setDefaultRuntimeMode,
                 onRunStorageCleanup = model::runStorageCleanup,
+                serverToolRunner = model::serverToolRunner,
+                onLoadDiagnostics = model::loadDiagnostics,
+                onListTextGeneratorModels = model::listTextGeneratorModels,
+                onRuntimeModeLimits = model::providerRuntimeModeLimits,
+                onLoadTraceDiagnostics = model::loadTraceDiagnostics,
+                onReadDatabaseSpace = model::readDatabaseSpace,
+                onReclaimDatabaseSpace = model::reclaimDatabaseSpace,
+                onReadCleanupSummary = model::readCleanupSummary,
+                onRefreshUsageRates = model::refreshUsageRates,
                 onLoadArchivedThreads = model::loadArchivedThreads,
                 onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
                 onDeleteArchivedThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Delete, null) },
@@ -943,7 +955,10 @@ class MainActivity : ComponentActivity() {
                 canManageProviders = state.canManageProviders,
                 hostAnimationsPaused = hostAnimationsPaused,
             ) {
-                CompositionLocalProvider(LocalPastedKeys provides pastedKeys) {
+                CompositionLocalProvider(
+                    LocalPastedKeys provides pastedKeys,
+                    LocalForkUi provides remember(forkState, onForkFromPoint) { ForkUi(forkState, onForkFromPoint) },
+                ) {
                 TrefoilApp(
                     onThreadShown = onThreadShown,
                     onHtmlPreviewTheme = model::setHtmlPreviewTheme,
