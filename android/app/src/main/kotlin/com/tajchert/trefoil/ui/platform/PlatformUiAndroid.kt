@@ -25,6 +25,9 @@ import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -84,6 +87,22 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal fun platformElapsedRealtime(): Long = SystemClock.elapsedRealtime()
+
+/** Read inset progress during layout only. Older Android versions have no reliable target inset. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+internal fun rememberImeOpening(): (() -> Boolean)? {
+    if (Build.VERSION.SDK_INT < 30) return null
+    val ime = WindowInsets.ime
+    val target = WindowInsets.imeAnimationTarget
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    return remember(ime, target, density) {
+        {
+            val bottom = ime.getBottom(density)
+            bottom > 0 && bottom < target.getBottom(density)
+        }
+    }
+}
 
 @Composable
 internal fun PlatformBackHandler(enabled: Boolean = true, onBack: () -> Unit) {

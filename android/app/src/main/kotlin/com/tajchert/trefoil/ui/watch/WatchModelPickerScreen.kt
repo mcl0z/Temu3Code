@@ -64,7 +64,7 @@ internal fun WatchModelPickerScreen(
     val listState = rememberLazyListState()
     val effectiveIsDraft = isDraft || draft != null
     val current = currentOverride ?: draft?.model ?: state.selectedModel
-    val explicit = explicitOptionsOverride ?: draft?.modelOptions ?: state.selectedModelOptions
+    val explicit = explicitOptionsOverride ?: draft?.modelOptions ?: state.displayedModelOptions
     val offered = remember(state.models, current, state.selectedProviderLocked, effectiveIsDraft) {
         pickerModels(state.models, current, state.selectedProviderLocked, effectiveIsDraft)
     }
@@ -478,8 +478,13 @@ internal fun WatchModelOptionsCard(
                     }
                 }
             }
+            model.pickerDescriptors(showFast = true).forEach { descriptor ->
+                if (descriptor != reasoning && descriptor != fast) {
+                    ProviderOptionControl(model, descriptor, values, threadSelection, enabled, onSetOption)
+                }
+            }
             if (fast != null) {
-                val fastOn = fastModeOn(model, values)
+                val fastOn = model.resolvedOptionValue(fast, values) == true
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -530,6 +535,7 @@ private fun LazyListScope.watchFamilyItems(
             val expanded = expandedFamilies[stateKey] ?: (selectedMember != null && selectedMember != family.latest)
             val title = if (multi) family.name else (family.latest.shortName ?: family.latest.label)
             val verText = versionLabel(shown) ?: shown.shortName ?: shown.label
+            val subtitle = if (multi) shown.pickerSource?.let { "$it · $verText" } ?: verText else shown.pickerSource
             val starred = prefs.isFavorite(shown)
             val isSelected = selectedMember != null
             val rowBg by animateColorAsState(if (isSelected) c.accent.copy(alpha = 0.20f) else c.s2, colorSpec, label = "wmFamBg")
@@ -570,9 +576,9 @@ private fun LazyListScope.watchFamilyItems(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (multi) {
+                            if (subtitle != null) {
                                 Text(
-                                    text = verText,
+                                    text = subtitle,
                                     style = TrefoilType.meta.copy(fontSize = 10.sp),
                                     color = if (isSelected) c.accent.copy(alpha = 0.85f) else c.muted,
                                     maxLines = 1,
@@ -709,9 +715,10 @@ private fun WatchFlatModelRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (!providerLabel.isNullOrBlank()) {
+                val subtitle = option.pickerSource ?: providerLabel
+                if (!subtitle.isNullOrBlank()) {
                     Text(
-                        text = providerLabel,
+                        text = subtitle,
                         style = TrefoilType.meta.copy(fontSize = 10.sp),
                         color = if (selected) c.accent.copy(alpha = 0.85f) else c.muted,
                         maxLines = 1,

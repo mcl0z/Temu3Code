@@ -51,15 +51,12 @@ import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.tajchert.trefoil.core.model.ConnectionStatus
-import com.tajchert.trefoil.core.model.InboxFilter
 import com.tajchert.trefoil.core.model.ThreadForkPoint
 import com.tajchert.trefoil.core.model.ThreadTarget
 import com.tajchert.trefoil.core.model.closesComposer
 import com.tajchert.trefoil.core.model.selectedHandoff
-import com.tajchert.trefoil.core.session.ComposerDraftKey
 import com.tajchert.trefoil.handoffUi
 import com.tajchert.trefoil.mcpSignInUi
-import com.tajchert.trefoil.notifications.OpenThreadRequest
 import com.tajchert.trefoil.pastedKeysBlockedReason
 import com.tajchert.trefoil.threadAdoption
 import com.tajchert.trefoil.ui.*
@@ -190,7 +187,7 @@ private fun detectMacFullscreen(window: java.awt.Window, placement: WindowPlacem
         window.insets.top == 0
 }
 
-private data class ResolvedWindowGeometry(
+internal data class ResolvedWindowGeometry(
     val width: Int,
     val height: Int,
     val position: WindowPosition,
@@ -216,6 +213,10 @@ private fun resolveInitialWindowGeometry(saved: DesktopWindowGeometry): Resolved
         }
     }.getOrDefault(emptyList())
 
+    return resolveWindowGeometry(saved, usableScreens)
+}
+
+internal fun resolveWindowGeometry(saved: DesktopWindowGeometry, usableScreens: List<Rectangle>): ResolvedWindowGeometry {
     val rawW = saved.width.coerceAtLeast(MIN_WINDOW_WIDTH)
     val rawH = saved.height.coerceAtLeast(MIN_WINDOW_HEIGHT)
 
@@ -226,8 +227,8 @@ private fun resolveInitialWindowGeometry(saved: DesktopWindowGeometry): Resolved
             !inter.isEmpty && inter.width >= 160 && inter.height >= 100
         }
         if (matchingScreen != null) {
-            val clampedW = rawW.coerceIn(MIN_WINDOW_WIDTH, matchingScreen.width.coerceAtLeast(MIN_WINDOW_WIDTH))
-            val clampedH = rawH.coerceIn(MIN_WINDOW_HEIGHT, matchingScreen.height.coerceAtLeast(MIN_WINDOW_HEIGHT))
+            val clampedW = minOf(rawW, matchingScreen.width)
+            val clampedH = minOf(rawH, matchingScreen.height)
             val maxX = (matchingScreen.x + matchingScreen.width - clampedW).coerceAtLeast(matchingScreen.x)
             val maxY = (matchingScreen.y + matchingScreen.height - clampedH).coerceAtLeast(matchingScreen.y)
             val clampedX = saved.x.coerceIn(matchingScreen.x, maxX)
@@ -243,8 +244,8 @@ private fun resolveInitialWindowGeometry(saved: DesktopWindowGeometry): Resolved
         }
         // Saved coordinates are off-screen (e.g. disconnected external monitor): fall back to centered default.
         return ResolvedWindowGeometry(
-            width = DEFAULT_WINDOW_WIDTH,
-            height = DEFAULT_WINDOW_HEIGHT,
+            width = minOf(DEFAULT_WINDOW_WIDTH, usableScreens.first().width),
+            height = minOf(DEFAULT_WINDOW_HEIGHT, usableScreens.first().height),
             position = WindowPosition.Aligned(Alignment.Center),
             savedX = null,
             savedY = null,
@@ -253,8 +254,8 @@ private fun resolveInitialWindowGeometry(saved: DesktopWindowGeometry): Resolved
     }
 
     val primary = usableScreens.firstOrNull()
-    val fallbackW = primary?.let { rawW.coerceIn(MIN_WINDOW_WIDTH, it.width.coerceAtLeast(MIN_WINDOW_WIDTH)) } ?: rawW
-    val fallbackH = primary?.let { rawH.coerceIn(MIN_WINDOW_HEIGHT, it.height.coerceAtLeast(MIN_WINDOW_HEIGHT)) } ?: rawH
+    val fallbackW = primary?.let { minOf(rawW, it.width) } ?: rawW
+    val fallbackH = primary?.let { minOf(rawH, it.height) } ?: rawH
     return ResolvedWindowGeometry(
         width = fallbackW,
         height = fallbackH,
@@ -351,6 +352,10 @@ private class DesktopAppUpdatePrefsStore(
 }
 
 fun main() {
+    // Load persisted render settings before initializing any Compose/AWT window.
+    // External JVM -D overrides always take precedence via putIfAbsent.
+    val renderConfigStore = DesktopRenderConfigStore()
+    applyDesktopRenderProperties(renderConfigStore.load(), isWindows = IS_WINDOWS)
     System.setProperty("awt.useSystemAAFontSettings", "on")
     System.setProperty("swing.aatext", "true")
     val model = DesktopAppModel()
@@ -444,6 +449,7 @@ fun main() {
             desktopSaveFeedbackHandler = null
             appUpdateScope.cancel()
             model.close()
+            paneLayoutStore.flushSync()
             exitApplication()
         }
 
@@ -497,24 +503,20 @@ fun main() {
         }
 
         // Keep tray tooltip & popup menu synchronized with multi-machine needs-you status and preferences.
-        val trayInbox by model.inbox.collectAsState()
-        val trayState by model.state.collectAsState()
+        val traySummary by produceState<DesktopTraySummary?>(null, trayIcon, model) {
+            if (trayIcon != null) desktopTrayUpdates(model.state, model.inbox).collect { value = it }
+        }
         val trayMinimizeToTray by model.minimizeToTrayOnClose.collectAsState()
         val trayAppearance by model.appearance.collectAsState()
-        LaunchedEffect(trayIcon, trayInbox, trayState.environment?.id, trayState.environment?.name, trayState.connection, trayState.threads, trayMinimizeToTray, trayAppearance.language) {
+        LaunchedEffect(trayIcon, traySummary, trayMinimizeToTray, trayAppearance.language) {
             val icon = trayIcon ?: return@LaunchedEffect
-            val inboxNeedsYouEntries = trayInbox.entriesFor(InboxFilter.NeedsYou)
-            val localNeedsYou = needsYouThreads(trayState.threads)
-            val needsYouCount = if (inboxNeedsYouEntries.isNotEmpty()) inboxNeedsYouEntries.size else localNeedsYou.size
-            val firstNeedsYouTarget: OpenThreadRequest? = inboxNeedsYouEntries.firstOrNull()
-                ?.let { OpenThreadRequest(it.environmentId, it.threadId) }
-                ?: trayState.environment?.id?.let { envId ->
-                    localNeedsYou.firstOrNull()?.let { OpenThreadRequest(envId, it.id) }
-                }
+            val summary = traySummary ?: return@LaunchedEffect
+            val needsYouCount = summary.count
+            val firstNeedsYouTarget = summary.target
             val tooltip = when {
                 needsYouCount > 0 -> "Temu3Code · " + l10n("$needsYouCount Needs You", "$needsYouCount 需要处理")
-                trayState.connection == ConnectionStatus.Connected ->
-                    "Temu3Code · " + (trayState.environment?.name?.takeIf { it.isNotBlank() } ?: l10n("Connected", "已连接"))
+                summary.connected ->
+                    "Temu3Code · " + (summary.name?.takeIf { it.isNotBlank() } ?: l10n("Connected", "已连接"))
                 else -> "Temu3Code"
             }
             val showLabel = l10n("Show Window", "显示主窗口")
@@ -527,6 +529,7 @@ fun main() {
             val quitLabel = l10n("Quit", "退出")
 
             SwingUtilities.invokeLater {
+                if (trayIconRef.get() !== icon) return@invokeLater
                 runCatching {
                     icon.toolTip = tooltip
                     val menu = PopupMenu("Temu3Code")
@@ -585,6 +588,7 @@ fun main() {
             icon = appIcon,
             undecorated = useUndecoratedWindows,
         ) {
+            val folderDrop = remember { ComposerFolderDrop() }
             val draggingFilesState = remember { mutableStateOf(false) }
             val threadVisibleOnScreenRef = remember { AtomicBoolean(false) }
             val jbrTitleBarRef = remember { AtomicReference<Any?>(null) }
@@ -610,7 +614,10 @@ fun main() {
             // animation pausing when iconified/hidden, minimum size, and geometry persistence.
             DisposableEffect(window, model, scope) {
                 awtWindowRef.set(window)
-                window.minimumSize = Dimension(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+                window.minimumSize = Dimension(
+                    minOf(MIN_WINDOW_WIDTH, initialGeometry.width),
+                    minOf(MIN_WINDOW_HEIGHT, initialGeometry.height),
+                )
                 desktopSaveFeedbackHandler = { message -> model.showNotice(message) }
                 if (IS_MAC_OS) {
                     (window as? RootPaneContainer)?.rootPane?.let { rootPane ->
@@ -786,20 +793,8 @@ fun main() {
                                     didSomething = true
                                 }
                                 if (directories.isNotEmpty() && envId != null) {
-                                    val draftKey = when {
-                                        currentDraft != null -> ComposerDraftKey.NewThread(envId, currentDraft.projectId)
-                                        currentState.selectedThreadId != null -> ComposerDraftKey.Reply(envId, currentState.selectedThreadId!!)
-                                        else -> null
-                                    }
-                                    if (draftKey != null) {
-                                        val formatted = directories.joinToString(" ") { formatFolderPathForComposer(it) }
-                                        val existing = model.composerDraft(draftKey)?.text.orEmpty()
-                                        val separator = when {
-                                            existing.isEmpty() -> ""
-                                            existing.last().isWhitespace() -> ""
-                                            else -> " "
-                                        }
-                                        model.updateComposerDraftText(draftKey, existing + separator + formatted)
+                                    val formatted = directories.joinToString(" ") { formatFolderPathForComposer(it) }
+                                    if (folderDrop.insert(envId, composerKey, formatted)) {
                                         val noticeText = if (directories.size == 1) {
                                             l10n(
                                                 "Inserted folder path into composer: ${directories.first().name}",
@@ -813,6 +808,8 @@ fun main() {
                                         }
                                         model.showNotice(noticeText)
                                         didSomething = true
+                                    } else {
+                                        model.showNotice(l10n("Cannot insert folder paths. Check the active draft and its length.", "无法插入文件夹路径，请检查当前草稿及其长度。"))
                                     }
                                 }
                                 didSomething
@@ -881,7 +878,9 @@ fun main() {
                                                 val restoredW = window.width.coerceAtLeast(MIN_WINDOW_WIDTH)
                                                 val targetX = (pointer.x - (restoredW * relX).toInt())
                                                 val targetY = (pointer.y - 18)
-                                                window.setLocation(targetX, targetY)
+                                                if (targetX != window.x || targetY != window.y) {
+                                                    window.setLocation(targetX, targetY)
+                                                }
                                             }
                                             dragStartPointer = Point(pointer)
                                             dragStartWindowPos = Point(window.x, window.y)
@@ -900,10 +899,11 @@ fun main() {
                                         val startPtr = dragStartPointer ?: return@detectDragGestures
                                         val startWin = dragStartWindowPos ?: return@detectDragGestures
                                         val nowPtr = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull() ?: return@detectDragGestures
-                                        window.setLocation(
-                                            startWin.x + (nowPtr.x - startPtr.x),
-                                            startWin.y + (nowPtr.y - startPtr.y),
-                                        )
+                                        val targetX = startWin.x + (nowPtr.x - startPtr.x)
+                                        val targetY = startWin.y + (nowPtr.y - startPtr.y)
+                                        if (targetX != window.x || targetY != window.y) {
+                                            window.setLocation(targetX, targetY)
+                                        }
                                     },
                                 )
                             }
@@ -922,7 +922,18 @@ fun main() {
                     }
                 }
                 val trafficLightInsetDp = if (IS_MAC_OS && !isWindowFullscreen) MAC_TRAFFIC_LIGHT_INSET_DP else 0f
+                val frameDiagnostics = remember(window, scope, renderConfigStore, useJbrTitleBar, useUndecoratedWindows) {
+                    DesktopFrameDiagnostics(
+                        window = window,
+                        scope = scope,
+                        renderConfigStore = renderConfigStore,
+                        isWindows = IS_WINDOWS,
+                        useJbrTitleBar = useJbrTitleBar,
+                        useUndecoratedWindows = useUndecoratedWindows,
+                    )
+                }
                 val desktopChrome = remember(
+                    frameDiagnostics,
                     isWindowFullscreen,
                     isWindowMaximized,
                     trafficLightInsetDp,
@@ -931,6 +942,7 @@ fun main() {
                     persistedRightPanelWidthDp,
                 ) {
                     DesktopWindowChrome(
+                        renderDiagnostics = { frameDiagnostics.Card() },
                         isMacOs = IS_MAC_OS,
                         isWindows = IS_WINDOWS,
                         isFullscreen = isWindowFullscreen,
@@ -949,7 +961,11 @@ fun main() {
                     )
                 }
                 val hostAnimationsPaused = !isWindowVisible || isWindowIconified
+                LaunchedEffect(hostAnimationsPaused) {
+                    if (hostAnimationsPaused) frameDiagnostics.cancel()
+                }
                 CompositionLocalProvider(
+                    LocalComposerFolderDrop provides folderDrop,
                     LocalDesktopWindowMetrics provides metrics,
                     LocalDesktopBackDispatcher provides backDispatcher,
                     LocalHostAnimationsPaused provides hostAnimationsPaused,
@@ -1299,6 +1315,7 @@ private fun DesktopAppContent(
             Unit
         }
     }
+    val forkState by model.forkState.collectAsState()
     val onForkFromPoint = remember(model, actionScope) {
         { source: ThreadTarget, point: ThreadForkPoint ->
             actionScope.launch { model.forkThread(source, point) }
@@ -1408,6 +1425,15 @@ private fun DesktopAppContent(
             onUpdateServerSettings = model::updateServerSettings,
             onSetDefaultRuntimeMode = model::setDefaultRuntimeMode,
             onRunStorageCleanup = model::runStorageCleanup,
+            serverToolRunner = model::serverToolRunner,
+            onLoadDiagnostics = model::loadDiagnostics,
+            onListTextGeneratorModels = model::listTextGeneratorModels,
+            onRuntimeModeLimits = model::providerRuntimeModeLimits,
+            onLoadTraceDiagnostics = model::loadTraceDiagnostics,
+            onReadDatabaseSpace = model::readDatabaseSpace,
+            onReclaimDatabaseSpace = model::reclaimDatabaseSpace,
+            onReadCleanupSummary = model::readCleanupSummary,
+            onRefreshUsageRates = model::refreshUsageRates,
             onLoadArchivedThreads = model::loadArchivedThreads,
             onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
             onDeleteArchivedThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Delete, null) },
@@ -1546,6 +1572,7 @@ private fun DesktopAppContent(
             onOpenDownload,
             imageLoader = model.fileDownloads.images,
             htmlLoader = model.fileDownloads.htmlRenders,
+            previewHostText = model.fileDownloads::previewHostText,
         )
     }
     val mergedState = remember(state, notice, working) {
@@ -1566,6 +1593,7 @@ private fun DesktopAppContent(
         CompositionLocalProvider(
             LocalMcpSignIn provides mcpSignInUi,
             LocalPastedKeys provides pastedKeys,
+            LocalForkUi provides remember(forkState, onForkFromPoint) { ForkUi(forkState, onForkFromPoint) },
         ) {
             TrefoilApp(
                 onThreadShown = onThreadShown,
@@ -1831,7 +1859,9 @@ private fun BoxScope.WindowsUndecoratedResizeEdges(window: java.awt.Window) {
                             if (edge.bottom) {
                                 h = (b0.height + dy).coerceAtLeast(MIN_WINDOW_HEIGHT)
                             }
-                            window.setBounds(x, y, w, h)
+                            if (x != window.x || y != window.y || w != window.width || h != window.height) {
+                                window.setBounds(x, y, w, h)
+                            }
                         },
                     )
                 },

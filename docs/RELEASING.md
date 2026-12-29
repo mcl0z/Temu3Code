@@ -2,13 +2,16 @@
 
 ## Temu3Code Dual-Platform Releases (Android & Windows Desktop)
 
-Temu3Code publishes both **Android (`com.mcl0z.temu3code`)** and **Windows Desktop (`Temu3Code`, x64 MSI + Portable ZIP)** from this repository via GitHub Actions (`.github/workflows/release-dual.yml`):
+The [release workflow](../.github/workflows/release-dual.yml) builds Windows packages on a `v*` tag push or a manual run with **Build Windows** enabled. Each job saves an Actions artifact. Create the matching GitHub Release before the upload step runs. For a manual test without publishing, run from a branch and leave `release_tag` empty.
 
-- Pushing a `v*` tag (e.g., `v1.0.0`) or manually triggering **Build & Release Dual-Platform (Android + Windows Desktop)** automatically builds, signs (when keystore secrets are configured), and publishes a GitHub Release with:
-  - `Temu3Code-android-release.apk` (with `.sha256`)
-  - `Temu3Code-windows-x64.msi` (with `.sha256`)
-  - `Temu3Code-windows-x64-portable.zip` (with `.sha256`)
-- Android `versionName` / `versionCode` live in `android/app/build.gradle.kts`; Desktop `packageVersion` lives in `android/desktop/build.gradle.kts`.
+| Windows runner | Portable ZIP | Installer |
+| --- | --- | --- |
+| `windows-latest` | `Temu3Code-windows-x64-portable.zip` | `Temu3Code-windows-x64.msi` |
+| `windows-11-arm` | `Temu3Code-windows-arm64-portable.zip` | `Temu3Code-windows-arm64.msi` |
+
+Both builds verify the architecture of the launcher, JVM and Skiko DLL. The x64 job uses the existing per-user jpackage installer. The ARM64 job uses WiX to package the ARM64 application image for all users, with a separate upgrade code. The updater follows the installed JVM architecture. To migrate from x64 emulation to native ARM64, select the ARM64 build manually from Releases.
+
+Android builds are optional on manual runs and uploaded as Actions artifacts. Publish the signed APK separately. Android `versionName` and `versionCode` live in `android/app/build.gradle.kts`. Both Windows installers use `packageVersion` from `android/desktop/build.gradle.kts`.
 
 ---
 

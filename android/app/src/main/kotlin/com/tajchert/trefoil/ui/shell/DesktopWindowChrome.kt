@@ -1,7 +1,8 @@
 package com.tajchert.trefoil.ui.shell
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
 
 /**
@@ -36,6 +37,9 @@ data class DesktopWindowChrome(
     /** Persisted right side-panel width in dp (null uses policy default). */
     val persistedRightPanelWidthDp: Float? = null,
     val onPersistRightPanelWidthDp: ((Float) -> Unit)? = null,
+    val renderDiagnostics: (@Composable () -> Unit)? = null,
 )
 
-val LocalDesktopWindowChrome = staticCompositionLocalOf<DesktopWindowChrome?> { null }
+// History and pane widths change while the window is in use. Only chrome readers
+// need to recompose when that happens, not the entire chat and settings tree.
+val LocalDesktopWindowChrome = compositionLocalOf<DesktopWindowChrome?> { null }

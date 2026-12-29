@@ -15,6 +15,8 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -269,7 +271,8 @@ class LiveStatusShimmerTest {
         }
         compose.onNodeWithText("Read 1 file and ran 1 command").assertIsDisplayed()
         compose.onNode(clickLabeled("Expand work details")).performClick()
-        compose.onNodeWithText("./gradlew test").assertIsDisplayed()
+        compose.onNodeWithText("Ran gradlew test").assertIsDisplayed().performClick()
+        compose.onNodeWithText("$ ./gradlew test").assertIsDisplayed()
         compose.onNodeWithText("Read a.kt").assertIsDisplayed()
     }
 
@@ -290,8 +293,12 @@ class LiveStatusShimmerTest {
         }
         compose.onNodeWithText("Writing…").assertIsDisplayed()
         compose.onNodeWithContentDescription("Expand completed work").performClick()
-        compose.onNodeWithText("echo c1").assertIsDisplayed()
-        compose.onNodeWithText("echo c2").assertIsDisplayed()
+        // The log uses compact command summaries. Each row expands to its full command.
+        val commands = compose.onAllNodesWithText("Ran echo").assertCountEquals(2)
+        commands[0].assertIsDisplayed().performClick()
+        compose.onNodeWithText("$ echo c1").assertIsDisplayed()
+        commands[1].assertIsDisplayed().performClick()
+        compose.onNodeWithText("$ echo c2").assertIsDisplayed()
     }
 
     @Test fun conversationTightensAdjacentToolRowsMoreThanToolToMessageSpacing() {

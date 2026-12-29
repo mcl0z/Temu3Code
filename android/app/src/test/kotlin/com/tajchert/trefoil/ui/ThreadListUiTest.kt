@@ -55,6 +55,7 @@ class ThreadListUiTest {
         compose.onNodeWithText("Keep activity in the right order").assertExists()
         compose.onNodeWithContentDescription("Search").performClick()
         compose.onNodeWithText("Search threads").performTextInput("T3 Code")
+        compose.mainClock.advanceTimeBy(150) // Search applies after the 120 ms input debounce.
         compose.onNodeWithText("Keep activity in the right order").assertExists()
         compose.onNodeWithText("Review the connection flow").assertDoesNotExist()
     }
@@ -72,6 +73,25 @@ class ThreadListUiTest {
         compose.waitForIdle()
         assertEquals(rest.top.value, fab.getBoundsInRoot().top.value, 0.5f)
     }
+    @Test fun scrollingLongHomeListInBothDirectionsKeepsRowsSelectable() {
+        val threads = (0 until 90).map { i ->
+            ThreadSummary("thread-$i", "trefoil", "Conversation $i", "completed",
+                updatedAt = Instant.now().minusSeconds(60L * i).toString())
+        }
+        val state = fixture.copy(threads = threads)
+        var chosen: String? = null
+        compose.setContent { TrefoilTheme { ThreadList(state, { chosen = it }, {}) } }
+        val list = compose.onNode(hasScrollToIndexAction())
+        list.performScrollToIndex(45)
+        list.performTouchInput { swipeUp() }
+        compose.waitForIdle()
+        list.performTouchInput { swipeDown() }
+        compose.waitForIdle()
+        list.performScrollToIndex(0)
+        compose.onNodeWithText("Conversation 0").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals("thread-0", chosen) }
+    }
+
     @Test fun pullingDownTheListRequestsARefresh() {
         var refreshes = 0
         compose.setContent { TrefoilTheme { ThreadList(fixture, {}, {}, onRefresh = { refreshes++ }) } }

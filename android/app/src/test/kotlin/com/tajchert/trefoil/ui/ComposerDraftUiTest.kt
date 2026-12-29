@@ -62,13 +62,38 @@ class ComposerDraftUiTest {
         assertTrue(written.last().second.contains("resume me") && written.last().second.contains("!"))
     }
 
+    @Test fun newThreadWritesTheChosenTierAndLaunchesWithAllOptions() {
+        val tier = ModelOptionDescriptor.Select("serviceTier", "Service Tier", choices = listOf(
+            ModelOptionChoice("default", "Standard", isDefault = true), ModelOptionChoice("priority", "Fast"),
+        ))
+        val model = ModelOption("codex", "astra", "Astra", descriptors = listOf(tier, ModelOptionDescriptor.Toggle("preview", "Preview")))
+        val state = ClientState(environment = SavedEnvironment("e", "E", "https://e.test", "t"),
+            projects = listOf(alpha), models = listOf(model), canWrite = true)
+        val saved = newThread("e", "p1", "first prompt", 1).copy(modelInstanceId = "codex", model = "astra", modelOptions = mapOf("preview" to true))
+        var written: ModelOptionValues? = null
+        var started: ThreadDraft? = null
+        val ui = ComposerDraftUi(byKey(saved), updateWithEnv = { _, _, _, _, _, _, _, _, options -> written = options })
+        compose.setContent { TrefoilTheme {
+            NewThreadSheetContent(state, {}, { draft, _ -> started = draft }, composerDrafts = ui, openProjectId = "p1")
+        } }
+        compose.onNodeWithContentDescription("Model: Astra").performClick()
+        compose.onNodeWithTag("model-option-serviceTier").performClick()
+        compose.onNodeWithContentDescription("Service Tier Fast").performClick()
+        val expected = mapOf("serviceTier" to "priority", "preview" to true)
+        compose.runOnIdle { assertEquals(expected, written) }
+        compose.onNode(hasContentDescription("Close") and hasAnyAncestor(isDialog())).performClick()
+        compose.onNodeWithContentDescription("Model: Astra · Fast").assertExists()
+        compose.onNodeWithContentDescription("Start").performClick()
+        compose.runOnIdle { assertEquals(expected, started?.modelOptions) }
+    }
+
     @Test fun workspacePillStartsAtTheServerDefaultAndSavesTheChoice() {
         val prevLang = appLanguageOverride
         appLanguageOverride = AppLanguageMode.English
         try {
             val state = ClientState(environment = SavedEnvironment("e", "E", "https://e.test", "t"), projects = listOf(alpha, beta), models = listOf(ModelOption("codex", "gpt-5")), defaultThreadEnvMode = ThreadEnvMode.Worktree)
             val written = mutableListOf<Pair<ComposerDraftKey, String?>>()
-            val ui = ComposerDraftUi(emptyMap(), updateWithEnv = { key, _, _, _, _, _, _, envMode -> written += key to envMode })
+            val ui = ComposerDraftUi(emptyMap(), updateWithEnv = { key, _, _, _, _, _, _, envMode, _ -> written += key to envMode })
             compose.setContent { TrefoilTheme { NewThreadSheetContent(state, {}, { _, _ -> }, composerDrafts = ui, openProjectId = "p1") } }
             compose.onNodeWithContentDescription("Workspace: New worktree").performClick()
             compose.onNodeWithText("Current checkout").performClick()

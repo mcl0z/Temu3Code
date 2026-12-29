@@ -241,7 +241,8 @@ private fun recallMessageText(rawText: String): String {
     return trimmed
 }
 
-private fun isRewindableUserMessage(message: ConversationMessage): Boolean {
+/** Checks the prompt type only. Resolving a rollback target still requires a live checkpoint lookup. */
+fun isRewindableUserMessage(message: ConversationMessage): Boolean {
     if (message.role != "user") return false
     val intent = message.inputIntent ?: return true
     if (intent in ROLLBACK_STEER_INTENTS) return false

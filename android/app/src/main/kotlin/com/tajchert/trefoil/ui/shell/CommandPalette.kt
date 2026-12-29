@@ -55,6 +55,8 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -710,6 +712,7 @@ internal fun CommandPaletteOverlay(
         }
     }
 
+    val isDesktop = LocalDesktopWindowChrome.current != null
     val backdropColor = c.scrim.copy(alpha = c.scrim.alpha * if (c.isDark) 0.92f else 0.78f)
     val surfaceColor = c.s2.copy(alpha = if (c.hasBackdrop) 0.92f else 0.97f)
     val borderColor = c.line.copy(alpha = if (c.isDark) 0.92f else 0.85f)
@@ -718,8 +721,10 @@ internal fun CommandPaletteOverlay(
         modifier = Modifier
             .fillMaxSize()
             .safeDrawingPadding()
-            .graphicsLayer { alpha = progress.value.coerceIn(0f, 1f) }
-            .background(backdropColor)
+            .drawBehind {
+                val a = progress.value.coerceIn(0f, 1f)
+                if (a > 0f) drawRect(backdropColor.copy(alpha = backdropColor.alpha * a))
+            }
             .testTag("command-palette-overlay")
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -740,7 +745,9 @@ internal fun CommandPaletteOverlay(
                 .heightIn(max = maxCardHeight)
                 .graphicsLayer {
                     val p = progress.value
+                    val clamped = p.coerceIn(0f, 1f)
                     val scale = 0.96f + 0.04f * p
+                    alpha = clamped
                     scaleX = scale
                     scaleY = scale
                     translationY = (1f - p) * -14.dp.toPx()
@@ -754,8 +761,8 @@ internal fun CommandPaletteOverlay(
             shape = PaletteShape,
             color = surfaceColor,
             contentColor = c.text,
-            border = BorderStroke(0.5.dp, borderColor),
-            shadowElevation = 20.dp,
+            border = BorderStroke(if (isDesktop) 1.dp else 0.5.dp, borderColor),
+            shadowElevation = if (isDesktop) 0.dp else 20.dp,
         ) {
             Column(Modifier.fillMaxWidth()) {
                 // Top input header
@@ -965,7 +972,7 @@ private fun CommandPaletteRow(
     LaunchedEffect(hovered) {
         if (hovered) onHover()
     }
-    val rowBg by animateColorAsState(
+    val rowBg = animateColorAsState(
         targetValue = if (isSelected) c.accentSoft.copy(alpha = if (c.isDark) 0.85f else 0.92f) else Color.Transparent,
         animationSpec = PaletteHighlightSpring,
         label = "paletteRowBg",
@@ -977,7 +984,12 @@ private fun CommandPaletteRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(PaletteRowShape)
-            .background(rowBg)
+            .drawBehind {
+                val bg = rowBg.value
+                if (bg.alpha > 0.004f) {
+                    drawRoundRect(color = bg, cornerRadius = CornerRadius(11.dp.toPx()))
+                }
+            }
             .hoverable(interaction)
             .clickable(
                 interactionSource = interaction,

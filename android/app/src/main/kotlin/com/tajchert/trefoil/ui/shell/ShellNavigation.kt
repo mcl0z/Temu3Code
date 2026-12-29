@@ -20,15 +20,22 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -74,6 +81,7 @@ import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.backDescription
 import com.tajchert.trefoil.ui.color
 import com.tajchert.trefoil.ui.currentMachineUpdateCount
+import com.tajchert.trefoil.ui.desktopSidebarClickable
 import com.tajchert.trefoil.ui.limitArcsDescription
 import com.tajchert.trefoil.ui.machineStatus
 import com.tajchert.trefoil.ui.rememberAnimationsOff
@@ -331,24 +339,41 @@ private fun NewThreadRailButton(enabled: Boolean, onClick: () -> Unit, modifier:
     val animationsOff = rememberAnimationsOff()
     val targetBg = if (enabled) c.accent else c.s2
     val targetContent = if (enabled) c.onAccent else c.muted
-    val bgColor = if (animationsOff) targetBg else animateColorAsState(targetBg, tween(160, easing = EmphasizedDecelerate), label = "newThreadRailBg").value
-    val contentColor = if (animationsOff) targetContent else animateColorAsState(targetContent, tween(160, easing = EmphasizedDecelerate), label = "newThreadRailContent").value
+    val bgColorState = if (animationsOff) null else animateColorAsState(targetBg, tween(160, easing = EmphasizedDecelerate), label = "newThreadRailBg")
+    val contentColorState = if (animationsOff) null else animateColorAsState(targetContent, tween(160, easing = EmphasizedDecelerate), label = "newThreadRailContent")
+    val plusPainter = rememberVectorPainter(TfIcons.Plus)
     val label = tr("New thread", "新建对话")
     TfTooltip(tooltipWithShortcut(label, ShortcutId.NewThread)) {
         Surface(
             onClick = onClick,
             enabled = enabled,
             shape = NewThreadButtonShape,
-            color = bgColor,
-            contentColor = contentColor,
+            color = Color.Transparent,
+            contentColor = targetContent,
             modifier = modifier
                 .size(56.dp)
                 .tactileSpringPress(enabled = enabled, pressedScale = 0.93f)
+                .drawBehind {
+                    drawRoundRect(
+                        color = bgColorState?.value ?: targetBg,
+                        cornerRadius = CornerRadius(16.dp.toPx()),
+                    )
+                }
                 .focusRing(NewThreadButtonShape)
                 .handPointer(enabled)
                 .semantics { contentDescription = label },
         ) {
-            Box(contentAlignment = Alignment.Center) { Icon(TfIcons.Plus, null, Modifier.size(24.dp)) }
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier
+                        .size(24.dp)
+                        .drawBehind {
+                            with(plusPainter) {
+                                draw(size = size, colorFilter = ColorFilter.tint(contentColorState?.value ?: targetContent))
+                            }
+                        },
+                )
+            }
         }
     }
 }
@@ -374,8 +399,8 @@ private fun MachineSwitcher(model: ShellNavModel) {
     val updates = currentMachineUpdateCount(model.state)
     val targetBg = if (active) c.accentSoft else c.s2
     val targetBorder = if (active) c.accent else Color.Transparent
-    val avatarBg = if (animationsOff) targetBg else animateColorAsState(targetBg, tween(160, easing = EmphasizedDecelerate), label = "machineSwitcherBg").value
-    val avatarBorder = if (animationsOff) targetBorder else animateColorAsState(targetBorder, tween(160, easing = EmphasizedDecelerate), label = "machineSwitcherBorder").value
+    val avatarBgState = if (animationsOff) null else animateColorAsState(targetBg, tween(160, easing = EmphasizedDecelerate), label = "machineSwitcherBg")
+    val avatarBorderState = if (animationsOff) null else animateColorAsState(targetBorder, tween(160, easing = EmphasizedDecelerate), label = "machineSwitcherBorder")
     // Ctrl+Shift+M opens this menu (the rail is the only place it lives); not again while it is open.
     RegisterShortcut(ShortcutId.MachineSwitcher, enabled = !open) { open = true }
     Box {
@@ -386,8 +411,29 @@ private fun MachineSwitcher(model: ShellNavModel) {
                 .semantics(mergeDescendants = true) { contentDescription = environment.name; stateDescription = statusDesc }
                 .padding(vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(Modifier.size(44.dp)) {
-                    Box(Modifier.align(Alignment.Center).size(40.dp).clip(RailTileShape).background(avatarBg)
-                        .then(if (avatarBorder.alpha > 0.005f) Modifier.border(1.5.dp, avatarBorder, RailTileShape) else Modifier), contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier
+                            .align(Alignment.Center)
+                            .size(40.dp)
+                            .clip(RailTileShape)
+                            .drawBehind {
+                                val radiusPx = 12.dp.toPx()
+                                drawRoundRect(color = avatarBgState?.value ?: targetBg, cornerRadius = CornerRadius(radiusPx))
+                                val border = avatarBorderState?.value ?: targetBorder
+                                if (border.alpha > 0.005f) {
+                                    val strokePx = 1.5.dp.toPx()
+                                    val half = strokePx / 2f
+                                    drawRoundRect(
+                                        color = border,
+                                        topLeft = Offset(half, half),
+                                        size = Size(size.width - strokePx, size.height - strokePx),
+                                        cornerRadius = CornerRadius((radiusPx - half).coerceAtLeast(0f)),
+                                        style = Stroke(width = strokePx),
+                                    )
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Icon(if (environment.ssh != null) TfIcons.Server else TfIcons.Desktop, null, Modifier.size(20.dp), tint = c.text)
                     }
                     Box(Modifier.align(Alignment.BottomEnd).size(14.dp).background(c.rail, CircleShape), contentAlignment = Alignment.Center) {
@@ -485,13 +531,15 @@ private fun AppMenuButton(model: ShellNavModel) {
 }
 
 /** 300dp modal drawer for two panes without a rail (600-779dp): the rail's destinations and machine actions. */
+internal val ShellDrawerWidth = 300.dp
+
 @Composable
 internal fun ShellDrawerSheet(model: ShellNavModel, drawerState: DrawerState, close: () -> Unit) {
     val c = Tf.colors
     val entries = model.entries
     var showUpdates by remember { mutableStateOf(false) }
     val navTitle = tr("Navigation", "导航")
-    ModalDrawerSheet(drawerState, Modifier.width(300.dp).semantics { paneTitle = navTitle }, drawerContainerColor = c.sheet, drawerContentColor = c.text) {
+    ModalDrawerSheet(drawerState, Modifier.width(ShellDrawerWidth).semantics { paneTitle = navTitle }, drawerContainerColor = c.sheet, drawerContentColor = c.text) {
         Column(Modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 12.dp)) {
             Row(Modifier.padding(start = 16.dp, top = 8.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 TrefoilMark(Modifier.size(28.dp), color = c.accent)
@@ -557,42 +605,60 @@ private fun DrawerItem(
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
+    val targetContainer = if (selected) c.accentSoft else Color.Transparent
+    val targetIconColor = if (selected) c.text else c.muted
+    val containerState = if (animationsOff) null else animateColorAsState(
+        targetValue = targetContainer,
+        animationSpec = tween(160, easing = EmphasizedDecelerate),
+        label = "drawerItemContainer",
+    )
+    val iconColorState = if (animationsOff) null else animateColorAsState(
+        targetValue = targetIconColor,
+        animationSpec = tween(160, easing = EmphasizedDecelerate),
+        label = "drawerItemIcon",
+    )
+    val iconPainter = rememberVectorPainter(icon)
     val effectiveColors = if (animationsOff) {
         colors
     } else {
-        val container = animateColorAsState(
-            targetValue = if (selected) c.accentSoft else Color.Transparent,
-            animationSpec = tween(160, easing = EmphasizedDecelerate),
-            label = "drawerItemContainer",
-        ).value
-        val iconColor = animateColorAsState(
-            targetValue = if (selected) c.text else c.muted,
-            animationSpec = tween(160, easing = EmphasizedDecelerate),
-            label = "drawerItemIcon",
-        ).value
-        val badgeColor = animateColorAsState(
-            targetValue = if (selected) c.text else c.muted,
-            animationSpec = tween(160, easing = EmphasizedDecelerate),
-            label = "drawerItemBadge",
-        ).value
         NavigationDrawerItemDefaults.colors(
-            selectedContainerColor = container,
-            unselectedContainerColor = container,
-            selectedIconColor = iconColor,
-            unselectedIconColor = iconColor,
+            selectedContainerColor = Color.Transparent,
+            unselectedContainerColor = Color.Transparent,
+            selectedIconColor = c.text,
+            unselectedIconColor = c.muted,
             selectedTextColor = c.text,
             unselectedTextColor = c.text,
-            selectedBadgeColor = badgeColor,
-            unselectedBadgeColor = badgeColor,
+            selectedBadgeColor = c.text,
+            unselectedBadgeColor = c.muted,
         )
     }
     // NavigationDrawerItem has no enabled flag: a disabled entry is dimmed and ignores taps.
     NavigationDrawerItem(
         label = { Text(label, color = if (enabled) Color.Unspecified else c.muted.copy(alpha = .38f)) },
         selected = selected, onClick = { if (enabled) onClick() }, colors = effectiveColors, badge = badge,
-        icon = { Icon(icon, null, Modifier.size(22.dp), tint = if (enabled) LocalContentColor.current else c.muted.copy(alpha = .38f)) },
+        icon = {
+            val disabledTint = c.muted.copy(alpha = .38f)
+            Box(
+                Modifier
+                    .size(22.dp)
+                    .drawBehind {
+                        val tint = if (enabled) (iconColorState?.value ?: targetIconColor) else disabledTint
+                        with(iconPainter) {
+                            draw(size = size, colorFilter = ColorFilter.tint(tint))
+                        }
+                    },
+            )
+        },
         modifier = Modifier
             .tactileSpringPress(enabled = enabled, pressedScale = 0.97f)
+            .then(
+                if (animationsOff) Modifier else Modifier.drawBehind {
+                    val bg = containerState?.value ?: targetContainer
+                    if (bg.alpha > 0.004f) {
+                        drawRoundRect(color = bg, cornerRadius = CornerRadius(size.height / 2f))
+                    }
+                },
+            )
             .semantics {
                 if (state != null) stateDescription = state
                 if (!enabled) disabled()
@@ -943,19 +1009,30 @@ private fun WindowsCaptionButton(
 ) {
     val c = Tf.colors
     val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
+    val hoveredState = interaction.collectIsHoveredAsState()
+    val iconPainter = rememberVectorPainter(icon)
     Box(
         Modifier
             .width(46.dp)
             .fillMaxHeight()
-            .background(if (hovered) hoverBg else Color.Transparent)
+            .drawBehind {
+                if (hoveredState.value) drawRect(hoverBg)
+            }
             .hoverable(interaction)
             .handPointer()
             .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, null, Modifier.size(14.dp), tint = if (hovered) hoverTint else c.muted)
+        Box(
+            Modifier
+                .size(14.dp)
+                .drawBehind {
+                    with(iconPainter) {
+                        draw(size = size, colorFilter = ColorFilter.tint(if (hoveredState.value) hoverTint else c.muted))
+                    }
+                },
+        )
     }
 }
 
@@ -1002,12 +1079,14 @@ internal fun DesktopSidebarFooter(
                         Box(
                             Modifier
                                 .size(30.dp)
-                                .tactileSpringPress(pressedScale = 0.92f)
                                 .clip(DesktopCompactButtonShape)
                                 .background(if (active) c.accentSoft else Color.Transparent)
                                 .focusRing(DesktopCompactButtonShape)
                                 .handPointer()
-                                .clickable(role = Role.Button, onClickLabel = tr("Switch machine", "切换设备")) {
+                                .desktopSidebarClickable(
+                                    hoverColor = if (active) Color.Transparent else c.s2,
+                                    onClickLabel = tr("Switch machine", "切换设备"),
+                                ) {
                                     machineMenuOpen = true
                                 }
                                 .semantics { contentDescription = environment.name },
@@ -1111,12 +1190,14 @@ internal fun DesktopSidebarFooter(
                         Box(
                             Modifier
                                 .size(28.dp)
-                                .tactileSpringPress(pressedScale = 0.92f)
                                 .clip(DesktopCompactButtonShape)
                                 .background(if (usageSelected) c.accentSoft else Color.Transparent)
                                 .focusRing(DesktopCompactButtonShape)
                                 .handPointer()
-                                .clickable(role = Role.Button, onClickLabel = usageTooltip) {
+                                .desktopSidebarClickable(
+                                    hoverColor = if (usageSelected) Color.Transparent else c.s2,
+                                    onClickLabel = usageTooltip,
+                                ) {
                                     model.actions.onUsage?.invoke()
                                 }
                                 .semantics {
@@ -1173,36 +1254,50 @@ private fun DesktopChromeMiniButton(
 ) {
     val c = Tf.colors
     val interaction = remember { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val bg = when {
-        selected -> c.accentSoft
-        hovered && enabled -> c.s2.copy(alpha = 0.85f)
-        else -> Color.Transparent
-    }
-    val tint = when {
-        !enabled -> c.muted.copy(alpha = 0.36f)
-        selected -> c.accent
-        hovered -> c.text
-        else -> c.muted
-    }
+    val hoveredState = interaction.collectIsHoveredAsState()
+    val iconPainter = rememberVectorPainter(icon)
     TfTooltip(label) {
         Box(
             Modifier
                 .size(28.dp)
-                .tactileSpringPress(enabled = enabled, pressedScale = 0.92f)
                 .clip(DesktopCompactButtonShape)
-                .background(bg)
-                .hoverable(interaction, enabled = enabled)
+                .drawBehind {
+                    val bg = when {
+                        selected -> c.accentSoft
+                        hoveredState.value && enabled -> c.s2.copy(alpha = 0.85f)
+                        else -> Color.Transparent
+                    }
+                    if (bg.alpha > 0f) {
+                        drawRoundRect(color = bg, cornerRadius = CornerRadius(8.dp.toPx()))
+                    }
+                }
                 .focusRing(DesktopCompactButtonShape)
                 .handPointer(enabled)
-                .clickable(enabled = enabled, role = Role.Button, onClickLabel = label, onClick = onClick)
+                .desktopSidebarClickable(
+                    enabled = enabled, onClickLabel = label, interactionSource = interaction,
+                    hoverColor = Color.Transparent, onClick = onClick,
+                )
                 .semantics {
                     contentDescription = label
                     if (!enabled) disabled()
                 },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(icon, null, Modifier.size(16.dp), tint = tint)
+            Box(
+                Modifier
+                    .size(16.dp)
+                    .drawBehind {
+                        val tint = when {
+                            !enabled -> c.muted.copy(alpha = 0.36f)
+                            selected -> c.accent
+                            hoveredState.value -> c.text
+                            else -> c.muted
+                        }
+                        with(iconPainter) {
+                            draw(size = size, colorFilter = ColorFilter.tint(tint))
+                        }
+                    },
+            )
             if (badgeCount > 0) {
                 Box(
                     Modifier

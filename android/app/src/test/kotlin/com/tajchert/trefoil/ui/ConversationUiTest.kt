@@ -1,10 +1,14 @@
 package com.tajchert.trefoil.ui
 
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.width
 import androidx.compose.runtime.CompositionLocalProvider
@@ -36,6 +40,25 @@ class ConversationUiTest {
     @get:Rule val compose = createComposeRule()
 
     private fun clickLabeled(label: String) = SemanticsMatcher("onClickLabel == $label") { it.config.getOrNull(SemanticsActions.OnClick)?.label == label }
+
+    @Test fun artifactBadgeIsPresentWhileTimelineIsDeferred() {
+        val sliding = mutableStateOf(true)
+        val state = ClientState(selectedThreadId = "fixture", messages = listOf(
+            ConversationMessage("a", "assistant", "Download /build/app.apk"),
+            ConversationMessage("b", "assistant", "Download /build/app.apk and /build/other.zip"),
+        ))
+        compose.setContent {
+            CompositionLocalProvider(LocalDeferConversationTimeline provides sliding.value) {
+                MaterialTheme { Conversation(state, {}, {}, { _, _, _ -> }) }
+            }
+        }
+        val button = compose.onNodeWithTag("conversation-artifacts-button")
+        button.assertIsDisplayed().assert(hasContentDescription("2", substring = true))
+        val before = button.fetchSemanticsNode().boundsInRoot
+        compose.runOnIdle { sliding.value = false }
+        button.assertIsDisplayed().assert(hasContentDescription("2", substring = true))
+        assertEquals(before, button.fetchSemanticsNode().boundsInRoot)
+    }
 
     @Test fun failedCommandStaysCollapsedUntilTheEntryIsOpened() {
         val activity = mutableStateOf(ToolActivity("command", "Run", kind = "command_execution", status = "running", input = "check"))
@@ -272,11 +295,14 @@ class ConversationUiTest {
                     pendingIds = pending.value,
                 )) {
                     MaterialTheme {
-                        Conversation(ClientState(selectedThreadId = "fixture", canWrite = true, connection = ConnectionStatus.Connected, requests = listOf(choice, approval)),
+                        Conversation(ClientState(selectedThreadId = "fixture", canRead = true, canWrite = true, connection = ConnectionStatus.Connected, requests = listOf(choice, approval)),
                             {}, {}, { id, _, _ -> responds += id })
                     }
                 }
             }
+            // Choices are inline in the timeline, so the later approval can push them off screen.
+            val timeline = compose.onNodeWithTag("conversation-timeline")
+            timeline.performScrollToNode(hasText("Unit"))
             compose.onNodeWithText("Unit").performClick()
             compose.onNodeWithText("All").performClick()
             assertEquals(listOf("pick" to mapOf("q" to listOf("Unit"))), answers)
@@ -284,10 +310,11 @@ class ConversationUiTest {
             // The view model takes the hold over; the unrelated approval stays usable.
             pending.value = setOf("pick")
             compose.onNodeWithText("All").assertIsNotEnabled()
-            compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Allow"))
-            compose.onNodeWithText("Allow").assertIsEnabled()
+            timeline.performScrollToNode(hasText("Allow once"))
+            compose.onNodeWithText("Allow once").assertIsEnabled()
             // A failure frees it at once.
             pending.value = emptySet()
+            timeline.performScrollToNode(hasText("All"))
             compose.onNodeWithText("All").assertIsEnabled().performClick()
             assertEquals("All", answers.last().second["q"]?.single())
         } finally {
@@ -352,16 +379,19 @@ class ConversationUiTest {
         compose.onNodeWithText("exit 0").assertDoesNotExist()
     }
 
+    @Config(qualifiers = "w400dp-h860dp")
     @Test fun requestsRemainVisibleBesideCompletedWork() {
         compose.setContent { MaterialTheme { Conversation(ClientState(selectedThreadId = "fixture", canWrite = true,
             messages = listOf(ConversationMessage("a", "assistant", "Ready", runId = "r", ordinal = 1)),
             activities = listOf(ToolActivity("t", "Read file", status = "completed", runId = "r", ordinal = 0)),
             requests = listOf(RuntimeRequest("approval", "Review the next command"))), {}, {}, { _, _, _ -> }) } }
-        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
-        compose.onNodeWithContentDescription("Expand completed work").assertExists()
-        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Review the next command"))
+        val timeline = compose.onNodeWithTag("conversation-timeline")
+        timeline.performScrollToNode(clickLabeled("Expand completed work"))
+        compose.onNode(clickLabeled("Expand completed work")).assertExists()
+        timeline.performScrollToNode(hasText("Review the next command"))
         compose.onNodeWithText("Review the next command").assertExists()
-        compose.onNodeWithText("Allow").assertIsEnabled()
+        timeline.performScrollToNode(hasText("Allow once"))
+        compose.onNodeWithText("Allow once").assertIsEnabled()
     }
 
     @Test fun navigatingAwayRestoresDraftAndExpandedWorkWithinTheThreadStateProvider() {
@@ -422,8 +452,282 @@ class ConversationUiTest {
         return height
     }
 
-    private fun scrollRange() = compose.onNode(hasScrollToIndexAction()).fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+    private fun scrollRange() = compose.onNodeWithTag("conversation-timeline").fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
     private fun atEnd() = scrollRange().let { it.value() >= it.maxValue() }
+
+    @Test fun slideKeepsComposerAndLatestMessageAnchored() {
+        val sliding = mutableStateOf(true)
+        compose.setContent {
+            CompositionLocalProvider(LocalDeferConversationTimeline provides sliding.value) {
+                TrefoilTheme {
+                    Box(Modifier.width(390.dp).height(460.dp)) {
+                        Conversation(longThread, {}, {}, { _, _, _ -> })
+                    }
+                }
+            }
+        }
+        val capsule = compose.onNodeWithTag("composer-capsule", useUnmergedTree = true)
+        val latest = compose.onNodeWithText("Fixture message 30")
+        val templates = compose.onNodeWithTag("prompt-template-chips-row")
+        val initialTemplates = templates.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val initialCapsule = capsule.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val initialMessage = latest.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        compose.mainClock.autoAdvance = false
+        compose.runOnUiThread { sliding.value = false }
+        repeat(6) { frame ->
+            compose.mainClock.advanceTimeByFrame()
+            compose.waitForIdle()
+            assertEquals("templates frame $frame", initialTemplates, templates.fetchSemanticsNode().boundsInRoot)
+            assertEquals("composer frame $frame", initialCapsule, capsule.fetchSemanticsNode().boundsInRoot)
+            assertEquals("message frame $frame", initialMessage, latest.fetchSemanticsNode().boundsInRoot)
+        }
+        compose.mainClock.autoAdvance = true
+        compose.onNode(hasSetTextAction()).assertExists()
+        assertTrue(atEnd())
+    }
+
+    @Test fun openingChatKeepsTallAnswerAtEndThroughPreviewAndHydration() {
+        val sliding = mutableStateOf(true)
+        val report = "Details about the fixture.\n\n".repeat(24) +
+            "| Name | Result |\n| --- | --- |\n| First | Ready |\n| Second | Ready |\n\n" +
+            "Download /build/example.apk\n\nEnd of report"
+        fun snapshot(body: String) = longThread.copy(
+            messages = longThread.messages.dropLast(1) + longThread.messages.last().copy(text = body),
+        )
+        val state = mutableStateOf(snapshot(report))
+        compose.mainClock.autoAdvance = false
+        compose.setContent {
+            ThreadTitleHost(singlePane = true) {
+                CompositionLocalProvider(LocalDeferConversationTimeline provides sliding.value) {
+                    TrefoilTheme {
+                        Box(Modifier.width(390.dp).height(460.dp)) {
+                            Conversation(state.value, {}, {}, { _, _, _ -> })
+                        }
+                    }
+                }
+            }
+        }
+        compose.mainClock.advanceTimeByFrame()
+        val end = compose.onNodeWithText("End of report")
+        val baseline = end.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue("first frame", atEnd())
+        fun checkFrames(phase: String) {
+            repeat(8) { frame ->
+                compose.mainClock.advanceTimeByFrame()
+                compose.waitForIdle()
+                assertEquals("$phase frame $frame", baseline, end.fetchSemanticsNode().boundsInRoot)
+                assertTrue("$phase frame $frame", atEnd())
+            }
+        }
+        compose.runOnUiThread { sliding.value = false }
+        checkFrames("settle")
+        compose.runOnUiThread { state.value = snapshot("Earlier paragraph.\n\n".repeat(10) + report) }
+        checkFrames("hydrate")
+        compose.mainClock.autoAdvance = true
+
+        compose.onNodeWithTag("conversation-timeline").performTouchInput { swipeDown(startY = top + 50f, endY = bottom - 50f) }
+        compose.waitForIdle()
+        assertFalse(atEnd())
+        compose.runOnIdle { state.value = snapshot(report + "\n\nAdditional content") }
+        compose.waitForIdle()
+        assertFalse("refresh must not pull a reader out of history", atEnd())
+    }
+
+    @Test fun openingChatKeepsBothSidesOfTheReplyGapAnchoredWhenRewindBecomesAvailable() {
+        val messages = longThread.messages.mapIndexed { index, message ->
+            if (index < 28) message else message.copy(runId = "turn", createdAt = "2026-01-01T12:34:00Z")
+        }
+        val cached = longThread.copy(messages = messages, canRead = false, canWrite = false, shellLoaded = true, shellLive = true)
+        val state = mutableStateOf(cached)
+        val sliding = mutableStateOf(true)
+        val extras = ConversationExtrasUi(
+            resolveRollbackTarget = { com.tajchert.trefoil.core.session.resolveRollbackTarget(messages, emptyList(), it) },
+            onRollbackCheckpoint = { _, _ -> Result.success(Unit) },
+        )
+        compose.setContent {
+            CompositionLocalProvider(LocalDeferConversationTimeline provides sliding.value, LocalConversationExtras provides extras) {
+                TrefoilTheme {
+                    Box(Modifier.width(390.dp).height(460.dp)) {
+                        Conversation(state.value, {}, {}, { _, _, _ -> })
+                    }
+                }
+            }
+        }
+        val prompt = compose.onNodeWithText("Fixture message 29")
+        val reply = compose.onNodeWithText("Fixture message 30")
+        val rewind = compose.onNodeWithTag("rewind-message-m29")
+        val promptBefore = prompt.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val replyBefore = reply.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        rewind.assertDoesNotExist()
+        compose.mainClock.autoAdvance = false
+        fun checkFrames(phase: String) {
+            repeat(5) { frame ->
+                compose.mainClock.advanceTimeByFrame()
+                compose.waitForIdle()
+                val promptNow = prompt.fetchSemanticsNode().boundsInRoot
+                val replyNow = reply.fetchSemanticsNode().boundsInRoot
+                assertEquals("$phase gap frame $frame", replyBefore.top - promptBefore.bottom, replyNow.top - promptNow.bottom, 0.5f)
+                assertEquals("$phase prompt frame $frame", promptBefore, promptNow)
+                assertEquals("$phase reply frame $frame", replyBefore, replyNow)
+            }
+        }
+        compose.runOnUiThread { sliding.value = false }
+        checkFrames("full history")
+        compose.runOnUiThread { state.value = cached.copy(canRead = true, canWrite = true) }
+        checkFrames("writable")
+        rewind.assertIsDisplayed()
+        compose.runOnUiThread { state.value = state.value.copy(busy = true) }
+        checkFrames("busy")
+        rewind.assertDoesNotExist()
+        compose.mainClock.autoAdvance = true
+    }
+
+    @Test fun openingChatKeepsThePromptTicksWhenLongToolCommentaryIsFolded() {
+        val sliding = mutableStateOf(true)
+        val state = longThread.copy(
+            messages = longThread.messages.mapIndexed { i, m -> m.copy(ordinal = i) } +
+                ConversationMessage("prompt", "user", "Last prompt", runId = "r", ordinal = 30) +
+                (31..49).map { ConversationMessage("c$it", "assistant", "Step $it", runId = "r", ordinal = it) } +
+                ConversationMessage("final", "assistant", "Final reply", runId = "r", ordinal = 51),
+            activities = listOf(ToolActivity("tool", "Read", status = "completed", runId = "r", ordinal = 50)),
+        )
+        compose.setContent {
+            CompositionLocalProvider(LocalDeferConversationTimeline provides sliding.value) {
+                TrefoilTheme {
+                    Box(Modifier.width(390.dp).height(460.dp)) {
+                        Conversation(state, {}, {}, { _, _, _ -> })
+                    }
+                }
+            }
+        }
+        val prompt = compose.onNodeWithText("Last prompt")
+        val reply = compose.onNodeWithText("Final reply")
+        val promptBefore = prompt.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val replyBefore = reply.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        compose.runOnIdle { sliding.value = false }
+        compose.waitForIdle()
+        assertEquals(promptBefore, prompt.fetchSemanticsNode().boundsInRoot)
+        assertEquals(replyBefore, reply.fetchSemanticsNode().boundsInRoot)
+    }
+
+    @Test fun syncingOnlyChangesTheHeaderAndKeepsTheLatestMessageAnchored() {
+        val syncing = longThread.copy(shellLoaded = true, shellLive = true, canRead = false, canWrite = false)
+        val live = syncing.copy(canRead = true, canWrite = true)
+        val state = mutableStateOf(syncing)
+        val templates = PromptTemplatesUi(templates = listOf(PromptTemplate("sample", "Example", "Test", sendImmediately = true)))
+        compose.setContent {
+            CompositionLocalProvider(LocalPromptTemplates provides templates) {
+                TrefoilTheme {
+                    Box(Modifier.width(390.dp).height(460.dp)) {
+                        Conversation(state.value, {}, {}, { _, _, _ -> })
+                    }
+                }
+            }
+        }
+        val capsule = compose.onNodeWithTag("composer-capsule", useUnmergedTree = true)
+        val latest = compose.onNodeWithText("Fixture message 30")
+        val chip = compose.onNodeWithTag("prompt-template-chip:sample")
+        val status = compose.onNodeWithTag("conversation-header-syncing")
+        val before = listOf(capsule, latest, chip).map { it.assertIsDisplayed().fetchSemanticsNode().boundsInRoot }
+        val header = status.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(header.bottom < before[1].top)
+        chip.assertIsNotEnabled()
+        compose.mainClock.autoAdvance = false
+        for (next in listOf(live, syncing.copy(connection = ConnectionStatus.Reconnecting), syncing, live)) {
+            compose.runOnUiThread { state.value = next }
+            repeat(6) { frame ->
+                compose.mainClock.advanceTimeByFrame()
+                compose.waitForIdle()
+                compose.onNodeWithTag("composer-syncing-notice").assertDoesNotExist()
+                compose.onNodeWithTag("composer-connecting-notice").assertDoesNotExist()
+                assertEquals("frame $frame", before, listOf(capsule, latest, chip).map { it.fetchSemanticsNode().boundsInRoot })
+            }
+            if (next.canWrite) {
+                status.assertDoesNotExist()
+                chip.assertIsEnabled()
+            } else {
+                status.assertIsDisplayed()
+                chip.assertIsNotEnabled()
+            }
+        }
+        compose.mainClock.autoAdvance = true
+    }
+
+    @Test fun keyboardAndRowChangesDoNotPutTheTimelineInTitleLookahead() {
+        val height = mutableStateOf(340)
+        val rising = mutableStateOf(false)
+        val generation = mutableStateOf(0)
+        var normalMeasures = 0
+        var predictiveMeasures = 0
+        val viewport = Modifier.followOpeningKeyboard({ rising.value }, { true })
+        val probe = Modifier.layout { measurable, constraints ->
+            if (isLookingAhead) predictiveMeasures++ else normalMeasures++
+            val child = measurable.measure(constraints)
+            layout(child.width, child.height) { child.placeRelative(0, 0) }
+        }
+        compose.setContent {
+            ThreadTitleHost(singlePane = true) {
+                val list = rememberLazyListState(initialFirstVisibleItemIndex = 79)
+                Box(Modifier.width(300.dp).height(height.value.dp).then(viewport), propagateMinConstraints = true) {
+                    val batch = generation.value
+                    LazyColumn(state = list) {
+                        items(80, key = { if (it < 79) "$batch:$it" else "last" }) {
+                            Box(probe.height(if ((it + batch) % 2 == 0) 44.dp else 72.dp).width(280.dp))
+                        }
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        for (h in listOf(305, 270, 231, 200, 340, 290, 245, 200, 340)) {
+            compose.runOnIdle {
+                rising.value = h in 201..339
+                height.value = h
+                generation.value++
+            }
+        }
+        compose.runOnIdle {
+            assertTrue(normalMeasures > 0)
+            assertEquals("a title transition must never give recycled message rows a second placement pass", 0, predictiveMeasures)
+        }
+    }
+
+    @Test fun keyboardRiseMovesAPinnedViewportWithoutRemeasuringItsContents() {
+        val height = mutableStateOf(420)
+        val rising = mutableStateOf(false)
+        val pinned = mutableStateOf(true)
+        var measures = 0
+        val viewport = Modifier.followOpeningKeyboard({ rising.value }, { pinned.value })
+        val content = Modifier.layout { measurable, constraints ->
+            measures++
+            val child = measurable.measure(constraints)
+            layout(child.width, child.height) { child.placeRelative(0, 0) }
+        }
+        compose.setContent {
+            Box(Modifier.width(300.dp).height(height.value.dp).testTag("viewport").then(viewport), propagateMinConstraints = true) {
+                Box(content) {
+                    Box(Modifier.align(androidx.compose.ui.Alignment.BottomStart).width(40.dp).height(30.dp).testTag("tail"))
+                }
+            }
+        }
+        fun checkBottom() {
+            val bottom = compose.onNodeWithTag("viewport").fetchSemanticsNode().boundsInRoot.bottom
+            assertEquals(bottom, compose.onNodeWithTag("tail").fetchSemanticsNode().boundsInRoot.bottom, 0.5f)
+        }
+        checkBottom()
+        val before = measures
+        for (step in 1..12) {
+            compose.runOnIdle { rising.value = true; height.value = 420 - step * 10 }
+            checkBottom()
+        }
+        assertEquals("only placement changes during IME motion", before, measures)
+        compose.runOnIdle { rising.value = false }
+        checkBottom()
+        assertEquals("measure once at final height", before + 1, measures)
+        compose.runOnIdle { rising.value = true; pinned.value = false; height.value = 260 }
+        checkBottom()
+        assertEquals("readers must get a normal viewport", before + 2, measures)
+    }
 
     @Test fun keyboardOpeningKeepsLatestMessageVisibleWhenFollowingTheBottom() {
         val height = shrinkableConversation()
@@ -439,7 +743,7 @@ class ConversationUiTest {
 
     @Test fun keyboardOpeningKeepsScrolledPositionWhenReadingHistory() {
         val height = shrinkableConversation()
-        compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown(startY = top + 50f, endY = bottom - 50f) }
+        compose.onNodeWithTag("conversation-timeline").performTouchInput { swipeDown(startY = top + 50f, endY = bottom - 50f) }
         compose.waitForIdle()
         assertFalse(atEnd())
         val before = scrollRange().value()
@@ -537,6 +841,11 @@ class ConversationUiTest {
         val sent = submitAndCapture(outcomes, consumed)
         compose.onNodeWithTag("optimistic-user-message").assertExists()
         compose.runOnIdle { outcomes.value = mapOf(sent.submissions.single().first.id to SendOutcome.Accepted) }
+        compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
+        // An acknowledgement can precede the server row. Keep the bubble until that row
+        // arrives or the three-second grace period ends, without touching the new draft.
+        compose.onNodeWithTag("optimistic-user-message").assertExists()
+        compose.mainClock.advanceTimeBy(3_100L)
         compose.onNodeWithTag("optimistic-user-message").assertDoesNotExist()
         compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("")))
         compose.runOnIdle { assertEquals(listOf(sent.submissions.single().first.id), consumed) }
@@ -575,6 +884,11 @@ class ConversationUiTest {
         val sent = submitAndCapture(outcomes)
         compose.onNode(hasSetTextAction()).performTextInput("and more")
         compose.runOnIdle { outcomes.value = mapOf(sent.submissions.single().first.id to SendOutcome.Accepted) }
+        compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("and more")))
+        // An acknowledgement can precede the server row. Keep the bubble until that row
+        // arrives or the three-second grace period ends, without touching the new draft.
+        compose.onNodeWithTag("optimistic-user-message").assertExists()
+        compose.mainClock.advanceTimeBy(3_100L)
         compose.onNodeWithTag("optimistic-user-message").assertDoesNotExist()
         compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("and more")))
     }

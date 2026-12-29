@@ -8,7 +8,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/mcl0z/Temu3Code?include_prereleases&label=Release&color=2e7d32)](https://github.com/mcl0z/Temu3Code/releases)
 ![Android 10+](https://img.shields.io/badge/Android-10%2B-3ddc84?logo=android&logoColor=white)
-![Windows x64](https://img.shields.io/badge/Windows-x64%20Desktop-0078d4?logo=windows&logoColor=white)
+![Windows x64 and ARM64](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078d4?logo=windows&logoColor=white)
 ![Kotlin · Compose](https://img.shields.io/badge/Compose-Multiplatform-7f52ff?logo=kotlin&logoColor=white)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 
@@ -91,6 +91,8 @@ Grab the latest release from the [Releases page](https://github.com/mcl0z/Temu3C
 | **Android (10+)** | `temu3code-*-release.apk` | Package `com.mcl0z.temu3code`; installs alongside upstream Trefoil |
 | **Windows (x64 Portable)** | `Temu3Code-windows-x64-portable.zip` | Extract and run `Temu3Code.exe` with no installer required |
 | **Windows (x64 Installer)** | `Temu3Code-windows-x64.msi` | Standard MSI installer with dedicated upgrade UUID |
+| **Windows (ARM64 Portable)** | `Temu3Code-windows-arm64-portable.zip` | Native Windows on Arm build, no installation required |
+| **Windows (ARM64 Installer)** | `Temu3Code-windows-arm64.msi` | Machine-wide installation for Windows on Arm, requires administrator rights |
 
 ### 2. Connect to Your T3 Code Host
 
@@ -144,7 +146,7 @@ cd android
 
 The repository includes [`.github/workflows/release-dual.yml`](.github/workflows/release-dual.yml):
 
-- Pushing any `v*` tag builds `Temu3Code-windows-x64-portable.zip` and `Temu3Code-windows-x64.msi` on `windows-latest` and publishes them to the matching GitHub Release.
+- Pushing a `v*` tag builds Windows x64 on `windows-latest` and Windows ARM64 on `windows-11-arm`. Each job attaches its ZIP and MSI to the matching GitHub Release.
 - Manual `workflow_dispatch` runs are also available for on-demand Android or Windows builds.
 
 ---

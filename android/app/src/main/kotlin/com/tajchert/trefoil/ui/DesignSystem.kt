@@ -11,6 +11,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -368,7 +372,7 @@ val LocalSharedWorkingSpinnerAngle = compositionLocalOf<State<Float>?> { null }
 @Composable
 internal fun rememberSharedWorkingSpinnerAngle(active: Boolean): State<Float>? =
     if (active && !rememberAnimationsOff()) {
-        rememberInfiniteTransition(label = "sharedSpinner").animateFloat(
+        val phase = rememberInfiniteTransition(label = "sharedSpinner").animateFloat(
             initialValue = 0f,
             targetValue = Md3MorphShapeCount.toFloat(),
             animationSpec = infiniteRepeatable(
@@ -377,6 +381,7 @@ internal fun rememberSharedWorkingSpinnerAngle(active: Boolean): State<Float>? =
             ),
             label = "sharedSpinnerPhase",
         )
+        remember(phase) { SharedSpinnerPhase(phase) }
     } else {
         null
     }
@@ -391,6 +396,32 @@ fun WorkingSpinner(modifier: Modifier = Modifier, size: Dp = 16.dp, color: Color
         color = color,
         animated = animated,
         sharedPhase = sharedPhase,
+    )
+}
+
+/** Desktop sidebar controls already have a shape and focus ring. Use one draw-only state layer
+ * for mouse and keyboard feedback instead of running a ripple and a scale spring on each press. */
+@Composable
+internal fun Modifier.desktopSidebarClickable(
+    enabled: Boolean = true,
+    onClickLabel: String? = null,
+    hoverColor: Color = Tf.colors.s2,
+    interactionSource: MutableInteractionSource = remember { MutableInteractionSource() },
+    onClick: () -> Unit,
+): Modifier {
+    val hovered = if (hoverColor.alpha > 0f) interactionSource.collectIsHoveredAsState() else null
+    val pressed = interactionSource.collectIsPressedAsState()
+    val pressColor = Tf.colors.text.copy(alpha = 0.09f)
+    return drawBehind {
+        if (enabled && hovered?.value == true) drawRect(hoverColor)
+        if (enabled && pressed.value) drawRect(pressColor)
+    }.clickable(
+        enabled = enabled,
+        role = Role.Button,
+        interactionSource = interactionSource,
+        indication = null,
+        onClickLabel = onClickLabel,
+        onClick = onClick,
     )
 }
 

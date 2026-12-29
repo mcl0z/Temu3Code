@@ -125,15 +125,15 @@ class ComposerAutoHideTest {
         }
 
         // Scroll up to collapse, tap the pill once (which focuses input), then collapse again.
-        compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown(startY = centerY, endY = centerY + 180f) }
+        compose.onNodeWithTag("conversation-timeline").performTouchInput { swipeDown(startY = centerY, endY = centerY + 180f) }
         compose.onNodeWithTag("expand-composer-pill").performClick()
         compose.onNode(hasSetTextAction()).assertIsFocused()
 
-        compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown(startY = centerY, endY = centerY + 180f) }
+        compose.onNodeWithTag("conversation-timeline").performTouchInput { swipeDown(startY = centerY, endY = centerY + 180f) }
         compose.onNodeWithTag("expand-composer-pill").assertExists()
 
         // Swipe up (scroll down toward newer messages) to auto-expand: input must stay unfocused (no keyboard popup).
-        compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeUp(startY = centerY, endY = centerY - 180f) }
+        compose.onNodeWithTag("conversation-timeline").performTouchInput { swipeUp(startY = centerY, endY = centerY - 180f) }
         compose.onNodeWithTag("expand-composer-pill").assertDoesNotExist()
         compose.onNode(hasSetTextAction()).assertIsNotFocused()
     }

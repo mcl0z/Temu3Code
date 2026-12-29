@@ -14,6 +14,7 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
@@ -92,6 +93,30 @@ class AgentsSideSheetTest {
         // Title starts 20dp inside the left edge; the stop button ends 52dp (20 padding + 20 chevron + 12 gap) inside the right edge.
         val stop = compose.onNodeWithContentDescription("Stop Explore").getBoundsInRoot().right
         assertEquals(480.dp - 20.dp - 52.dp, stop - compose.onNodeWithText("Agents").getBoundsInRoot().left)
+    }
+
+    @Test @Config(qualifiers = "w1000dp-h400dp") fun shortDialogStopAndTrailingArrowHaveSeparateTapTargets() {
+        val live = SubagentRoster("r", true, true, listOf(
+            Subagent("a", "t", runId = "r", origin = "app_owned", childThreadId = "c", status = "running", title = "Explore"),
+        ), 1, 0)
+        val opened = mutableListOf<String>()
+        val stopped = mutableListOf<String>()
+        compose.setContent {
+            TrefoilTheme {
+                CompositionLocalProvider(LocalCompactHeight provides true) {
+                    ThreadAgentsSheet(live, emptyList(), emptyList(), true, {}, { opened += it }, { stopped += it })
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("Stop Explore").performTouchInput { click() }
+        compose.onNodeWithText("Stop agent?").assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(opened.isEmpty() && stopped.isEmpty()) }
+        compose.onNodeWithTag("agent-row-a").performTouchInput { click(Offset(width - 14.dp.toPx(), 20.dp.toPx())) }
+        compose.runOnIdle {
+            assertEquals(listOf("c"), opened)
+            assertTrue(stopped.isEmpty())
+        }
     }
 
     @Test @Config(qualifiers = "w1000dp-h400dp") fun theShortWindowDialogHasA48DpCloseButtonAtTheHeaderEndThatDismisses() {

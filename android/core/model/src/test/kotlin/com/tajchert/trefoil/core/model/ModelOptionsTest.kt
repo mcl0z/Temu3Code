@@ -10,6 +10,19 @@ class ModelOptionsTest {
     private val fast = ModelOptionDescriptor.Toggle("fastMode", "Fast mode")
     private val model = ModelOption("claude", "opus", "Opus", descriptors = listOf(ModelOptionDescriptor.Select("other", "Other", choices = emptyList()), effort, fast))
 
+    @Test fun migratesOldSpeedOnlyToSupportedTiersAndHonoursExplicitStandard() {
+        val tier = ModelOptionDescriptor.Select("serviceTier", "Service Tier", choices = listOf(
+            ModelOptionChoice("default", "Standard", isDefault = true), ModelOptionChoice("priority", "Fast"),
+        ))
+        val current = ModelOption("codex", "astra", descriptors = listOf(tier))
+        assertEquals("priority", current.resolvedOptionValue(tier, mapOf("fastMode" to true)))
+        assertEquals(mapOf("serviceTier" to "priority"), current.validOptions(mapOf("serviceTier" to "fast")))
+        assertEquals(mapOf("serviceTier" to "default"), current.validOptions(mapOf("serviceTier" to "default", "fastMode" to true)))
+        assertTrue(current.validOptions(mapOf("serviceTier" to "ultrafast")).isEmpty())
+        val basic = current.copy(descriptors = listOf(tier.copy(choices = tier.choices.take(1))))
+        assertTrue(basic.validOptions(mapOf("fastMode" to true)).isEmpty())
+    }
+
     @Test fun helpersFindReasoningAndFastMode() {
         assertEquals(effort, model.reasoning)
         assertEquals(fast, model.fastMode)

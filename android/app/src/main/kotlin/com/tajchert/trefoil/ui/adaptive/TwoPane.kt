@@ -128,6 +128,15 @@ internal fun TfTwoPane(
     )
     val lastNonZeroWidth = remember { object { var value = defaultStartWidth } }
     if (targetShown > 0.dp) lastNonZeroWidth.value = targetShown
+    // Non-state holder locks end pane width across animations to avoid per-frame relayout of the conversation tree.
+    val stableEndWidth = remember {
+        object {
+            var wasAnimating = false
+            var lockedEndPx = 0
+            var lastSettledEndPx = 0
+            var lastTotal = -1
+        }
+    }
     var restoreDragging by remember { mutableStateOf(false) }
     val stillCollapsing = remember(hidden, animationsOff, state.isDragging, animatedShownState) {
         androidx.compose.runtime.derivedStateOf {
@@ -194,12 +203,33 @@ internal fun TfTwoPane(
                 onDraggingChange = { restoreDragging = it },
             )
         }
-    }) { measurables, constraints ->
+    }, modifier = Modifier.clipToBounds()) { measurables, constraints ->
         val total = constraints.maxWidth
         val currentShown = if (animationsOff || state.isDragging) targetShown else animatedShownState.value
+        val isAnimatingWidth = !animationsOff && !state.isDragging && currentShown != targetShown
         val hingePx = if (currentShown > 0.dp) hingeGap.roundToPx().coerceIn(0, total) else 0
         val startPx = currentShown.roundToPx().coerceIn(0, total - hingePx)
-        val endPx = total - startPx - hingePx
+        val rawEndPx = (total - startPx - hingePx).coerceAtLeast(0)
+        val endPx = if (isAnimatingWidth) {
+            val targetHingePx = if (targetShown > 0.dp) hingeGap.roundToPx().coerceIn(0, total) else 0
+            val targetStartPx = targetShown.roundToPx().coerceIn(0, total - targetHingePx)
+            val targetEndPx = (total - targetStartPx - targetHingePx).coerceAtLeast(0)
+            if (!stableEndWidth.wasAnimating || stableEndWidth.lastTotal != total) {
+                val startEndPx = if (stableEndWidth.lastTotal == total) stableEndWidth.lastSettledEndPx else rawEndPx
+                stableEndWidth.lockedEndPx = maxOf(startEndPx, targetEndPx).coerceIn(0, total)
+                stableEndWidth.wasAnimating = true
+                stableEndWidth.lastTotal = total
+            } else if (targetEndPx > stableEndWidth.lockedEndPx) {
+                stableEndWidth.lockedEndPx = targetEndPx.coerceIn(0, total)
+            }
+            stableEndWidth.lockedEndPx
+        } else {
+            stableEndWidth.wasAnimating = false
+            stableEndWidth.lastSettledEndPx = rawEndPx
+            stableEndWidth.lockedEndPx = rawEndPx
+            stableEndWidth.lastTotal = total
+            rawEndPx
+        }
         fun fixed(width: Int) = Constraints(width, width, constraints.minHeight, constraints.maxHeight)
         val startPlaceable = if (startPx > 0) measurables[0].measure(fixed(startPx)) else null
         val endPlaceable = measurables[1].measure(fixed(endPx))

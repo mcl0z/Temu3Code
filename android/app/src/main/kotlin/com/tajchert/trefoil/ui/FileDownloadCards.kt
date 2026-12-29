@@ -58,6 +58,7 @@ data class FileDownloadUi(
     val onInstall: (CompletedDownload) -> Unit = {},
     val imageLoader: InlineImageLoader? = null,
     val htmlLoader: HtmlRenderLoader? = null,
+    val previewHostText: (suspend (String, String, String) -> String?)? = null,
 )
 internal val LocalFileDownloadUi = compositionLocalOf { FileDownloadUi() }
 
@@ -650,9 +651,7 @@ internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardP
         contentColor = c.text,
         border = BorderStroke(1.dp, c.line.copy(alpha = 0.75f)),
     ) {
-        Column(
-            if (animationsOff || !hasCollapsibleHeroes) Modifier else Modifier.animateContentSize(TfMotion.SpatialIntSizeSpring),
-        ) {
+        Column {
             // Compact unified header
             Row(
                 Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
@@ -709,39 +708,43 @@ internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardP
 
             val hairLine = c.line.copy(alpha = 0.48f)
             if (primaryHeroes.isNotEmpty()) {
-                HorizontalDivider(color = hairLine)
-                primaryHeroes.forEachIndexed { index, reference ->
-                    if (index > 0) HorizontalDivider(Modifier.padding(start = 54.dp), color = hairLine)
-                    key(reference.identity) { DownloadFileCard(reference, embedded = true) }
-                }
-                if (hiddenHeroCount > 0) {
+                Column(
+                    if (animationsOff || !hasCollapsibleHeroes) Modifier else Modifier.animateContentSize(TfMotion.SpatialIntSizeSpring),
+                ) {
                     HorizontalDivider(color = hairLine)
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .testTag("file-tray-more-heroes")
-                            .handPointer()
-                            .clickable { heroesExpanded = !heroesExpanded }
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            if (heroesExpanded) {
-                                tr("Show fewer packages", "收起其余安装包")
-                            } else {
-                                tr("Show $hiddenHeroCount more packages", "展开其余 $hiddenHeroCount 个安装包")
-                            },
-                            Modifier.weight(1f),
-                            style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
-                            color = c.accent,
-                        )
-                        Icon(
-                            TfIcons.ChevronRight,
-                            null,
-                            Modifier.size(14.dp).graphicsLayer { rotationZ = heroChevronRotation.value },
-                            tint = c.accent,
-                        )
+                    primaryHeroes.forEachIndexed { index, reference ->
+                        if (index > 0) HorizontalDivider(Modifier.padding(start = 54.dp), color = hairLine)
+                        key(reference.identity) { DownloadFileCard(reference, embedded = true) }
+                    }
+                    if (hiddenHeroCount > 0) {
+                        HorizontalDivider(color = hairLine)
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .testTag("file-tray-more-heroes")
+                                .handPointer()
+                                .clickable { heroesExpanded = !heroesExpanded }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                if (heroesExpanded) {
+                                    tr("Show fewer packages", "收起其余安装包")
+                                } else {
+                                    tr("Show $hiddenHeroCount more packages", "展开其余 $hiddenHeroCount 个安装包")
+                                },
+                                Modifier.weight(1f),
+                                style = TrefoilType.meta.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium),
+                                color = c.accent,
+                            )
+                            Icon(
+                                TfIcons.ChevronRight,
+                                null,
+                                Modifier.size(14.dp).graphicsLayer { rotationZ = heroChevronRotation.value },
+                                tint = c.accent,
+                            )
+                        }
                     }
                 }
             }
@@ -872,9 +875,7 @@ internal fun CompactFileGroupCard(
                 enter = if (animationsOff) EnterTransition.None else expandVertically(TfMotion.SpatialIntSizeSpring) + fadeIn(tween(150)),
                 exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
             ) {
-                Column(
-                    if (animationsOff || files.size <= COMPACT_GROUP_PREVIEW_LIMIT) Modifier else Modifier.animateContentSize(TfMotion.SpatialIntSizeSpring),
-                ) {
+                Column {
                     HorizontalDivider(color = c.line.copy(alpha = 0.48f))
                     val visibleFiles = if (showAll || files.size <= COMPACT_GROUP_PREVIEW_LIMIT) files else files.take(COMPACT_GROUP_PREVIEW_LIMIT)
                     visibleFiles.forEachIndexed { index, reference ->

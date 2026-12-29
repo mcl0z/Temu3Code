@@ -67,6 +67,36 @@ class ThreadProjectionCacheTest {
         assertSame(unrelated, stableRows(old, unrelated) { it.id })
     }
 
+    @Test fun repeatedStreamingUpdatesShareOnlyUnchangedRows() {
+        val base = presentation(1000).messages
+        val first = base.withRowUpdate(999, base.last().copy(text = "start"))
+        var current = first
+        repeat(2_000) { i ->
+            val next = current.withRowUpdate(999, base.last().copy(text = "update $i"))
+            assertTrue(next.sharesRowsExcept(current, 999))
+            var inspected = 0
+            assertSame(next, stableRows(current, next) { inspected++; it.id })
+            assertEquals(2, inspected)
+            current = next
+        }
+        assertEquals("start", first.last().text)
+        assertEquals("update 1999", current.last().text)
+        assertSame(base[500], current[500])
+        assertEquals(current.toList(), current)
+        assertEquals(current, current.toList())
+        assertEquals(current.toList().hashCode(), current.hashCode())
+        val same = current.withRowUpdate(999, current.last().copy())
+        assertSame(current, stableRows(current, same) { it.id })
+        val edited = current.withRowUpdate(102, base[102].copy(text = "changed"))
+        assertFalse(edited.sharesRowsExcept(current, 999))
+        assertNotEquals(current, edited)
+        val later = edited.withRowUpdate(999, base.last())
+        assertFalse(later.sharesRowsExcept(current, 999))
+        assertEquals("changed", later[102].text)
+        assertEquals("text 102", current[102].text)
+        assertSame(base.last(), later.last())
+    }
+
     @Test fun stableRowsHandlesShiftedInsertionAndStreamingTailWithReferenceStability() {
         val m1 = ConversationMessage("1", "user", "prompt")
         val m2 = ConversationMessage("2", "assistant", "first answer")

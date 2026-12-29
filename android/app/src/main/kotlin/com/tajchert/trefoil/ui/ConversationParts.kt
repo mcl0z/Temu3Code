@@ -71,6 +71,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -90,6 +92,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.session.isRewindableUserMessage
+import com.tajchert.trefoil.core.session.sharesRowsExcept
 import com.tajchert.trefoil.ui.diff.LocalChangesEntry
 import com.tajchert.trefoil.ui.diff.OpenInChangesButton
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
@@ -239,6 +243,7 @@ internal class UserMessageDeliveryStatusMemo {
             if (lastCurr.role == "user" || lastPrev.role == "user") return false
             if (lastCurr.runId != lastPrev.runId || lastCurr.ordinal != lastPrev.ordinal) return false
         }
+        if (messages.sharesRowsExcept(prev, size - 1)) return true
         for (i in (size - 2) downTo 0) {
             if (messages[i] !== prev[i]) return false
         }
@@ -456,20 +461,32 @@ internal fun MessageRow(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (user && showMetadata) {
                     val onRewind = LocalMessageRewind.current
-                    val rollbackResolver = LocalConversationExtras.current.resolveRollbackTarget
-                    val canRewind = remember(message, onRewind, rollbackResolver) {
-                        onRewind != null && rollbackResolver?.invoke(message) != null
+                    val extras = LocalConversationExtras.current
+                    val rollbackResolver = extras.resolveRollbackTarget
+                    val rewindSlot = Modifier.size(44.dp)
+                    val candidate = extras.onRollbackCheckpoint != null && rollbackResolver != null &&
+                        !message.runId.isNullOrBlank() && isRewindableUserMessage(message)
+                    // A projection lookup scans history. Never do that work while measuring lazy rows.
+                    // The click handler resolves the current target again before offering rollback.
+                    var available by remember(message, rollbackResolver, onRewind) { mutableStateOf(false) }
+                    if (candidate && onRewind != null && rollbackResolver != null) {
+                        LaunchedEffect(message, rollbackResolver, onRewind) {
+                            available = withContext(Dispatchers.Default) { rollbackResolver(message) != null }
+                        }
                     }
-                    if (canRewind) {
+                    if (available && onRewind != null) {
                         TfIconButton(
                             Icons.Default.History,
                             tr("Rewind and edit", "回滚并编辑"),
-                            { onRewind?.invoke(message) },
-                            Modifier.size(44.dp).testTag("rewind-message-${message.id}"),
+                            { onRewind(message) },
+                            rewindSlot.testTag("rewind-message-${message.id}"),
                             iconSize = 15.dp,
                             tint = c.muted,
                             tooltip = tr("Rewind and edit", "回滚并编辑"),
                         )
+                    } else if (candidate) {
+                        // Restoring write access must not resize the metadata row between prompt and reply.
+                        Spacer(rewindSlot)
                     }
                 }
                 val timestampFormat = LocalTimestampFormat.current
@@ -671,16 +688,13 @@ private fun AssistantMessageActionBar(
             }
             val forkReply = LocalForkReply.current?.takeIf { it.messageId == message.id }
             if (forkReply != null && !message.streaming) {
-                ForkReplyButton(
-                    reply = forkReply,
-                    inFlight = LocalForkUi.current.state.inFlight,
-                )
+                ForkReplyButton(reply = forkReply)
             } else {
                 val forking = LocalAssistantForking.current
                 val forkRunId = message.runId?.trim()?.takeIf { it.isNotEmpty() }
                 if (forking.onForkFromRun != null && forkRunId != null && !message.streaming) {
                     val isThisForking = forking.busyRunId == forkRunId
-                    val anyForking = forking.busyRunId != null
+                    val anyForking = forking.busyRunId != null || LocalForkUi.current.state.busy
                     if (isThisForking) {
                         Box(
                             modifier = Modifier
@@ -1254,7 +1268,7 @@ private fun WorkGroupLiveBranch(
         bottomPadding = 4.dp,
         endOffsetFromBottom = lastLineMidOffset,
         verticalSpacing = 3.dp,
-        animateSize = true,
+        animateSize = false,
     ) {
         lines.forEach { item ->
             key(item.key) {
@@ -1569,35 +1583,66 @@ private fun BranchPreviewTicker(
         }
     }
 
+    val useSolidScrim = !c.hasBackdrop && c.bg.alpha >= 1f
+    val scrimColor = c.bg
+    val scrimTransparent = remember(scrimColor) { scrimColor.copy(alpha = 0f) }
     val contentModifier = modifier
         .padding(start = 2.dp)
         .clipToBounds()
-        .graphicsLayer {
-            compositingStrategy = if (overflowRef[0]) CompositingStrategy.Offscreen else CompositingStrategy.Auto
-        }
-        .drawWithCache {
-            val w = size.width
-            val fadeBrush = if (w > fadeEdgePx) {
-                Brush.horizontalGradient(
-                    colors = listOf(Color.Black, Color.Transparent),
-                    startX = w - fadeEdgePx,
-                    endX = w,
-                )
-            } else {
-                null
-            }
-            onDrawWithContent {
-                drawContent()
-                if (overflowRef[0] && fadeBrush != null) {
-                    drawRect(
-                        brush = fadeBrush,
-                        topLeft = Offset(size.width - fadeEdgePx, 0f),
-                        size = Size(fadeEdgePx, size.height),
-                        blendMode = BlendMode.DstIn,
-                    )
+        .then(
+            if (useSolidScrim) {
+                Modifier.drawWithCache {
+                    val w = size.width
+                    val fadeBrush = if (w > fadeEdgePx) {
+                        Brush.horizontalGradient(
+                            colors = listOf(scrimTransparent, scrimColor),
+                            startX = w - fadeEdgePx,
+                            endX = w,
+                        )
+                    } else {
+                        null
+                    }
+                    onDrawWithContent {
+                        drawContent()
+                        if (overflowRef[0] && fadeBrush != null) {
+                            drawRect(
+                                brush = fadeBrush,
+                                topLeft = Offset(size.width - fadeEdgePx, 0f),
+                                size = Size(fadeEdgePx, size.height),
+                            )
+                        }
+                    }
                 }
-            }
-        }
+            } else {
+                Modifier
+                    .graphicsLayer {
+                        compositingStrategy = if (overflowRef[0]) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+                    }
+                    .drawWithCache {
+                        val w = size.width
+                        val fadeBrush = if (w > fadeEdgePx) {
+                            Brush.horizontalGradient(
+                                colors = listOf(Color.Black, Color.Transparent),
+                                startX = w - fadeEdgePx,
+                                endX = w,
+                            )
+                        } else {
+                            null
+                        }
+                        onDrawWithContent {
+                            drawContent()
+                            if (overflowRef[0] && fadeBrush != null) {
+                                drawRect(
+                                    brush = fadeBrush,
+                                    topLeft = Offset(size.width - fadeEdgePx, 0f),
+                                    size = Size(fadeEdgePx, size.height),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                        }
+                    }
+            },
+        )
 
     val activeCount = items.size
     Layout(

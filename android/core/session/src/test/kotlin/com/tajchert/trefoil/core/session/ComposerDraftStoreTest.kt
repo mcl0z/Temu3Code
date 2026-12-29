@@ -146,6 +146,18 @@ class ComposerDraftStoreTest {
         assertNull("empty store clears the blob", p.stored)
     }
 
+    @Test fun providerSelectionsSurviveTextEditsAndReloadWithoutLosingBooleanTypes() = runTest {
+        val p = FakePersistence()
+        val draft = store(p)
+        val options = mapOf("serviceTier" to "priority", "cyberAccessProgram" to "standard", "preview" to false)
+        draft.update(newA, "", "instance", "astra", modelOptions = options)
+        draft.updateText(newA, "typed")
+        draft.flush()
+        val restored = store(p).also { it.awaitLoaded() }.get(newA)!!
+        assertEquals("typed", restored.text)
+        assertEquals(options, restored.modelOptions)
+    }
+
     @Test fun fastModeRoundTripsAndCountsAsSettings() = runTest {
         val p = FakePersistence(); val s = store(p)
         s.update(newA, "", "claude", "opus", "approval-required", "high", fastMode = false)

@@ -25,9 +25,11 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,11 +50,14 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorProducer
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -61,6 +66,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -83,6 +91,7 @@ import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.ShellPolicy
 import com.tajchert.trefoil.ui.adaptive.SidePanelMode
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
+import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.agentRows
 import com.tajchert.trefoil.ui.markRowsStopping
 import com.tajchert.trefoil.ui.rememberAnimationsOff
@@ -452,14 +461,14 @@ private fun SidePanelTabPill(
         selected -> c.text
         else -> c.muted
     }
-    val textColor = if (animationsOff) {
-        targetTextColor
+    val textColorState = if (animationsOff) {
+        null
     } else {
         animateColorAsState(
             targetValue = targetTextColor,
             animationSpec = tween(150, easing = EmphasizedDecelerate),
             label = "sidePanelTabTextColor",
-        ).value
+        )
     }
     Box(
         modifier
@@ -471,7 +480,12 @@ private fun SidePanelTabPill(
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.clip(SidePanelTabPillShape).padding(horizontal = 12.dp, vertical = 6.dp)) {
-            Text(label, style = TrefoilType.meta.copy(color = textColor), maxLines = 1)
+            BasicText(
+                text = label,
+                style = TrefoilType.meta,
+                maxLines = 1,
+                color = ColorProducer { textColorState?.value ?: targetTextColor },
+            )
         }
     }
 }
@@ -496,14 +510,14 @@ internal fun SidePanelToggle(open: Boolean, onClick: () -> Unit, focus: FocusReq
     }
     val defaultTint = LocalContentColor.current
     val targetTint = if (open) c.accent else defaultTint
-    val iconTint = if (animationsOff) {
-        if (open) c.accent else Color.Unspecified
+    val iconTintState = if (animationsOff) {
+        null
     } else {
         animateColorAsState(
             targetValue = targetTint,
             animationSpec = tween(160, easing = EmphasizedDecelerate),
             label = "sidePanelToggleTint",
-        ).value
+        )
     }
     val active = Modifier.drawBehind {
         val tc = tileColorState?.value ?: targetTile
@@ -513,15 +527,27 @@ internal fun SidePanelToggle(open: Boolean, onClick: () -> Unit, focus: FocusReq
         }
     }
     val toggleLabel = if (open) tr("Close side panel", "关闭侧边栏") else tr("Open side panel", "打开侧边栏")
-    TfIconButton(
-        TfIcons.PanelRight,
-        toggleLabel,
-        onClick,
-        Modifier.size(48.dp).tactileSpringPress(pressedScale = 0.93f).focusRequester(focus).then(active),
-        tint = iconTint,
-        iconSize = 22.dp,
-        tooltip = tooltipWithShortcut(toggleLabel, ShortcutId.ToggleSidePanel),
-    )
+    val iconPainter = rememberVectorPainter(TfIcons.PanelRight)
+    TfTooltip(tooltipWithShortcut(toggleLabel, ShortcutId.ToggleSidePanel)) {
+        IconButton(
+            onClick = onClick,
+            modifier = Modifier.size(48.dp).tactileSpringPress(pressedScale = 0.93f).focusRequester(focus).then(active).handPointer(),
+        ) {
+            Box(
+                Modifier
+                    .size(22.dp)
+                    .semantics {
+                        contentDescription = toggleLabel
+                        role = Role.Image
+                    }
+                    .drawBehind {
+                        with(iconPainter) {
+                            draw(size = size, colorFilter = ColorFilter.tint(iconTintState?.value ?: targetTint))
+                        }
+                    },
+            )
+        }
+    }
 }
 
 /**

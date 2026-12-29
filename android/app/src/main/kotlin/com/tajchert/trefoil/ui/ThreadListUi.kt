@@ -3,6 +3,7 @@
  */
 package com.tajchert.trefoil.ui
 
+import com.tajchert.trefoil.ui.settings.LocalClientAppearance
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -23,6 +24,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -47,6 +50,7 @@ import com.tajchert.trefoil.ui.shell.RegisterShortcut
 import com.tajchert.trefoil.ui.shell.ShortcutId
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.ThreadListChrome
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.core.session.ComposerDraft
@@ -104,7 +108,7 @@ internal fun threadConnectionIndicator(thread: ThreadSummary, connection: Connec
 internal fun threadIndicator(thread: ThreadSummary, connection: ConnectionStatus = ConnectionStatus.Connected): ThreadIndicator {
     val own = thread.pendingRequestKind?.lowercase(Locale.ROOT)
     val child = thread.pendingChildRequestKind?.lowercase(Locale.ROOT)
-    val status = (if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status).lowercase(Locale.ROOT)
+    val status = threadIndicatorStatus(thread)
     val offline = threadConnectionIndicator(thread, connection)
     return when {
         own == "user_input" -> ThreadIndicator(l10n("Needs input", "需要输入"), "input")
@@ -142,7 +146,13 @@ internal fun relativeThreadTime(value: String?, now: Long = System.currentTimeMi
  * [environmentId] once its continuation is listed too (T3 `movedThreadCopyKeys`).
  */
 internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String? = null): List<ThreadSummary> {
-    val active = threads.filter { !it.archived && it.archivedAt == null && it.deletedAt == null }.distinctBy { it.id }
+    val hasChildRequests = threads.any {
+        it.parentThreadId != null && (it.sideChat || it.relationshipToParent == "subagent") &&
+            (it.pendingRequestKind != null || it.backgroundWorkNeedsUserAction)
+    }
+    val active = if (hasChildRequests) {
+        threads.filter { !it.archived && it.archivedAt == null && it.deletedAt == null }.distinctBy { it.id }
+    } else emptyList()
     val byId = active.associateBy { it.id }
     val requests = mutableMapOf<String, String>()
     fun flag(id: String, kind: String) { if (requests[id] != "approval") requests[id] = kind }
@@ -176,13 +186,13 @@ internal fun threadListRows(threads: List<ThreadSummary>, environmentId: String?
         }
     }
     val movedCopies = movedThreadCopyIds(threads, environmentId)
-    return threads
-        .filter { it.deletedAt == null && it.relationshipToParent != "subagent" && !it.sideChat && !it.workflowStep && it.id !in movedCopies }
-        .distinctBy { it.id }
-        .map {
-            val request = requests[it.id] ?: it.pendingChildRequestKind
-            if (request == it.pendingChildRequestKind) it else it.copy(pendingChildRequestKind = request)
-        }
+    val seenIds = HashSet<String>(threads.size)
+    return threads.mapNotNull {
+        if (it.deletedAt != null || it.relationshipToParent == "subagent" || it.sideChat ||
+            it.workflowStep || it.id in movedCopies || !seenIds.add(it.id)) return@mapNotNull null
+        val request = requests[it.id] ?: it.pendingChildRequestKind
+        if (request == it.pendingChildRequestKind) it else it.copy(pendingChildRequestKind = request)
+    }
 }
 
 internal fun parsedTimestamp(value: String?): Long? = runCatching { Instant.parse(value).toEpochMilli() }.getOrNull()
@@ -365,7 +375,15 @@ internal enum class ThreadFilter { All, NeedsYou, Working }
 /** A presentation group of the list. [folded] groups render as a single expandable row (Settled, Archived). */
 internal data class ThreadSection(val title: String, val threads: List<ThreadSummary>, val folded: Boolean = false)
 
-internal fun threadNeedsYou(thread: ThreadSummary): Boolean = threadIndicator(thread).kind in NeedsYouIndicatorKinds
+private fun threadIndicatorStatus(thread: ThreadSummary): String =
+    (if (thread.completionHeldBackgroundWork && thread.status != "failed") "idle" else thread.activityRunStatus ?: thread.status).lowercase(Locale.ROOT)
+
+// Also used on worker threads. Avoid creating localized indicator labels just to test membership.
+internal fun threadNeedsYou(thread: ThreadSummary): Boolean {
+    if (thread.pendingRequestKind != null || thread.pendingChildRequestKind != null || thread.backgroundWorkNeedsUserAction) return true
+    val status = threadIndicatorStatus(thread)
+    return status.contains("approval") || status in AwaitingInputStatuses
+}
 
 private fun normalizeThreadSectionGroups(rows: List<ThreadSummary>): List<ThreadSummary> {
     if (rows.size <= 2) return rows
@@ -1407,9 +1425,11 @@ internal fun ThreadList(
     val clearRecentSearches: () -> Unit = recentSearches?.onClear ?: fallbackRecents::clear
     // Ctrl+K / Ctrl+F: the Search button's state change, then the query field takes focus (an open field is just focused, not closed).
     val searchFocus = remember { FocusRequester() }
-    val isDesktopOrWideChrome = chrome != ThreadListChrome()
+    // A rail or drawer also occurs on Android. Only a desktop window hosts the persistent search field.
+    val isTabletChrome = chrome != ThreadListChrome()
+    val desktopSidebar = isTabletChrome && LocalDesktopWindowChrome.current != null
     RegisterShortcut(ShortcutId.SearchThreads) {
-        if (searching || query.isNotEmpty() || isDesktopOrWideChrome) runCatching { searchFocus.requestFocus() } else searching = true
+        if (searching || query.isNotEmpty() || desktopSidebar) runCatching { searchFocus.requestFocus() } else searching = true
     }
     var projectId by rememberSaveable(envId) { mutableStateOf<String?>(null) }
     var filter by rememberSaveable(envId) { mutableStateOf(ThreadFilter.All) }
@@ -1722,10 +1742,10 @@ internal fun ThreadList(
         val reconciled = bulkSelection.reconcile(selectableIdSet, canBulkSelect)
         if (reconciled != bulkSelection) bulkSelection = reconciled
     }
-    val listInteractable = isDesktopOrWideChrome || selectedId == null
+    val listInteractable = isTabletChrome || selectedId == null
     PlatformBackHandler(enabled = listInteractable && bulkSelection.active) { bulkSelection = bulkSelection.exit() }
     PlatformBackHandler(
-        enabled = listInteractable && !bulkSelection.active && !isDesktopOrWideChrome && (searching || query.isNotEmpty()),
+        enabled = listInteractable && !bulkSelection.active && !desktopSidebar && (searching || query.isNotEmpty()),
     ) {
         query = ""
         searching = false
@@ -2032,7 +2052,7 @@ internal fun ThreadList(
             nowMillis = now,
         ) {
             var maxDeadline = 0L
-            fun inspect(thread: ThreadSummary, connection: ConnectionStatus) {
+            fun inspect(environmentId: String?, thread: ThreadSummary, connection: ConnectionStatus) {
                 val kind = threadIndicator(thread, connection).kind
                 if (kind != "working" && kind != "waiting") return
                 val anchor = if (kind == "working") {
@@ -2047,7 +2067,10 @@ internal fun ThreadList(
                     derivedCache.parseEpoch(thread.latestRunCompletedAt)
                 }
                 if (anchor != null) {
-                    val deadline = anchor + 60_000L
+                    val start = liveWorkStarts.localStart(
+                        environmentId, thread.id, if (kind == "working") thread.activeRunId else null, anchor, now,
+                    )
+                    val deadline = start + 60_000L
                     if (deadline > now && deadline > maxDeadline) {
                         maxDeadline = deadline
                     }
@@ -2058,12 +2081,12 @@ internal fun ThreadList(
                     if (!forceExpanded && sec.title !in expanded) continue
                     for (entry in sec.entries) {
                         val conn = if (entry.isCurrentMachine) slice.connection else ConnectionStatus.Connected
-                        inspect(entry.thread, conn)
+                        inspect(entry.environmentId, entry.thread, conn)
                     }
                 }
             } else {
                 for (thread in visibleThreads) {
-                    inspect(thread, slice.connection)
+                    inspect(slice.environment?.id, thread, slice.connection)
                 }
             }
             maxDeadline
@@ -2398,10 +2421,10 @@ internal fun ThreadList(
     }
     // A rail beside the list already has the New action, so the list shows neither a FAB nor a button.
     val railBeside = chrome.railPresent
-    val isTabletChrome = chrome != ThreadListChrome()
     val singleSyncing = multiModel == null && threadListSyncing(slice, isRefreshing)
     val singleSyncShortLabel = if (singleSyncing) threadListSyncShortLabel(slice) else null
     CompositionLocalProvider(
+        LocalThreadRowStyles provides rememberThreadRowStyles(),
         LocalSharedWorkingSpinnerAngle provides sharedSpinnerAngle,
         LocalSharedSecondClock provides sharedSecondClock,
     ) {
@@ -2438,7 +2461,7 @@ internal fun ThreadList(
                         onRemoveFromGroup = { dispatchWrites(leaveThreadGroupWrites(envId.orEmpty(), selectedThreads)) },
                     )
                 }
-            } else if (isTabletChrome) {
+            } else if (desktopSidebar) {
                 DesktopThreadListChrome(
                     slice = slice,
                     shell = shell,
@@ -2487,7 +2510,7 @@ internal fun ThreadList(
             }
         }
         banner()
-        if (!isTabletChrome) {
+        if (!desktopSidebar) {
             AnimatedVisibility(
                 visible = searching || query.isNotEmpty(),
                 enter = if (animationsOff) EnterTransition.None
@@ -2509,22 +2532,7 @@ internal fun ThreadList(
                     }
                 }
             }
-            if (bulkSelection.active) {
-                ThreadSelectionActions(
-                    selection = bulk,
-                    writable = writable,
-                    configured = writable && slice.threadActionsConfigured,
-                    onSettle = {
-                        val currentEnvId = envId.orEmpty()
-                        if (bulk.unsettles) dispatchWrites(threadActionWrites(currentEnvId, bulk.unsettle, ThreadAction.Unsettle))
-                        else dispatchWrites(threadActionWrites(currentEnvId, bulk.settle, ThreadAction.Settle))
-                    },
-                    onSnooze = {
-                        if (bulk.wakes) dispatchWrites(threadActionWrites(envId.orEmpty(), bulk.wake, ThreadAction.Wake))
-                        else bulkSnoozing = true
-                    },
-                )
-            } else {
+            if (!bulkSelection.active) {
                 ThreadFilterChips(
                     filter = filter,
                     counts = displayCounts,
@@ -2532,13 +2540,16 @@ internal fun ThreadList(
                     project = projects[projectId],
                     onFilter = { filter = it },
                     onProject = { projectId = it },
-                    tabletChrome = false,
+                    tabletChrome = isTabletChrome,
+                    groupByProjectFolder = groupByProjectFolder,
+                    onToggleGroupByProjectFolder = if (isTabletChrome) ({ groupByProjectFolder = !groupByProjectFolder }) else null,
                     scopedProjects = multiModel?.projects,
                     selectedScopedProjectKey = scopedProjectKey,
                     onScopedProject = if (multiModel != null) ({ scopedProjectKey = it }) else null,
                 )
             }
-        } else if (bulkSelection.active) {
+        }
+        if (bulkSelection.active) {
             ThreadSelectionActions(
                 selection = bulk,
                 writable = writable,
@@ -2556,7 +2567,7 @@ internal fun ThreadList(
         }
         if (multiModel != null) {
             val currentMachineShortLabel = threadListSyncShortLabel(slice)
-            if (!isTabletChrome) {
+            if (!desktopSidebar) {
                 MultiMachineScopeStrip(
                     machines = multiModel.scopedMachines,
                     onRefreshMachine = inboxUi.onRefreshMachine,
@@ -2566,7 +2577,7 @@ internal fun ThreadList(
                         inboxUi.onSetScopedMachines(onlyCurrent)
                         scopedProjectKey = null
                     },
-                    tabletChrome = false,
+                    tabletChrome = isTabletChrome,
                     currentSyncShortLabel = currentMachineShortLabel,
                 )
             } else {
@@ -2639,7 +2650,12 @@ internal fun ThreadList(
             val toggleProjectKey: (String) -> Unit = { key ->
                 collapsedProjectKeys = if (key in collapsedProjectKeys) collapsedProjectKeys - key else collapsedProjectKeys + key
             }
-            LazyColumn(Modifier.fillMaxSize()) {
+            // Prefetch a few compact rows using spare frame time. Keep recently passed rows for reversals.
+            @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+            val homeList = rememberLazyListState(cacheWindow = remember {
+                LazyLayoutCacheWindow(aheadFraction = 0.5f, behindFraction = 0.25f)
+            })
+            LazyColumn(Modifier.fillMaxSize(), state = homeList) {
                 if (searching && query.isBlank() && activeRecentQueries.isNotEmpty() && !bulkSelection.active) {
                     item(key = "recent-searches", contentType = "recents") {
                         RecentSearchList(
@@ -3316,7 +3332,7 @@ internal fun ThreadList(
             initialName = groupToEdit.groupName,
             memberCount = groupToEdit.memberCount,
             initialIcon = groupToEdit.icon,
-            tintEnabled = slice.sidebarThreadGroupTint,
+            tintEnabled = LocalClientAppearance.current.sidebarThreadGroupTint ?: slice.sidebarThreadGroupTint,
             onDismiss = { editingGroup = null },
             onSave = { groupId, name, icon -> onUpdateGroup(groupId, name, icon) },
         )

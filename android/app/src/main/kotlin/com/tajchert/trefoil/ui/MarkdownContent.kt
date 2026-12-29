@@ -851,11 +851,11 @@ private fun attachInlineLinks(
                 end = link.end,
             )
         } else {
-            val file = files?.resolve?.invoke(link.url)
+            val file = files?.actionFor?.invoke(link.url)
             // A file link opens in the app; it never reaches [onLink], which hands links to the platform.
             if (file != null) {
                 builder.addLink(
-                    LinkAnnotation.Clickable(file, linkStyle) { files.open(file) },
+                    LinkAnnotation.Clickable(link.url, linkStyle) { file() },
                     start = link.start,
                     end = link.end,
                 )
@@ -954,10 +954,10 @@ private fun AnnotatedString.Builder.appendInline(
                         )
                     }
                 } else {
-                    val file = files?.resolve?.invoke(url)
+                    val file = files?.actionFor?.invoke(url)
                     // A file link opens in the app; it never reaches [onLink], which hands links to the platform.
                     if (file != null) {
-                        appendLink(file, c, { files.open(file) }) { inner(label) }
+                        appendLink(url, c, { file() }) { inner(label) }
                     } else if (url.startsWith("/") || url.startsWith("file://", true) || (label.contains('.') && fileExtensionPattern.matches(label.trim()))) {
                         appendCodeToken(label)
                     } else {
@@ -1192,7 +1192,7 @@ private fun Modifier.drawInlineCodePills(
  *   with monotonic catch-up completion when a block/list item stops being the active tail.
  */
 @Composable
-private fun InlineMarkdownText(
+internal fun InlineMarkdownText(
     text: AnnotatedString,
     modifier: Modifier = Modifier,
     style: androidx.compose.ui.text.TextStyle,
@@ -1202,6 +1202,7 @@ private fun InlineMarkdownText(
     tailFadeActive: Boolean = false,
     revealFromStart: Boolean = false,
     reducedMotion: Boolean = false,
+    softWrap: Boolean = true,
 ) {
     val c = Tf.colors
     val pills = remember(text) { extractInlineCodePills(text) }
@@ -1252,6 +1253,7 @@ private fun InlineMarkdownText(
             ),
         style = style,
         color = color,
+        softWrap = softWrap,
         onTextLayout = { layoutHolder.result = it },
     )
 }

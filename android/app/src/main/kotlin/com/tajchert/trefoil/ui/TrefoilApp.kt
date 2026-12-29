@@ -1,8 +1,9 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.rememberTransition
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -148,6 +149,7 @@ import com.tajchert.trefoil.ui.shell.transientList
 import com.tajchert.trefoil.ui.shell.ShellBack
 import com.tajchert.trefoil.ui.shell.ShellDestination
 import com.tajchert.trefoil.ui.shell.ShellDrawerSheet
+import com.tajchert.trefoil.ui.shell.ShellDrawerWidth
 import com.tajchert.trefoil.ui.shell.ShellNavModel
 import com.tajchert.trefoil.ui.shell.ShellNavigationRail
 import com.tajchert.trefoil.ui.shell.ShellPanes
@@ -495,6 +497,17 @@ data class ShellStart(
 /** How long a notification tap's selected thread may take to reach this composition before it is shown. */
 private const val OPENED_THREAD_WAIT_MS = 2_000L
 
+/** Both callbacks start the open. A null result from the fast callback only means the first frame has no cache. */
+internal fun dispatchThreadSelection(
+    id: String,
+    onSelectThread: (String) -> Unit,
+    onSelectThreadFast: ((String) -> ClientState?)?,
+): ClientState? {
+    if (onSelectThreadFast != null) return onSelectThreadFast(id)
+    onSelectThread(id)
+    return null
+}
+
 @Composable
 fun TrefoilApp(
     state: ClientState, savedEnvironments: List<SavedEnvironment>,
@@ -759,7 +772,7 @@ fun TrefoilApp(
         // The shell's view of the state (no transcript): the thread list and the connection banners take it, so a streaming reply
         // in the open thread does not recompose them; see threadListView.
         val shellStateMemo = remember { ThreadListViewMemo() }
-        val shellState = remember(state) { shellStateMemo.get(state) }
+        val shellState = shellStateMemo.get(state)
         val threadListDerivedCache = remember(environmentId) { ThreadListDerivedCache() }
         val choosingEnvironment = destination == ShellDestination.Machines
         val showInbox = destination == ShellDestination.Inbox
@@ -856,9 +869,6 @@ fun TrefoilApp(
         LaunchedEffect(state.environment?.id, screenViewer.target) { if (screenViewer.target == null) screenFullscreen = false }
         val showThreadState = rememberSaveable { mutableStateOf(start.showThread) }
         var showThread by showThreadState
-        LaunchedEffect(state.selectedThreadId, draft) {
-            if (state.selectedThreadId == null && draft == null) showThread = false
-        }
         var submittedSsh by remember { mutableStateOf(false) }
         var submittedPair by remember { mutableStateOf(false) }
         // The current machine's sign-in was rejected: its banner opens the pair dialog (a new link replaces the token).
@@ -892,6 +902,10 @@ fun TrefoilApp(
         val instantOpenStateHolder = remember(state.environment?.id) { mutableStateOf<ClientState?>(null) }
         var instantOpenState by instantOpenStateHolder
         LaunchedEffect(state.selectedThreadId, draft, openingThreadId, instantOpenState) {
+            // A missing selection during an outstanding open is a refresh gap, not a pop.
+            if (state.selectedThreadId == null && draft == null && openingThreadId == null && instantOpenState == null) {
+                showThread = false
+            }
             if (openingThreadId != null && (state.selectedThreadId == openingThreadId || draft != null)) {
                 openingThreadId = null
             }
@@ -902,10 +916,7 @@ fun TrefoilApp(
         val select: (String) -> Unit = { id ->
             if (pushedChildPair?.second != id) pushedChildPair = null
             cancelDraft()
-            val fast = onSelectThreadFast?.invoke(id) ?: run {
-                onSelectThread(id)
-                null
-            }
+            val fast = dispatchThreadSelection(id, onSelectThread, onSelectThreadFast)
             instantOpenState = fast
             openingThreadId = if (fast == null && state.selectedThreadId != id) id else null
             showThread = true
@@ -1115,7 +1126,12 @@ fun TrefoilApp(
         // Fresh is the live shell (shared with the notification driver), not canRead, which also waits for the open conversation's detail.
         val shellFresh = shellFresh(state)
         LaunchedEffect(state.threads, state.environment?.id, state.connection, shellFresh, openThreadId) {
-            val step = attentionStep(attentionTrack, state.environment?.id, state.connection == ConnectionStatus.Connected, shellFresh, state.threads, openThreadId)
+            // A snooze may expire between navigation events even if the thread list stayed identical.
+            val step = attentionStep(
+                attentionTrack, state.environment?.id, state.connection == ConnectionStatus.Connected,
+                shellFresh, state.threads, openThreadId,
+                waiting = needsYouThreads.takeUnless { state.threads.any { it.snoozedUntil != null } },
+            )
             attentionTrack = step.track
             attentionMessage(step.announce)?.let { attention.trySend(it) }
         }
@@ -1125,7 +1141,7 @@ fun TrefoilApp(
         }
         // A tap on an agent notification: the view model switched machines and selected the thread (checked against the machine it
         // names); this only brings that thread on screen, once. A request of another machine or thread than the current one is just consumed.
-        val latestState by rememberUpdatedState(state)
+        val latestState by rememberLatestClientState(state)
         OpenedThreadEffect(
             openedThread = openedThread,
             latestState = { latestState },
@@ -1247,18 +1263,25 @@ fun TrefoilApp(
                 }
             }
         }
+        // Keep navigation callbacks stable across streaming ClientState updates.
+        // A click still uses the current destination, thread and selection handlers.
+        val latestApplyHistory = rememberUpdatedState(applyDesktopHistoryEntry)
         val desktopCanGoBack = desktopNavHistoryIndex > 0
         val desktopCanGoForward = desktopNavHistoryIndex in 0 until (desktopNavHistory.size - 1)
-        val desktopGoBack: () -> Unit = {
-            if (desktopNavHistoryIndex > 0) {
-                desktopNavHistoryIndex -= 1
-                applyDesktopHistoryEntry(desktopNavHistory[desktopNavHistoryIndex])
+        val desktopGoBack: () -> Unit = remember(environmentId) {
+            {
+                if (desktopNavHistoryIndex > 0) {
+                    desktopNavHistoryIndex -= 1
+                    latestApplyHistory.value(desktopNavHistory[desktopNavHistoryIndex])
+                }
             }
         }
-        val desktopGoForward: () -> Unit = {
-            if (desktopNavHistoryIndex in 0 until (desktopNavHistory.size - 1)) {
-                desktopNavHistoryIndex += 1
-                applyDesktopHistoryEntry(desktopNavHistory[desktopNavHistoryIndex])
+        val desktopGoForward: () -> Unit = remember(environmentId) {
+            {
+                if (desktopNavHistoryIndex in 0 until (desktopNavHistory.size - 1)) {
+                    desktopNavHistoryIndex += 1
+                    latestApplyHistory.value(desktopNavHistory[desktopNavHistoryIndex])
+                }
             }
         }
         val enrichedDesktopChrome = remember(
@@ -1486,6 +1509,7 @@ fun TrefoilApp(
             seedPrompt = seedPromptState,
         )
         CompositionLocalProvider(
+            LocalPickerRuntimeLimits provides effectiveSettingsActions.onRuntimeModeLimits,
             LocalSnackbarBounds provides snackbarBounds,
             LocalShortcutRegistry provides shortcutHost.registry,
             LocalConversationCommandTriggers provides conversationTriggers,
@@ -1877,6 +1901,9 @@ private fun BoxScope.TrefoilWindowShell(
         showSettings = destination == ShellDestination.Settings,
         showInbox = showInbox,
     )
+    val openingConversationId = if (draft == null) {
+        openingThreadId ?: instantOpenState?.selectedThreadId ?: state.selectedThreadId
+    } else null
     val shellRoute = resolveShellRoute(
         issuesTwoPane = issuesTwoPane,
         secondaryRoute = secondaryRoute,
@@ -1884,7 +1911,7 @@ private fun BoxScope.TrefoilWindowShell(
         fullscreenViewer = fullscreenViewer,
         changesRoute = presentation.changesRoute && panelTab == SidePanelTab.Changes,
         twoPane = twoPane,
-        showConversation = showThread && (state.selectedThreadId != null || draft != null),
+        showConversation = showThread && (openingConversationId != null || draft != null),
     )
     val back = shellBack(destination, connected, browserHosted, twoPane, showThread, backParent != null, panelDocked = docked, besideRail = besideRail, inspectorOpen = inspectorShown,
         issueDetailOpen = showIssues && issueOpen && !issuesTwoPane, listHidden = listHidden)
@@ -2305,7 +2332,7 @@ private fun BoxScope.TrefoilWindowShell(
     } else {
         listBanner.also { frozenListBannerRef[0] = it }
     }
-    val listSelectedId = if (twoPane && draft == null) state.selectedThreadId else null
+    val listSelectedId = if (twoPane) openingConversationId else null
     val list: @Composable (Modifier) -> Unit = { modifier ->
         val listModifier = modifier.statusBarsPadding().then(if (twoPane) Modifier.paneGroup(tr("Thread list", "对话列表"), PaneOrder.List).then(trackFocus(PaneFocus.List)) else Modifier)
         val listBody: @Composable (Modifier) -> Unit = { bodyMod ->
@@ -2578,8 +2605,10 @@ private fun BoxScope.TrefoilWindowShell(
         TrefoilShellRouteHost(
             modifier = modifier,
             shellContentState = shellContentState,
+            singlePane = !twoPane,
             split = split,
             shellRoute = shellRoute,
+            conversationKey = ConversationRouteKey(environmentId, openingConversationId, draft?.let(::draftComposerKey)),
             besideRail = besideRail,
             animationsOff = animationsOff,
             renderRoute = renderRoute,
@@ -2596,7 +2625,16 @@ private fun BoxScope.TrefoilWindowShell(
             )
         if (showDesktopTopStrip && enrichedDesktopChrome != null) {
             val stripTitle = when {
-                secondaryHosted -> detailPaneTitle(destination, null)
+                secondaryHosted -> when (destination) {
+                    ShellDestination.Threads -> tr("Threads", "会话")
+                    ShellDestination.Inbox -> tr("Inbox", "收件箱")
+                    ShellDestination.Screens -> tr("Screens", "屏幕")
+                    ShellDestination.Servers -> tr("Servers", "服务")
+                    ShellDestination.Usage -> tr("Usage", "用量")
+                    ShellDestination.Machines -> tr("Machines", "机器")
+                    ShellDestination.Issues -> tr("Issues", "议题")
+                    ShellDestination.Settings -> tr("Settings", "设置")
+                }
                 !connected -> "Temu3Code"
                 else -> state.environment?.name ?: "Temu3Code"
             }
@@ -2625,7 +2663,12 @@ private fun BoxScope.TrefoilWindowShell(
                 NavChrome.Drawer -> ModalNavigationDrawer(drawerContent = { ShellDrawerSheet(navModel, drawerState) { uiScope.launch { drawerState.close() } } },
                     drawerState = drawerState, scrimColor = c.scrim) {
                     // A split window keeps the hinge at its window position: no start inset may shift the panes.
-                    content(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(if (split) WindowInsetsSides.End else WindowInsetsSides.Horizontal)))
+                    val widthPx = with(LocalDensity.current) { ShellDrawerWidth.toPx() }
+                    val depth = if (split || animationsOff) Modifier else Modifier.recedingPage {
+                        val offset = drawerState.currentOffset
+                        if (offset.isFinite()) 1f + offset / widthPx else if (drawerState.isOpen) 1f else 0f
+                    }
+                    content(Modifier.fillMaxSize().then(depth).windowInsetsPadding(WindowInsets.displayCutout.only(if (split) WindowInsetsSides.End else WindowInsetsSides.Horizontal)))
                 }
                 NavChrome.Header -> content(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout.only(if (split) WindowInsetsSides.End else WindowInsetsSides.Horizontal)))
             }
@@ -2937,7 +2980,7 @@ private fun BindShellShortcuts(
     val latestOnOpenSettings = rememberUpdatedState(onOpenSettings)
     val latestAppearance = rememberUpdatedState(appearance)
     val latestOnUpdateAppearance = rememberUpdatedState(onUpdateAppearance)
-    val latestState = rememberUpdatedState(state)
+    val latestState = rememberLatestClientState(state)
     val latestOpenAttention = rememberUpdatedState(openAttention)
 
     val stableShortcuts = remember(shortcutHost, conversationTriggers) {
@@ -3604,7 +3647,7 @@ private fun ConversationMoreMenuItems(
         }
         val onForkThread = extras.onForkThread
         val hasForkableHistory = menuThread.latestUserMessageAt != null || menuThread.latestRunId != null || state.messages.any { it.role == "user" || it.role == "assistant" }
-        if (onForkThread != null && writable && state.canWrite && hasForkableHistory) {
+        if (onForkThread != null && !menuThread.isProviderNativeSubagentThread() && writable && state.canWrite && hasForkableHistory) {
             DropdownMenuItem(
                 text = { Text(if (menuDialogs.forking) tr("Forking…", "正在分叉…") else tr("Fork conversation", "分叉当前对话")) },
                 leadingIcon = { Icon(TfIcons.Fork, null, Modifier.size(18.dp), tint = c.muted) },
@@ -3940,25 +3983,34 @@ private fun TrefoilDetailPane(
                     LocalFileLinks provides fileLinks,
                     LocalKnownConversationWidthDp provides knownConversationWidthDp,
                 ) {
-                    AnimatedContent(
-                        targetState = routeKey,
+                    val threadPages = updateTransition(routeKey, label = "conversationThreadTransition")
+                    val source = threadPages.segment.initialState
+                    val destination = threadPages.segment.targetState
+                    // Keep the direction stable if the roster refreshes midway through a push or pop.
+                    val threadMotion = remember(source, destination, animationsOff) {
+                        if (animationsOff) TransitionMotion.None else threadTransitionMotion(
+                            from = source,
+                            to = destination,
+                            parentOf = { tid ->
+                                currentThreads.firstOrNull { it.id == tid }
+                                    ?.takeIf { it.relationshipToParent == "subagent" || it.sideChat }
+                                    ?.parentThreadId
+                            },
+                            pushedChild = pushedChildPair,
+                        )
+                    }
+                    threadPages.AnimatedContent(
                         modifier = Modifier.fillMaxSize(),
-                        transitionSpec = {
-                            val motion = threadTransitionMotion(
-                                from = initialState,
-                                to = targetState,
-                                parentOf = { tid ->
-                                    currentThreads.firstOrNull { it.id == tid }
-                                        ?.takeIf { it.relationshipToParent == "subagent" || it.sideChat }
-                                        ?.parentThreadId
-                                },
-                                pushedChild = pushedChildPair,
-                            )
-                            threadTransitionTransform(motion, animationsOff, sharedBackdrop = c.hasBackdrop)
-                        },
-                        label = "conversationThreadTransition",
+                        transitionSpec = { threadTransitionTransform(threadMotion, animationsOff) },
                     ) { target ->
                         val isCurrent = target == routeKey
+                        val sliding = threadMotion == TransitionMotion.Push || threadMotion == TransitionMotion.Pop
+                        val front = if (threadMotion == TransitionMotion.Push) destination else source
+                        val threadSurface = if (sliding) {
+                            threadPageSlide(target == front, c.hasBackdrop, Modifier.background(c.screenBg))
+                        } else Modifier.background(c.screenBg)
+                        val entering = sliding && isCurrent &&
+                            transition.currentState == androidx.compose.animation.EnterExitState.PreEnter
                         val targetState = if (isCurrent) detailState else snapshotCache[target] ?: detailState
                         val targetDraft = if (isCurrent) draft else null
                         val targetThread = remember(targetState.threads, target.threadId) {
@@ -4044,7 +4096,7 @@ private fun TrefoilDetailPane(
                             backParent = targetBackParent,
                             threadServers = threadServers,
                             actions = phoneDrawerActions,
-                            modifier = Modifier.fillMaxSize().background(c.screenBg),
+                            modifier = Modifier.fillMaxSize().then(threadSurface),
                         ) {
                             bundle.conversationState.SaveableStateProvider(slotKey) {
                                 if (twoPane && target.draftKey == null && target.threadId == null) EmptyDetail(
@@ -4058,6 +4110,7 @@ private fun TrefoilDetailPane(
                                     bundle.onSend,
                                     bundle.onStop,
                                     bundle.onRespond,
+                                    enteringChildTransition = entering,
                                     onRetryThread = { targetState.selectedThreadId?.let(bundle.onSelectThread) },
                                     submitMessage = bundle.onSubmitMessage,
                                     sendOutcomes = bundle.sendOutcomes,
@@ -4374,12 +4427,19 @@ private fun TrefoilDockedSidePanel(
     }
 }
 
+private class ShellPageHistory(initial: ShellRoute) {
+    var pages = MutableTransitionState(initial)
+    var conversation: ConversationRouteKey? = null
+}
+
 @Composable
 private fun TrefoilShellRouteHost(
     modifier: Modifier,
     shellContentState: androidx.compose.runtime.saveable.SaveableStateHolder,
+    singlePane: Boolean,
     split: Boolean,
     shellRoute: ShellRoute,
+    conversationKey: ConversationRouteKey,
     besideRail: Boolean,
     animationsOff: Boolean,
     renderRoute: @Composable (ShellRoute) -> Unit,
@@ -4391,119 +4451,73 @@ private fun TrefoilShellRouteHost(
             if (split) {
                 renderRoute(shellRoute)
             } else {
-                AnimatedContent(
-                    targetState = shellRoute,
-                    modifier = Modifier.fillMaxSize(),
-                    transitionSpec = {
-                        val motion = shellTransitionMotion(initialState, targetState, besideRail)
-                        val zOverride = when (motion) {
-                            TransitionMotion.Push -> shellRouteDepth(targetState) + 0.05f
-                            TransitionMotion.Pop -> shellRouteDepth(targetState)
-                            else -> null
-                        }
-                        contentTransformFor(
-                            motion = motion,
-                            animationsOff = animationsOff,
-                            interactive = false,
-                            targetZIndexOverride = zOverride,
-                            sharedBackdrop = c.hasBackdrop,
-                        )
-                    },
-                    label = "shellRouteTransition",
-                ) { target ->
-                    val itemTransition = transition
-                    val itemVisibility = itemTransition.animateFloat(
-                        transitionSpec = { if (animationsOff) tween(0) else TelegramSettleSpring },
-                        label = "shellRouteVisibility",
-                    ) { enterExit ->
-                        if (enterExit == androidx.compose.animation.EnterExitState.Visible) 1f else 0f
-                    }
-                    // Defer heavy conversation markdown/timeline composition while the page slides in from
-                    // ThreadList so the push transition stays locked at 120fps; once nearly settled (or if
-                    // already visible / popping back), keep timeline mounted with zero flicker.
-                    var detailPushSettled by remember(target) {
-                        mutableStateOf(
-                            target != ShellRoute.Conversation ||
-                                animationsOff ||
-                                itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
-                                (!itemTransition.isRunning && itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible),
-                        )
-                    }
-                    if (!detailPushSettled) {
-                        LaunchedEffect(target, animationsOff, itemTransition, itemVisibility) {
-                            if (itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
-                                (!itemTransition.isRunning && itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible)
-                            ) {
-                                detailPushSettled = true
-                                return@LaunchedEffect
-                            }
-                            withTimeoutOrNull(240L) {
-                                snapshotFlow {
-                                    itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible ||
-                                        (!itemTransition.isRunning && itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible) ||
-                                        itemVisibility.value >= 0.97f
-                                }.first { it }
-                            }
-                            if (itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible ||
-                                itemTransition.currentState == androidx.compose.animation.EnterExitState.Visible
-                            ) {
-                                detailPushSettled = true
-                            }
-                        }
-                    }
-                    val bgMod = if (target == ShellRoute.Conversation) Modifier else Modifier.background(c.screenBg)
-                    val latestShellRoute by rememberUpdatedState(shellRoute)
-                    val edgeShadowAlphaProvider = remember(target, itemTransition, itemVisibility, c.hasBackdrop) {
-                        {
-                            if (c.hasBackdrop || itemTransition.currentState == itemTransition.targetState) 0f
-                            else {
-                                val entering = itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible
-                                val exiting = itemTransition.targetState == androidx.compose.animation.EnterExitState.PostExit
-                                if (!entering && !exiting) 0f
-                                else {
-                                    val isTopPage = (entering && target != ShellRoute.ThreadList) || (exiting && target != ShellRoute.ThreadList)
-                                    if (!isTopPage) 0f
-                                    else {
-                                        val v = itemVisibility.value.coerceIn(0f, 1f)
-                                        (if (entering) 1f - v else v).coerceIn(0f, 1f)
-                                    }
+                // AnimatedContent reuses the Conversation slot on a reversed pop. Only the
+                // same chat can safely inherit that partly visible layer and shared title.
+                val history = remember { ShellPageHistory(shellRoute) }
+                val pageState = remember(shellRoute, conversationKey, animationsOff) {
+                    val old = history.pages
+                    val interrupt = !animationsOff && shellRoute == ShellRoute.Conversation &&
+                        old.targetState == ShellRoute.ThreadList && !old.isIdle &&
+                        history.conversation != null && history.conversation != conversationKey
+                    if (interrupt) MutableTransitionState<ShellRoute>(ShellRoute.ThreadList) else old
+                }
+                pageState.targetState = shellRoute
+                SideEffect {
+                    history.pages = pageState
+                    if (shellRoute == ShellRoute.Conversation) history.conversation = conversationKey
+                }
+                key(pageState) {
+                    ThreadTitleHost(singlePane) { shared ->
+                        val pages = rememberTransition(pageState, label = "shellRouteTransition")
+                        pages.AnimatedContent(
+                            modifier = Modifier.fillMaxSize(),
+                            transitionSpec = {
+                                val motion = shellTransitionMotion(initialState, targetState, besideRail)
+                                val zOverride = when (motion) {
+                                    TransitionMotion.Push -> shellRouteDepth(targetState) + 0.05f
+                                    TransitionMotion.Pop -> shellRouteDepth(targetState)
+                                    else -> null
+                                }
+                                // The list/chat pair animates its own graphics layers below.
+                                contentTransformFor(
+                                    motion = motion,
+                                    animationsOff = animationsOff || isThreadListSlide(initialState, targetState),
+                                    interactive = false,
+                                    targetZIndexOverride = zOverride,
+                                    sharedBackdrop = c.hasBackdrop,
+                                )
+                            },
+                        ) { target ->
+                            val itemTransition = transition
+                            val from = pages.segment.initialState
+                            val to = pages.segment.targetState
+                            val layer = if (animationsOff) PageLayer.Stationary
+                                else pageLayer(from, to, target, shellTransitionMotion(from, to, besideRail))
+                            // Leave the lightweight preview mounted until both the slide and
+                            // shared title settle. Mounting markdown on a timer can stall the last frames.
+                            val deferTimeline = !animationsOff && target == ShellRoute.Conversation &&
+                                itemTransition.currentState == androidx.compose.animation.EnterExitState.PreEnter &&
+                                itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible
+                            val bgMod = if (target == ShellRoute.Conversation) Modifier else Modifier.background(c.screenBg)
+                            val slide = !animationsOff && isThreadListSlide(from, to) && (target == from || target == to)
+                            val visibility = if (slide) threadSlideVisibility() else null
+                            val surface = if (visibility != null) {
+                                threadPageSlide(target == ShellRoute.Conversation, c.hasBackdrop, bgMod, visibility)
+                            } else pageSurface(layer, c.hasBackdrop, bgMod)
+                            val movingKey = if (to == ShellRoute.Conversation) conversationKey else history.conversation
+                            val titleLinks = if (shared != null && visibility != null && movingKey?.threadId != null &&
+                                (itemTransition.currentState != itemTransition.targetState || itemTransition.isRunning)
+                            ) remember(shared, movingKey, target, visibility) {
+                                ThreadTitleLinks(shared, movingKey, target == ShellRoute.Conversation, visibility)
+                            } else null
+                            Box(Modifier.fillMaxSize().then(surface).then(titleLinks?.trackPage ?: Modifier)) {
+                                CompositionLocalProvider(
+                                    LocalThreadTitleLinks provides titleLinks,
+                                    LocalDeferConversationTimeline provides deferTimeline,
+                                ) {
+                                    renderRoute(target)
                                 }
                             }
-                        }
-                    }
-                    val edgeShadowMod = remember(edgeShadowAlphaProvider) {
-                        Modifier.telegramLeadingEdgeShadow(edgeShadowAlphaProvider)
-                    }
-                    val parallaxScrimAlphaProvider = remember(target, itemTransition, itemVisibility, c.hasBackdrop) {
-                        {
-                            if (c.hasBackdrop || itemTransition.currentState == itemTransition.targetState) 0f
-                            else {
-                                val isBottomPage = target == ShellRoute.ThreadList || target == ShellRoute.Conversation
-                                if (!isBottomPage) 0f
-                                else {
-                                    val entering = itemTransition.targetState == androidx.compose.animation.EnterExitState.Visible
-                                    val exiting = itemTransition.targetState == androidx.compose.animation.EnterExitState.PostExit
-                                    if (!entering && !exiting) 0f
-                                    else if (target == ShellRoute.Conversation && latestShellRoute == ShellRoute.ThreadList) 0f
-                                    else (1f - itemVisibility.value.coerceIn(0f, 1f)).coerceIn(0f, 1f)
-                                }
-                            }
-                        }
-                    }
-                    val parallaxScrimMod = remember(parallaxScrimAlphaProvider) {
-                        Modifier.telegramParallaxScrim(parallaxScrimAlphaProvider)
-                    }
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .then(bgMod)
-                            .then(edgeShadowMod)
-                            .then(parallaxScrimMod),
-                    ) {
-                        CompositionLocalProvider(
-                            LocalDeferConversationTimeline provides (target == ShellRoute.Conversation && !detailPushSettled),
-                        ) {
-                            renderRoute(target)
                         }
                     }
                 }
@@ -4906,7 +4920,7 @@ private fun rememberConversationHandoffUi(
         else handoff.busy.filterTo(HashSet()) { it == "thread:$threadId" || it.startsWith("request:$threadId:") }
     }
     val envIdsMemo = remember(threadId) { ReferencedEnvIdsMemo() }
-    val referencedEnvIds = remember(state.messages, selectedHandoff?.environmentId, threadAdoption?.environmentId, sheetOpenForThread, hasHandoffRequest, envIdsMemo) {
+    val referencedEnvIds = remember(TimelineSnapshotKey(state.messages), selectedHandoff?.environmentId, threadAdoption?.environmentId, sheetOpenForThread, hasHandoffRequest, envIdsMemo) {
         if (sheetOpenForThread || hasHandoffRequest) null
         else envIdsMemo.resolve(state.messages, selectedHandoff?.environmentId, threadAdoption?.environmentId)
     }

@@ -164,7 +164,14 @@ internal fun newlyAppendedMessageStyles(
     if (entries.isEmpty()) return emptyMap()
     // Scan the last 6 entries so a fresh assistant message accompanied by parallel tool activities in the
     // same frame still receives its smooth [MessageEntranceStyle.AssistantReply] entrance.
-    val tailStart = (entries.size - 6).coerceAtLeast(0)
+    var tailStart = (entries.size - 6).coerceAtLeast(0)
+    // Never animate older rows revealed above an existing message on a short timeline.
+    for (i in entries.lastIndex downTo tailStart) {
+        if (entries[i].key in previousKeys && entries[i] is ConversationEntry.Message) {
+            tailStart = i + 1
+            break
+        }
+    }
     return buildMap {
         for (i in tailStart until entries.size) {
             val entry = entries[i]

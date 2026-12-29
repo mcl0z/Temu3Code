@@ -2,26 +2,34 @@ package com.tajchert.trefoil.ui
 
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -29,6 +37,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w411dp-h891dp-xxhdpi")
@@ -109,65 +118,63 @@ class StreamingMarkdownTest {
         assertTrue(ShownStreamingIds.has("bounded-300"))
     }
 
-    @Test fun rememberStreamingAnnotatedStringFadesAppendedTailWithoutDroppingStyles() {
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun streamingTextFadesAppendedTailWithoutDroppingStyles() {
         val initial = buildAnnotatedString {
             withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append("Hello") }
         }
-        val appended = buildAnnotatedString {
-            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append("Hello") }
-            append(" world")
-        }
-        val baseState = mutableStateOf(initial)
-        val activeState = mutableStateOf(true)
-        var rendered: AnnotatedString? = null
-
+        val appended = buildAnnotatedString { append(initial); append(" world") }
+        val base = mutableStateOf(initial)
+        val active = mutableStateOf(true)
         compose.setContent {
             TrefoilTheme {
-                val value = rememberStreamingAnnotatedString(baseState.value, active = activeState.value)
-                SideEffect { rendered = value }
+                InlineMarkdownText(
+                    text = base.value,
+                    modifier = Modifier.testTag("line").width(280.dp).background(Color.Black),
+                    style = TextStyle(fontSize = 22.sp),
+                    color = Color.White,
+                    trackTail = true,
+                    tailFadeActive = active.value,
+                )
             }
         }
+        val node = compose.onNodeWithTag("line")
+        fun rendered() = node.fetchSemanticsNode().config[SemanticsProperties.Text].single()
+        fun ink(): Double {
+            val pixels = node.captureToImage().toPixelMap()
+            var total = 0.0
+            for (y in 0 until pixels.height) for (x in 0 until pixels.width) total += pixels[x, y].red
+            return total
+        }
         compose.waitForIdle()
-        assertSame(initial, rendered)
-
+        assertEquals(initial, rendered())
+        val originalInk = ink()
         compose.mainClock.autoAdvance = false
         compose.runOnUiThread {
-            baseState.value = appended
+            base.value = appended
             androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
         }
-        compose.mainClock.advanceTimeByFrame()
-        compose.mainClock.advanceTimeBy(100L)
-        compose.mainClock.advanceTimeByFrame()
-
-        val midStream = rendered!!
-        assertEquals("Hello world", midStream.text)
-        assertNotNull(
-            "Existing bold span should remain intact",
-            midStream.spanStyles.firstOrNull {
-                it.start == 0 && it.end == 5 && it.item.fontWeight == FontWeight.Bold
-            },
-        )
-        val fadingSpans = midStream.spanStyles.filter {
-            it.start >= 5 && it.end <= 11 && it.item.color.alpha < 1f
-        }
-        assertTrue(
-            "Newly appended range [5, 11) should fade with feathered alpha spans < 1f",
-            fadingSpans.isNotEmpty(),
-        )
+        compose.mainClock.advanceTimeBy(112L)
+        val midStream = rendered()
+        assertEquals(appended, midStream)
+        assertNotNull(midStream.spanStyles.firstOrNull {
+            it.start == 0 && it.end == 5 && it.item.fontWeight == FontWeight.Bold
+        })
+        val midInk = ink()
+        compose.mainClock.advanceTimeBy(650L)
+        val finalInk = ink()
+        assertTrue("appended text should fade in: $originalInk, $midInk, $finalInk",
+            originalInk < midInk && midInk < finalInk)
+        assertEquals(appended, rendered())
 
         compose.mainClock.autoAdvance = true
+        active.value = false
+        val afterStop = buildAnnotatedString { append(appended); append("!") }
+        base.value = afterStop
         compose.waitForIdle()
-        assertSame(appended, rendered)
-
-        // Inactive mode returns original base zero-overhead even on further text growth.
-        activeState.value = false
-        val afterStop = buildAnnotatedString {
-            append(appended)
-            append("!")
-        }
-        baseState.value = afterStop
-        compose.waitForIdle()
-        assertSame(afterStop, rendered)
+        assertEquals(afterStop, rendered())
+        assertTrue(ink() > finalInk)
     }
 
     @Test fun streamingMarkdownRendersThreeIncrementsRemountsAndSettles() {

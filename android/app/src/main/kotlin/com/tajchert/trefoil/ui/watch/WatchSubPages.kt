@@ -84,7 +84,7 @@ internal fun WatchThreadInfoScreen(
         effectiveProjectId?.let { pid -> state.projects.firstOrNull { it.id == pid } }
     }
     val selectedModel = draft?.model ?: state.selectedModel
-    val selectedModelOptions = draft?.modelOptions ?: state.selectedModelOptions
+    val selectedModelOptions = draft?.modelOptions ?: state.displayedModelOptions
     val modelLabel = selectedModel?.let { it.shortName ?: it.label } ?: tr("Default", "默认")
     val modelDriver = remember(selectedModel, state.providers) { resolveDriverForModel(selectedModel, state.providers) }
     val reasoningSpec = selectedModel?.reasoning
@@ -245,7 +245,7 @@ internal fun WatchThreadInfoScreen(
                 val target = ThreadTarget(envId, thread.id)
                 val pinned = thread.pinnedAt != null
                 val archived = thread.archived || thread.archivedAt != null
-                val canFork = draft == null &&
+                val canFork = draft == null && !thread.isProviderNativeSubagentThread() &&
                     !archived &&
                     thread.deletedAt == null &&
                     state.connection == ConnectionStatus.Connected &&

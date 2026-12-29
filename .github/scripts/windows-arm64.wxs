@@ -1,0 +1,22 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Temu3Code (ARM64)" Manufacturer="Temu3Code" Version="$(Version)"
+           UpgradeCode="CD979431-D3F0-4FA5-9AE9-C31C31E36810" InstallerVersion="500" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Temu3Code (ARM64) is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="Temu3Code.exe" SourceFile="$(AppDir)\Temu3Code.exe" />
+    <Property Id="ARPPRODUCTICON" Value="Temu3Code.exe" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Temu3Code">
+        <Files Include="$(AppDir)\**">
+          <Exclude Files="$(AppDir)\Temu3Code.exe" />
+        </Files>
+        <Component Id="Launcher">
+          <File Id="LauncherExe" Source="$(AppDir)\Temu3Code.exe" KeyPath="yes">
+            <Shortcut Id="LaunchTemu3Code" Name="Temu3Code (ARM64)" Directory="ProgramMenuFolder"
+                      WorkingDirectory="INSTALLFOLDER" Icon="Temu3Code.exe" Advertise="yes" />
+          </File>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+  </Package>
+</Wix>

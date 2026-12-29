@@ -3,6 +3,7 @@ package com.tajchert.trefoil.downloads
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.RemoteFileReference
 import com.tajchert.trefoil.core.model.TrefoilClient
+import java.io.OutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -50,6 +51,52 @@ class FileDownloadCoordinator(
                 jobs.keys.toList().filter { !current.connected || it.environmentId != current.environmentId || it.threadId != current.threadId }
                     .forEach(::cancelKey)
             }
+        }
+    }
+
+    /** Explicit, bounded text preview. Never creates a download entry, a disk file or a cached copy. */
+    suspend fun previewHostText(environmentId: String, threadId: String, path: String): String? {
+        fun current() = client.state.value.let {
+            it.environment?.id == environmentId && it.selectedThreadId == threadId &&
+                it.connection == ConnectionStatus.Connected && (it.canRead || it.canWrite)
+        }
+        check(current())
+        val reference = RemoteFileReference(path = path, fileName = path.substringAfterLast('/'))
+        val bytes = ByteArray(64 * 1024)
+        var size = 0
+        var tooLarge = false
+        fun checkLimit(total: Long) {
+            if (total > bytes.size) {
+                tooLarge = true
+                error("Preview size limit")
+            }
+        }
+        val sink = object : OutputStream() {
+            override fun write(b: Int) {
+                checkLimit(size + 1L)
+                bytes[size++] = b.toByte()
+            }
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                checkLimit(size.toLong() + len)
+                b.copyInto(bytes, size, off, off + len)
+                size += len
+            }
+        }
+        try {
+            client.downloadFile(reference, sink, environmentId, threadId) {
+                it.totalBytes?.let(::checkLimit)
+            }
+            currentCoroutineContext().ensureActive()
+            check(current())
+            val text = bytes.decodeToString(0, size, throwOnInvalidSequence = true)
+            return text.removePrefix("\uFEFF").takeUnless { s -> s.any { it.isISOControl() && it !in "\r\n\t" } }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (tooLarge || error is java.nio.charset.CharacterCodingException) return null
+            throw error
+        } finally {
+            bytes.fill(0)
         }
     }
 

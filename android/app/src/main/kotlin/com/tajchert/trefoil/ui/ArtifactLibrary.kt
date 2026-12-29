@@ -93,6 +93,9 @@ internal class ThreadArtifactIndex {
         val groups = ArrayList<ThreadArtifactGroup>()
         for (message in messages.asReversed()) {
             if (message.role != "assistant" || message.streaming) continue
+            // Plain replies have neither attachments nor possible path delimiters. Avoid
+            // hashing and caching each such message when rebuilding the badge on entry.
+            if (message.attachments.isEmpty() && '/' !in message.text && '%' !in message.text) continue
             liveIds += message.id
             val cached = cache[message.id]
             val files = if (cached != null &&
@@ -109,6 +112,7 @@ internal class ThreadArtifactIndex {
                     )
                 }
             }
+            if (files.isEmpty()) continue
             val fresh = files.filter { seen.add(it.identity) }
             if (fresh.isNotEmpty()) groups += ThreadArtifactGroup(message.id, message.createdAt, fresh)
         }
@@ -149,10 +153,11 @@ internal class ThreadArtifactIndex {
     }
 }
 
-private val EXPLICIT_VERSION_SUFFIX_REGEX = Regex("""(?:[-_ ]v\d+(?:\.\d+)*|\s+\(\d+\))$""")
+private val EXPLICIT_VERSION_SUFFIX_REGEX = Regex("""(?:[-_ ](?:v\d+(?:\.\d+)*|\d+(?:\.\d+)+)|\s+\(\d+\))$""")
+private val CUSTOM_BUILD_REGEX = Regex("""(?<=\d)-custom\d+(?=-(?:release|debug)$)""")
 
 /**
- * Strips explicit version suffixes (`-v1.2`, `_v3`, ` v2`, ` (1)`) before the file extension so
+ * Normalizes custom build numbers and strips version suffixes (`-v1.2`, `_v3`, ` v2`, ` (1)`) before the file extension so
  * `app-v1.2.apk` and `app-v1.3.apk` compare equal while `part1.zip` / `part2.zip` stay distinct.
  */
 internal fun versionlessName(fileName: String): String {
@@ -161,7 +166,7 @@ internal fun versionlessName(fileName: String): String {
     val hasExt = dot > 0 && dot < lower.lastIndex
     val stem = if (hasExt) lower.substring(0, dot) else lower
     val ext = if (hasExt) lower.substring(dot) else ""
-    var normalized = stem
+    var normalized = stem.replace(CUSTOM_BUILD_REGEX, "-custom")
     while (true) {
         val stripped = normalized.replace(EXPLICIT_VERSION_SUFFIX_REGEX, "")
         if (stripped == normalized || stripped.isBlank()) break
@@ -210,7 +215,7 @@ internal fun rememberThreadArtifactGroups(
     if (!enabled) return emptyList()
     val drawsInline = LocalFileDownloadUi.current.imageLoader != null
     val index = remember(environmentId, threadId) { ThreadArtifactIndex() }
-    return remember(index, messages, drawsInline) { index.collect(messages, drawsInline) }
+    return remember(index, TimelineSnapshotKey(messages), drawsInline) { index.collect(messages, drawsInline) }
 }
 
 /** Self-contained header action and modal sheet host for a thread's deliverables. */

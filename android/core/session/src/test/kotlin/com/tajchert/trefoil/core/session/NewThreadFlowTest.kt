@@ -35,6 +35,7 @@ class NewThreadFlowTest {
   private fun withServer(
     timeoutMillis: Long = 30_000,
     projections: Map<String, String> = emptyMap(),
+    providerConfig: String = config,
     custom: (WebSocket, String, String, JsonObject) -> Boolean = { _, _, _, _ -> false },
     block: suspend CoroutineScope.(Fixture) -> Unit,
   ) = runBlocking {
@@ -53,8 +54,8 @@ class NewThreadFlowTest {
         val id = frame.string("id"); val tag = frame.string("tag"); val payload = frame.obj("payload")
         if (custom(webSocket, id, tag, payload)) return
         when (tag) {
-          "server.getConfig" -> webSocket.send(success(id, config))
-          "subscribeServerConfig" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"version":1,"type":"snapshot","config":$config}]}""")
+          "server.getConfig" -> webSocket.send(success(id, providerConfig))
+          "subscribeServerConfig" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"version":1,"type":"snapshot","config":$providerConfig}]}""")
           "orchestration.subscribeShell" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"kind":"snapshot","snapshot":{"projects":[{"id":"p","title":"Project","workspaceRoot":"/fixture/p"}],"threads":[${shellThreads()}],"archivedThreads":[]}},{"kind":"synchronized"}]}""")
           "orchestration.subscribeThread" -> webSocket.send("""{"_tag":"Chunk","requestId":"$id","values":[{"kind":"snapshot","projection":${projections[payload.string("threadId")]}},{"kind":"synchronized"}]}""")
           "orchestration.getThreadProjection" -> webSocket.send(success(id, projections.getValue(payload.string("threadId"))))
@@ -421,6 +422,51 @@ class NewThreadFlowTest {
     assertEquals(mapOf("reasoningEffort" to "high", "fastMode" to true), canonical.selectedModelOptions)
     assertEquals("GPT-5", canonical.selectedModel?.label)
     assertEquals("high", canonical.selectedModel!!.resolvedOptionValue(canonical.selectedModel!!.reasoning!!, canonical.selectedModelOptions))
+  }
+
+  @Test fun reportedOptionsAreOnlyHintsForTheActiveProviderAndModel() {
+    val projection = """{
+      "thread":{"activeProviderThreadId":"active","modelSelection":{"instanceId":"codex","model":"astra","options":{"effort":"high"}}},
+      "providerThreads":[{"id":"active","providerInstanceId":"codex","nativeMetadata":{"modelSelection":{
+        "instanceId":"codex","model":"astra","options":{"effort":"low","serviceTier":"priority"}
+      }}}]
+    }"""
+    fun parse(value: String) = threadPresentation(Json.parseToJsonElement(value).jsonObject)
+    val shown = parse(projection)
+    val state = ClientState(selectedModelOptions = shown.modelOptions, reportedModelOptions = shown.reportedModelOptions)
+    assertEquals(mapOf("effort" to "high", "serviceTier" to "priority"), state.displayedModelOptions)
+    assertEquals(mapOf("effort" to "high"), state.selectedModelOptions)
+    for (id in listOf("active", "astra", "codex")) {
+      assertTrue(parse(projection.replaceFirst("\"$id\"", "\"different\"")).reportedModelOptions.isEmpty())
+    }
+  }
+
+  @Test fun providerOptionsReachNewAndExistingThreadsAndReturnWithTheirModel() {
+    val tierConfig = config.replace(
+      """{"id":"fastMode","label":"Fast mode","type":"boolean"}""",
+      """{"id":"serviceTier","label":"Service Tier","type":"select","options":[{"id":"default","label":"Standard","isDefault":true},{"id":"priority","label":"Fast"}]},
+        {"id":"cyberAccessProgram","label":"Cyber Access","type":"select","options":[{"id":"standard","label":"Standard"}]},
+        {"id":"preview","label":"Preview","type":"boolean"}""".trimIndent(),
+    )
+    withServer(projections = mapOf("legacy" to legacyOptionsThread), providerConfig = tierConfig) { f ->
+      f.client.open("legacy")
+      val options = mapOf("reasoningEffort" to "low", "serviceTier" to "priority", "cyberAccessProgram" to "standard", "preview" to false)
+      f.client.setModelOption("serviceTier", "priority")
+      f.client.setModelOption("cyberAccessProgram", "standard")
+      f.client.setModelOption("preview", false)
+      val full = ModelOption("codex", "gpt-5")
+      f.client.setModel(ModelOption("codex", "gpt-5-mini"))
+      f.client.setModel(full)
+      val sent = f.payloads("orchestration.dispatchCommand").map { modelOptionValues(it.obj("modelSelection")["options"]) }
+      assertEquals(options, sent[2])
+      assertTrue(sent[3].isEmpty())
+      assertEquals(options, sent[4])
+      f.client.setModelOption("serviceTier", "default")
+      assertEquals(options + ("serviceTier" to "default"),
+        modelOptionValues(f.payloads("orchestration.dispatchCommand").last().obj("modelSelection")["options"]))
+      f.client.launchThread(ThreadDraft("p", full, RuntimeMode.FullAccess, threadId = "t-speed", modelOptions = options), "hello")
+      assertEquals(options, modelOptionValues(f.payloads("orchestration.launchThread").single().obj("modelSelection")["options"]))
+    }
   }
 
   @Test fun setModelOptionSendsCanonicalArrayKeepingOtherOptions() = withServer(projections = mapOf("legacy" to legacyOptionsThread)) { f ->

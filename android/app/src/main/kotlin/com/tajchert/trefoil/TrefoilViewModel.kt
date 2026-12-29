@@ -28,6 +28,7 @@ import com.tajchert.trefoil.ui.threadWriteReport
 import com.tajchert.trefoil.ui.settings.ClientAppearanceSettings
 import com.tajchert.trefoil.ui.SideChatResult
 import com.tajchert.trefoil.ui.SideChatState
+import com.tajchert.trefoil.ui.ForkGuard
 import com.tajchert.trefoil.ui.QueueOperationGuard
 import com.tajchert.trefoil.ui.StopGuard
 import com.tajchert.trefoil.ui.decodeLimitOrder
@@ -1345,15 +1346,36 @@ class TrefoilViewModel internal constructor(
         }
     }
 
+    fun serverToolRunner(): com.tajchert.trefoil.core.session.ServerToolRunner = client
+    suspend fun loadDiagnostics(environmentId: String) = client.loadDiagnostics(environmentId)
+    suspend fun listTextGeneratorModels(environmentId: String, id: String, refresh: Boolean) =
+        client.listTextGeneratorModels(environmentId, id, refresh)
+    suspend fun providerRuntimeModeLimits(target: ProjectRuntimeTarget) = client.providerRuntimeModeLimits(target)
+    suspend fun loadTraceDiagnostics(environmentId: String) = client.loadTraceDiagnostics(environmentId)
+    suspend fun reclaimDatabaseSpace(environmentId: String) {
+        val target = client
+        mutationsInFlight.tracked { target.reclaimDatabaseSpace(environmentId) }
+    }
+    suspend fun readDatabaseSpace(environmentId: String) = client.readDatabaseSpace(environmentId)
+    suspend fun readCleanupSummary(environmentId: String) = client.readCleanupSummary(environmentId)
+    suspend fun refreshUsageRates(environmentId: String) = client.refreshUsageRates(environmentId)
+
     fun updateServerSettings(patch: Map<String, Any?>) {
+        val target = client
+        val envId = target.state.value.environment?.id ?: return
+        fun current() = client === target && state.value.environment?.id == envId
         viewModelScope.launch {
+            if (!current()) return@launch
             _settingsNotice.value = null
             try {
-                mutationsInFlight.tracked { client.updateServerSettings(patch) }
-                _settingsNotice.value = l10n("Server settings updated.", "服务端设置已同步。")
+                mutationsInFlight.tracked { target.updateServerSettings(patch) }
+                if (current()) _settingsNotice.value = l10n("Server settings updated.", "服务端设置已同步。")
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Could not update server settings.", "更新服务端设置失败。")
+            catch (_: Exception) {
+                if (current()) _settingsNotice.value = l10n(
+                    "The change was not confirmed. Check the server version, permissions and connection before retrying.",
+                    "未能确认设置变更。请检查服务端版本、权限与连接后再试。",
+                )
             }
         }
     }
@@ -1364,18 +1386,21 @@ class TrefoilViewModel internal constructor(
         mutationsInFlight.tracked { client.updateThreadGroup(groupId, name, icon) }
     }
 
-    fun runStorageCleanup() {
+    fun runStorageCleanup(environmentId: String) {
+        val target = client
         val busyKey = "storage_cleanup"
-        if (busyKey in _providerActionBusy.value) return
+        fun current() = client === target && state.value.environment?.id == environmentId && target.state.value.environment?.id == environmentId
+        if (!current() || busyKey in _providerActionBusy.value) return
         viewModelScope.launch {
+            if (!current() || busyKey in _providerActionBusy.value) return@launch
             _settingsNotice.value = null
             _providerActionBusy.update { it + busyKey }
             try {
-                val summary = mutationsInFlight.tracked { client.runStorageCleanup() }
-                _settingsNotice.value = summary ?: l10n("Storage cleanup complete.", "服务端存储清理完成。")
+                val summary = mutationsInFlight.tracked { target.runStorageCleanup(environmentId) }
+                if (current()) _settingsNotice.value = summary ?: l10n("No cleanup report returned.", "未收到清理报告。")
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                _settingsNotice.value = e.message ?: l10n("Storage cleanup failed.", "存储清理失败。")
+            catch (_: Exception) {
+                if (current()) _settingsNotice.value = l10n("Cleanup was not confirmed. Check the last report.", "清理结果未确认，请查看上次清理报告。")
             } finally {
                 _providerActionBusy.update { it - busyKey }
             }
@@ -2732,7 +2757,8 @@ class TrefoilViewModel internal constructor(
             _sideChat.value = SideChatState(inFlight = false, result = result)
         }
     }
-    private val forkInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val forkGuard = ForkGuard()
+    val forkState = forkGuard.state
     /**
      * Forks [source] from its completed reply [point], both as the user saw them. Never replayed: concurrent taps while
      * one fork is in flight are rejected. Opens the new fork only if the user is still viewing [source].
@@ -2743,7 +2769,7 @@ class TrefoilViewModel internal constructor(
             val msg = l10n("The conversation changed before forking. Open it and try again.", "分叉前对话已切换，请回到原对话重试。")
             return Result.failure(IllegalStateException(msg))
         }
-        if (!forkInFlight.compareAndSet(false, true)) {
+        if (!forkGuard.begin(source, point.messageId)) {
             return Result.failure(IllegalStateException(l10n("Already forking this thread.", "正在分叉当前对话，请稍候。")))
         }
         return try {
@@ -2767,7 +2793,7 @@ class TrefoilViewModel internal constructor(
             _notice.value = msg
             Result.failure(IllegalStateException(msg, e))
         } finally {
-            forkInFlight.set(false)
+            forkGuard.finish()
         }
     }
     /**
@@ -2780,7 +2806,7 @@ class TrefoilViewModel internal constructor(
         val environmentId = current.environment?.id
             ?: return Result.failure(IllegalStateException(l10n("No active server.", "当前没有已连接的服务器。")))
         val sourceThreadId = current.selectedThreadId
-        if (!forkInFlight.compareAndSet(false, true)) {
+        if (!forkGuard.begin()) {
             return Result.failure(IllegalStateException(l10n("Already forking this thread.", "正在分叉当前对话，请稍候。")))
         }
         return try {
@@ -2804,7 +2830,7 @@ class TrefoilViewModel internal constructor(
             _notice.value = msg
             Result.failure(IllegalStateException(msg, e))
         } finally {
-            forkInFlight.set(false)
+            forkGuard.finish()
         }
     }
     /**
@@ -3120,8 +3146,8 @@ class TrefoilViewModel internal constructor(
     /** Writes through the composer state (debounced); blank text without settings removes it. Allowed while disconnected. */
     fun updateComposerDraft(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null) =
         composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode)
-    fun updateComposerDraftWithEnv(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null, envMode: String? = null) =
-        composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode, envMode)
+    fun updateComposerDraftWithEnv(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null, envMode: String? = null, options: Map<String, Any> = emptyMap()) =
+        composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode, envMode, options)
     /** Writes text only, keeping a NewThread draft's settings (the conversation composer). */
     fun updateComposerDraftText(key: ComposerDraftKey, text: String) = composerDraftStore.updateText(key, text)
     fun clearComposerDraft(key: ComposerDraftKey) = composerDraftStore.clear(key)

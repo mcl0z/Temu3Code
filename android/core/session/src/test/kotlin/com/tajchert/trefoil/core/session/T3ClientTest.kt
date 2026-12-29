@@ -48,7 +48,10 @@ class T3ClientTest {
      val http = client.derivedHttp()
      http.newCall(Request.Builder().url(server.url("/a")).build()).execute().use { it.body!!.string() }
      assertEquals(1, http.connectionPool.idleConnectionCount())
+     scope.cancel()
      client.close()
+     client.close() // Closing an already shut down private transport must be harmless.
+     assertTrue(http.dispatcher.executorService.awaitTermination(5, TimeUnit.SECONDS))
      assertEquals(0, http.connectionPool.idleConnectionCount())
    } finally { scope.cancel(); server.shutdown() }
  }

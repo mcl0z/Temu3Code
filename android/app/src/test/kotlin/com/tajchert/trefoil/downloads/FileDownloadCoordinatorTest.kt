@@ -140,17 +140,47 @@ class FileDownloadCoordinatorTest {
         } finally { scope.cancel() }
     }
 
+    @Test fun hostPreviewIsBoundedAndNeverPublishedOrReusedAcrossThreads() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val client = FakeClient()
+        val store = FakeStore()
+        val coordinator = FileDownloadCoordinator(scope, client, store)
+        try {
+            suspend fun preview() = coordinator.previewHostText("fixture", "thread", "/fixture/example.txt")
+            client.payload = "测试文本\nline 2".encodeToByteArray()
+            client.next.complete(DownloadedFile("example.txt", "text/plain", client.payload.size.toLong()))
+            assertEquals("测试文本\nline 2", preview())
+            client.payload = byteArrayOf(0, 1)
+            assertNull(preview())
+            client.payload = byteArrayOf(0xff.toByte())
+            assertNull(preview())
+            client.payload = ByteArray(65537) { 65 }
+            assertNull(preview())
+            client.payload = "old text".encodeToByteArray()
+            client.next = CompletableDeferred()
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { runCatching { preview() } }
+            client.state.value = client.state.value.copy(selectedThreadId = "other")
+            client.next.complete(DownloadedFile("example.txt", "text/plain", 8))
+            assertTrue(pending.await().isFailure)
+            assertTrue(runCatching { preview() }.isFailure)
+            assertEquals(5, client.requests)
+            assertEquals(0, store.published)
+            assertTrue(coordinator.state.value.isEmpty())
+        } finally { scope.cancel() }
+    }
+
     private class FakeClient : TrefoilClient {
         val environment = SavedEnvironment("fixture", "Fixture", "https://fixture.invalid", "fixture-token")
         override val state = MutableStateFlow(ClientState(environment = environment, connection = ConnectionStatus.Connected,
             selectedThreadId = "thread", canRead = true))
         var next = CompletableDeferred<DownloadedFile>()
         var requests = 0
+        var payload = byteArrayOf(1, 2)
         override suspend fun downloadFile(reference: RemoteFileReference, output: OutputStream,
             environmentId: String, threadId: String, onProgress: (FileDownloadProgress) -> Unit): DownloadedFile {
             check(state.value.environment?.id == environmentId && state.value.selectedThreadId == threadId)
             requests++
-            output.write(byteArrayOf(1, 2))
+            output.write(payload)
             onProgress(FileDownloadProgress(2, 4))
             return next.await()
         }

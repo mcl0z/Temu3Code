@@ -7,7 +7,6 @@ package com.tajchert.trefoil.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -213,7 +212,7 @@ internal fun WorkingTurnHeader(
 private fun WorkingTurnHeaderLabel(startedAt: Long?, startingLabel: String?, lowPower: Boolean = false) {
     val c = Tf.colors
     val disableEffects = lowPower || LocalWatchConversationChrome.current != null
-    val now = rememberThreadWorkClock(startedAt != null)
+    val now = rememberThreadWorkClock(startedAt != null, startedAt)
     val enLabel = when {
         startedAt != null -> "Working for ${workingTimerLabel(now - startedAt)}"
         !startingLabel.isNullOrBlank() -> startingLabel
@@ -338,7 +337,7 @@ internal fun ComposerWorkTimerPill(
 @Composable
 private fun ComposerWorkTimerLeaf(startedAt: Long) {
     val c = Tf.colors
-    val now = rememberThreadWorkClock(true)
+    val now = rememberThreadWorkClock(true, startedAt)
     val elapsed = workingTimerLabel(now - startedAt)
     val accessibility = tr("Working for $elapsed", "已工作 $elapsed")
     RollingNumericText(
@@ -361,8 +360,7 @@ private fun SubagentGroupElapsedLeaf(
 ) {
     if (earliestStartMs == null) return
     val c = Tf.colors
-    val now = rememberThreadWorkClock(live)
-    val latest = if (live) now else settledEndMs ?: return
+    val latest = if (live) rememberThreadWorkClock(true, earliestStartMs) else settledEndMs ?: return
     val text = (latest - earliestStartMs).coerceAtLeast(0L).takeIf { it > 0L }?.let(::formatSubagentDuration) ?: return
     RollingNumericText(
         text = text,
@@ -381,8 +379,7 @@ private fun SubagentElapsedLeaf(
     val startMs = remember(agent.startedAt) { validThreadInstant(agent.startedAt) } ?: return
     val endMs = remember(agent.completedAt, agent.updatedAt) { validThreadInstant(agent.completedAt ?: agent.updatedAt) }
     val ticking = live && agent.isActive
-    val now = rememberThreadWorkClock(ticking)
-    val end = if (ticking) now else endMs ?: return
+    val end = if (ticking) rememberThreadWorkClock(true, startMs) else endMs ?: return
     val text = (end - startMs).coerceAtLeast(0L).takeIf { it > 0L }?.let(::formatSubagentDuration) ?: return
     RollingNumericText(text = text, style = style, color = c.muted)
 }
@@ -608,7 +605,7 @@ internal fun BackgroundWorkRow(
                 enter = if (animationsOff) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(150)),
                 exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
             ) {
-                val sharedPulse = rememberWorkingPulseAlphaState(anyActive)
+                val sharedPulse = rememberSharedWorkingPulse(anyActive)
                 NestedTreeBranch(
                     railX = 12.dp,
                     topPadding = 4.dp,
@@ -899,7 +896,7 @@ internal fun BackgroundWorkRow(
                 val anyActiveInCard = remember(matchedList, live, spinning) {
                     spinning || (live && matchedList.any { it?.isActive == true })
                 }
-                val sharedPulse = rememberWorkingPulseAlphaState(anyActiveInCard)
+                val sharedPulse = rememberSharedWorkingPulse(anyActiveInCard)
                 AnimatedVisibility(
                     visible = effectiveExpanded,
                     enter = if (animationsOff) EnterTransition.None else expandVertically(TfMotion.SpatialIntSizeSpring) + fadeIn(TfMotion.EffectsFastSpring),
@@ -1063,11 +1060,6 @@ private fun BackgroundWorkTerminalSlot(
             if (waiting) c.accent else c.muted,
         )
     }
-    val expandMod = if (animationsOff) {
-        Modifier
-    } else {
-        Modifier.animateContentSize(animationSpec = TfMotion.SpatialIntSizeSpring)
-    }
     val clickMod = when {
         open != null -> Modifier.focusRing(slotShape).handPointer().clickable(
             role = Role.Button,
@@ -1083,7 +1075,6 @@ private fun BackgroundWorkTerminalSlot(
     Row(
         Modifier
             .fillMaxWidth()
-            .then(expandMod)
             .clip(slotShape)
             .background(slotBg)
             .border(0.5.dp, slotBorder, slotShape)
@@ -1317,7 +1308,7 @@ internal fun SubagentGroupRows(
             enter = if (animationsOff) EnterTransition.None else expandVertically(tween(200, easing = ComposerEmphasizedDecelerate)) + fadeIn(tween(150)),
             exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(170, easing = ComposerEmphasizedAccelerate)) + fadeOut(tween(110)),
         ) {
-            val sharedPulse = rememberWorkingPulseAlphaState(anyActive)
+            val sharedPulse = rememberSharedWorkingPulse(anyActive)
             NestedTreeBranch(
                 railX = 12.dp,
                 topPadding = 4.dp,

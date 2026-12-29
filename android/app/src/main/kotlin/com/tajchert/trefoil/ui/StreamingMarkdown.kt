@@ -25,13 +25,10 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.ResolvedTextDirection
 import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
-import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -435,6 +432,7 @@ internal class StreamingRevealState internal constructor(
     internal var prevTailHead: Float by mutableFloatStateOf(wavefront.prevTailHead)
     internal var isAnimating: Boolean by mutableStateOf(startFromZero && initialText.isNotEmpty())
     internal var lastSyncedText: String = wavefront.lastText
+    internal val drawCache = FeatherDrawCache()
 
     internal fun publishFromWavefront(animating: Boolean) {
         revealHead = wavefront.revealHead
@@ -581,6 +579,123 @@ internal fun Modifier.drawStreamingFeather(
         }
 }
 
+/**
+ * Per-instance draw-phase cache owned by a single [StreamingRevealState], eliminating
+ * per-frame `Pair`/vararg/`Brush` allocations and redundant `getBoundingBox` loops.
+ */
+internal class FeatherDrawCache {
+    private class BrushSlot {
+        var startX: Float = Float.NaN
+        var endX: Float = Float.NaN
+        var a0: Int = -1
+        var a1: Int = -1
+        var a2: Int = -1
+        var a3: Int = -1
+        var brush: Brush? = null
+
+        fun getOrCreate(startX: Float, endX: Float, a0: Int, a1: Int, a2: Int, a3: Int): Brush {
+            val cached = brush
+            if (cached != null &&
+                this.startX == startX &&
+                this.endX == endX &&
+                this.a0 == a0 &&
+                this.a1 == a1 &&
+                this.a2 == a2 &&
+                this.a3 == a3
+            ) {
+                return cached
+            }
+            val created = Brush.horizontalGradient(
+                colors = listOf(
+                    Color.Black.copy(alpha = a0 * INV_255),
+                    Color.Black.copy(alpha = a1 * INV_255),
+                    Color.Black.copy(alpha = a2 * INV_255),
+                    Color.Black.copy(alpha = a3 * INV_255),
+                ),
+                startX = startX,
+                endX = endX,
+            )
+            this.startX = startX
+            this.endX = endX
+            this.a0 = a0
+            this.a1 = a1
+            this.a2 = a2
+            this.a3 = a3
+            this.brush = created
+            return created
+        }
+    }
+
+    internal class BoundsSlot {
+        var layout: TextLayoutResult? = null
+        var line: Int = -1
+        var segStart: Int = -1
+        var segEnd: Int = -1
+        var minLeft: Float = Float.POSITIVE_INFINITY
+        var maxRight: Float = Float.NEGATIVE_INFINITY
+        var isRtl: Boolean = false
+
+        fun matches(layout: TextLayoutResult, line: Int, segStart: Int, segEnd: Int): Boolean =
+            this.layout === layout && this.line == line && this.segStart == segStart && this.segEnd == segEnd
+
+        fun store(
+            layout: TextLayoutResult,
+            line: Int,
+            segStart: Int,
+            segEnd: Int,
+            minLeft: Float,
+            maxRight: Float,
+            isRtl: Boolean,
+        ) {
+            this.layout = layout
+            this.line = line
+            this.segStart = segStart
+            this.segEnd = segEnd
+            this.minLeft = minLeft
+            this.maxRight = maxRight
+            this.isRtl = isRtl
+        }
+    }
+
+    private val brushSlots = Array(MAX_SLOTS) { BrushSlot() }
+    private val boundsSlots = Array(MAX_SLOTS) { BoundsSlot() }
+    internal val suffixBounds = BoundsSlot()
+    private var brushCursor = 0
+    private var boundsCursor = 0
+
+    fun beginFrame() {
+        brushCursor = 0
+        boundsCursor = 0
+    }
+
+    fun nextBoundsSlot(): BoundsSlot? {
+        val idx = boundsCursor++
+        return if (idx < boundsSlots.size) boundsSlots[idx] else null
+    }
+
+    fun getOrCreateBrush(startX: Float, endX: Float, a0: Int, a1: Int, a2: Int, a3: Int): Brush {
+        val idx = brushCursor++
+        if (idx < brushSlots.size) {
+            return brushSlots[idx].getOrCreate(startX, endX, a0, a1, a2, a3)
+        }
+        return Brush.horizontalGradient(
+            colors = listOf(
+                Color.Black.copy(alpha = a0 * INV_255),
+                Color.Black.copy(alpha = a1 * INV_255),
+                Color.Black.copy(alpha = a2 * INV_255),
+                Color.Black.copy(alpha = a3 * INV_255),
+            ),
+            startX = startX,
+            endX = endX,
+        )
+    }
+
+    private companion object {
+        const val MAX_SLOTS = 4
+        const val INV_255 = 1f / 255f
+    }
+}
+
 private fun DrawScope.drawStreamingFeatherMask(
     state: StreamingRevealState,
     layout: TextLayoutResult,
@@ -588,6 +703,9 @@ private fun DrawScope.drawStreamingFeatherMask(
     val layoutText = layout.layoutInput.text.text
     val len = layoutText.length
     if (len == 0 || layout.lineCount == 0) return
+
+    val drawCache = state.drawCache
+    drawCache.beginFrame()
 
     var effCommitted = state.committedFloor
     var effPrevEnd = state.prevTailEnd
@@ -620,7 +738,7 @@ private fun DrawScope.drawStreamingFeatherMask(
             (effPrevHead - STREAMING_FEATHER_CHARS).toInt().coerceIn(0, clampedPrevEnd),
         )
         if (prevStart < clampedPrevEnd) {
-            eraseFeatherCharRange(layout, layoutText, prevStart, clampedPrevEnd, effPrevHead)
+            eraseFeatherCharRange(layout, layoutText, prevStart, clampedPrevEnd, effPrevHead, drawCache)
         }
     }
 
@@ -631,7 +749,7 @@ private fun DrawScope.drawStreamingFeatherMask(
     )
     val mainFeatherEnd = ceil(effHead).toInt().coerceIn(mainFeatherStart, len)
     if (mainFeatherStart < mainFeatherEnd) {
-        eraseFeatherCharRange(layout, layoutText, mainFeatherStart, mainFeatherEnd, effHead)
+        eraseFeatherCharRange(layout, layoutText, mainFeatherStart, mainFeatherEnd, effHead, drawCache)
     }
 
     // 3. Fully unrevealed suffix [mainFeatherEnd, len).
@@ -650,16 +768,29 @@ private fun DrawScope.drawStreamingFeatherMask(
                     blendMode = BlendMode.DstOut,
                 )
             } else {
-                val isRtl = layout.getParagraphDirection(firstHiddenLine) == ResolvedTextDirection.Rtl
                 val lineEnd = layout.getLineEnd(firstHiddenLine, visibleEnd = true).coerceAtMost(len)
-                var minLeft = Float.POSITIVE_INFINITY
-                var maxRight = Float.NEGATIVE_INFINITY
-                for (idx in mainFeatherEnd until lineEnd) {
-                    val ch = layoutText[idx]
-                    if (ch == '\n' || ch == '\r' || ch.isLowSurrogate()) continue
-                    val box = layout.getBoundingBox(idx)
-                    if (box.left < minLeft) minLeft = box.left
-                    if (box.right > maxRight) maxRight = box.right
+                val suffixCache = drawCache.suffixBounds
+                val minLeft: Float
+                val maxRight: Float
+                val isRtl: Boolean
+                if (suffixCache.matches(layout, firstHiddenLine, mainFeatherEnd, lineEnd)) {
+                    minLeft = suffixCache.minLeft
+                    maxRight = suffixCache.maxRight
+                    isRtl = suffixCache.isRtl
+                } else {
+                    isRtl = layout.getParagraphDirection(lineStart) == ResolvedTextDirection.Rtl
+                    var ml = Float.POSITIVE_INFINITY
+                    var mr = Float.NEGATIVE_INFINITY
+                    for (idx in mainFeatherEnd until lineEnd) {
+                        val ch = layoutText[idx]
+                        if (ch == '\n' || ch == '\r' || ch.isLowSurrogate()) continue
+                        val box = layout.getBoundingBox(idx)
+                        if (box.left < ml) ml = box.left
+                        if (box.right > mr) mr = box.right
+                    }
+                    minLeft = ml
+                    maxRight = mr
+                    suffixCache.store(layout, firstHiddenLine, mainFeatherEnd, lineEnd, ml, mr, isRtl)
                 }
                 if (minLeft.isFinite() && maxRight.isFinite()) {
                     if (isRtl) {
@@ -709,6 +840,7 @@ private fun DrawScope.eraseFeatherCharRange(
     rangeStart: Int,
     rangeEnd: Int,
     headPos: Float,
+    drawCache: FeatherDrawCache,
 ) {
     val len = rawText.length
     val safeStart = rangeStart.coerceIn(0, len)
@@ -726,18 +858,31 @@ private fun DrawScope.eraseFeatherCharRange(
         val segEnd = minOf(safeEnd, lineEnd)
         if (segStart >= segEnd) continue
 
-        var minLeft = Float.POSITIVE_INFINITY
-        var maxRight = Float.NEGATIVE_INFINITY
-        for (idx in segStart until segEnd) {
-            val ch = rawText[idx]
-            if (ch == '\n' || ch == '\r' || ch.isLowSurrogate()) continue
-            val box = layout.getBoundingBox(idx)
-            if (box.left < minLeft) minLeft = box.left
-            if (box.right > maxRight) maxRight = box.right
+        val boundsSlot = drawCache.nextBoundsSlot()
+        val minLeft: Float
+        val maxRight: Float
+        val isRtl: Boolean
+        if (boundsSlot != null && boundsSlot.matches(layout, line, segStart, segEnd)) {
+            minLeft = boundsSlot.minLeft
+            maxRight = boundsSlot.maxRight
+            isRtl = boundsSlot.isRtl
+        } else {
+            isRtl = layout.getParagraphDirection(lineStart) == ResolvedTextDirection.Rtl
+            var ml = Float.POSITIVE_INFINITY
+            var mr = Float.NEGATIVE_INFINITY
+            for (idx in segStart until segEnd) {
+                val ch = rawText[idx]
+                if (ch == '\n' || ch == '\r' || ch.isLowSurrogate()) continue
+                val box = layout.getBoundingBox(idx)
+                if (box.left < ml) ml = box.left
+                if (box.right > mr) mr = box.right
+            }
+            minLeft = ml
+            maxRight = mr
+            boundsSlot?.store(layout, line, segStart, segEnd, ml, mr, isRtl)
         }
         if (!minLeft.isFinite() || !maxRight.isFinite()) continue
 
-        val isRtl = layout.getParagraphDirection(line) == ResolvedTextDirection.Rtl
         val left = if (segStart == lineStart && !isRtl) 0f else minLeft.coerceAtLeast(0f)
         val right = if (segEnd >= lineEnd && !isRtl) {
             (maxRight + pillPadPx).coerceAtMost(size.width)
@@ -759,13 +904,27 @@ private fun DrawScope.eraseFeatherCharRange(
         val e3 = 1f - easeFeatherAlpha((headPos - segEnd) / STREAMING_FEATHER_CHARS)
         if (e0 <= 0.004f && e1 <= 0.004f && e2 <= 0.004f && e3 <= 0.004f) continue
 
-        val brush = Brush.horizontalGradient(
-            0.00f to Color.Black.copy(alpha = e0),
-            0.33f to Color.Black.copy(alpha = e1),
-            0.67f to Color.Black.copy(alpha = e2),
-            1.00f to Color.Black.copy(alpha = e3),
+        if (e0 >= 0.996f && e1 >= 0.996f && e2 >= 0.996f && e3 >= 0.996f) {
+            drawRect(
+                color = Color.Black,
+                topLeft = Offset(left, top),
+                size = Size(segWidth, segHeight),
+                blendMode = BlendMode.DstOut,
+            )
+            continue
+        }
+
+        val a0 = (e0.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+        val a1 = (e1.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+        val a2 = (e2.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+        val a3 = (e3.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+        val brush = drawCache.getOrCreateBrush(
             startX = if (isRtl) right else left,
             endX = if (isRtl) left else right,
+            a0 = a0,
+            a1 = a1,
+            a2 = a2,
+            a3 = a3,
         )
         drawRect(
             brush = brush,
@@ -775,189 +934,3 @@ private fun DrawScope.eraseFeatherCharRange(
         )
     }
 }
-
-/**
- * Liquid-ink streaming text reveal: decouples bursty network token chunks from display frames using a
- * 120Hz `withFrameNanos` continuous cursor with proportional catch-up pacing and a monotonic
- * `easeOutCubic` feathered opacity wavefront. Preserves all existing inline spans and link annotations
- * on [base] with zero layout shift and zero backward flash when new chunks arrive.
- */
-@Composable
-internal fun rememberStreamingAnnotatedString(
-    base: AnnotatedString,
-    active: Boolean,
-    textColor: Color = Tf.colors.text,
-    revealFromStartOnMount: Boolean = false,
-): AnnotatedString {
-    val currentText = base.text
-    val latestTextState = rememberUpdatedState(currentText)
-    val startFromZero = remember {
-        revealFromStartOnMount && active && currentText.isNotEmpty() && currentText.length <= STREAMING_MAX_TAIL_FADE_BASE_LENGTH
-    }
-    val wavefront = remember { MonotonicWavefront(currentText, startFromZero) }
-    var revealHead by remember { mutableFloatStateOf(wavefront.revealHead) }
-    var committedFloor by remember { mutableIntStateOf(wavefront.committedFloor) }
-    var prevTailEnd by remember { mutableIntStateOf(wavefront.prevTailEnd) }
-    var prevTailHead by remember { mutableFloatStateOf(wavefront.prevTailHead) }
-
-    LaunchedEffect(active) {
-        if (!active) {
-            val latest = latestTextState.value
-            wavefront.snapToSettled(latest)
-            revealHead = wavefront.revealHead
-            committedFloor = wavefront.committedFloor
-            prevTailEnd = wavefront.prevTailEnd
-            prevTailHead = wavefront.prevTailHead
-            return@LaunchedEffect
-        }
-        while (true) {
-            val latest = latestTextState.value
-            wavefront.onTextUpdate(latest)
-            revealHead = wavefront.revealHead
-            committedFloor = wavefront.committedFloor
-            prevTailEnd = wavefront.prevTailEnd
-            prevTailHead = wavefront.prevTailHead
-            if (wavefront.isSettled(latest.length)) {
-                wavefront.snapToSettled(latest)
-                revealHead = wavefront.revealHead
-                committedFloor = wavefront.committedFloor
-                prevTailEnd = wavefront.prevTailEnd
-                prevTailHead = wavefront.prevTailHead
-                snapshotFlow { latestTextState.value }.first { it != latest }
-                continue
-            }
-            var prevFrameNanos = 0L
-            while (true) {
-                val frameNanos = withFrameNanos { it }
-                val targetNow = latestTextState.value
-                wavefront.onTextUpdate(targetNow)
-                val dt = if (prevFrameNanos == 0L) {
-                    0.016f
-                } else {
-                    ((frameNanos - prevFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
-                }
-                prevFrameNanos = frameNanos
-                val done = wavefront.advance(dt = dt, targetLen = targetNow.length)
-                revealHead = wavefront.revealHead
-                committedFloor = wavefront.committedFloor
-                prevTailEnd = wavefront.prevTailEnd
-                prevTailHead = wavefront.prevTailHead
-                if (done) break
-            }
-        }
-    }
-
-    val len = base.length
-    if (!active || len == 0 || len > STREAMING_MAX_TAIL_FADE_BASE_LENGTH) return base
-
-    var effCommitted = committedFloor
-    var effPrevEnd = prevTailEnd
-    var effPrevHead = prevTailHead
-    var effHead = revealHead
-
-    val prevTracked = wavefront.lastText
-    val prevLen = prevTracked.length
-    if (len > prevLen && fastStartsWithPrefix(currentText, prevTracked)) {
-        // Clamp monotonically on the first composition frame before LaunchedEffect wakes up,
-        // preventing both a 1-frame opaque flash of new characters and backward flash of old text.
-        val prevFinish = prevLen.toFloat() + STREAMING_FEATHER_CHARS
-        if (effHead >= prevFinish - 0.05f) {
-            effCommitted = maxOf(effCommitted, prevLen)
-            effPrevEnd = effCommitted
-            effHead = prevLen.toFloat()
-        } else if (effHead > prevLen.toFloat()) {
-            effPrevHead = if (effPrevEnd > effCommitted) maxOf(effPrevHead, effHead) else effHead
-            effPrevEnd = prevLen
-            effHead = prevLen.toFloat()
-        }
-    }
-
-    val finishHead = len.toFloat() + STREAMING_FEATHER_CHARS
-    val hasActivePrevTail = effPrevEnd > effCommitted && effPrevHead < effPrevEnd.toFloat() + STREAMING_FEATHER_CHARS - 0.05f
-    if (!hasActivePrevTail && effHead >= finishHead - 0.05f) return base
-
-    val quantizedHead = if (effHead >= finishHead - 0.25f) finishHead else (effHead * 4f).toInt() / 4f
-    val quantizedPrevHead = if (!hasActivePrevTail) {
-        effPrevEnd.toFloat() + STREAMING_FEATHER_CHARS
-    } else {
-        (effPrevHead * 4f).toInt() / 4f
-    }
-    if (!hasActivePrevTail && quantizedHead >= finishHead - 0.05f) return base
-
-    val clampedCommitted = effCommitted.coerceIn(0, len)
-    val clampedPrevEnd = effPrevEnd.coerceIn(clampedCommitted, len)
-    val baseText = base.text
-
-    val alphaStyles = remember(textColor) {
-        Array(33) { step -> SpanStyle(color = textColor.copy(alpha = step / 32f)) }
-    }
-
-    return remember(base, clampedCommitted, clampedPrevEnd, quantizedPrevHead, quantizedHead, alphaStyles) {
-        AnnotatedString.Builder(base).apply {
-            fun applyFeatherRange(startRaw: Int, endRaw: Int, headPos: Float) {
-                val startAligned = alignSurrogateStart(baseText, startRaw.coerceIn(0, len))
-                val endAligned = alignSurrogateEnd(baseText, endRaw.coerceIn(startAligned, len)).coerceIn(startAligned, len)
-                var i = startAligned
-                while (i < endAligned) {
-                    val end = if (
-                        baseText[i].isHighSurrogate() &&
-                        i + 1 < len &&
-                        baseText[i + 1].isLowSurrogate()
-                    ) {
-                        i + 2
-                    } else {
-                        i + 1
-                    }
-                    val center = (i + end) * 0.5f
-                    val eased = easeFeatherAlpha((headPos - center) / STREAMING_FEATHER_CHARS)
-                    if (eased < 0.995f) {
-                        val step = (eased * 32f).roundToInt().coerceIn(0, 32)
-                        if (step < 32) {
-                            addStyle(
-                                style = alphaStyles[step],
-                                start = i,
-                                end = end,
-                            )
-                        }
-                    }
-                    i = end
-                }
-            }
-
-            if (hasActivePrevTail) {
-                val prevStart = maxOf(clampedCommitted, (quantizedPrevHead - STREAMING_FEATHER_CHARS).toInt().coerceIn(0, clampedPrevEnd))
-                if (prevStart < clampedPrevEnd) {
-                    applyFeatherRange(prevStart, clampedPrevEnd, quantizedPrevHead)
-                }
-            }
-
-            val rawMainStart = maxOf(clampedPrevEnd, (quantizedHead - STREAMING_FEATHER_CHARS).toInt().coerceIn(0, len))
-            val rawMainEnd = ceil(quantizedHead).toInt().coerceIn(rawMainStart, len)
-            val alignedMainEnd = alignSurrogateEnd(baseText, rawMainEnd).coerceIn(rawMainStart, len)
-            if (rawMainStart < alignedMainEnd) {
-                applyFeatherRange(rawMainStart, alignedMainEnd, quantizedHead)
-            }
-            if (alignedMainEnd < len) {
-                addStyle(
-                    style = alphaStyles[0],
-                    start = alignedMainEnd,
-                    end = len,
-                )
-            }
-        }.toAnnotatedString()
-    }
-}
-
-private fun alignSurrogateStart(text: String, index: Int): Int =
-    if (index in 1 until text.length && text[index].isLowSurrogate() && text[index - 1].isHighSurrogate()) {
-        index - 1
-    } else {
-        index
-    }
-
-private fun alignSurrogateEnd(text: String, index: Int): Int =
-    if (index in 1 until text.length && text[index].isLowSurrogate() && text[index - 1].isHighSurrogate()) {
-        index + 1
-    } else {
-        index
-    }

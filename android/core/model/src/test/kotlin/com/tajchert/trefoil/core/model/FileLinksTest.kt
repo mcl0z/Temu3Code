@@ -9,6 +9,18 @@ class FileLinksTest {
 
     private fun resolve(href: String, cwd: String? = root) = workspaceFileLinkPath(href, cwd)
 
+    @Test fun hostPreviewRequiresAnAbsoluteLocalDestinationAndKeepsWorkspaceRulesSeparate() {
+        assertEquals("/private/随机 密码", hostFileLinkPath("<file://localhost/private/%E9%9A%8F%E6%9C%BA%20密码#L1>"))
+        assertEquals("/tmp/admin.txt", hostFileLinkPath("/tmp/admin.txt:5:2"))
+        assertEquals("C:/build/readme.txt", hostFileLinkPath("file:///C:/build/readme.txt"))
+        assertEquals("C:/build/readme.txt", hostFileLinkPath("C:\\build\\readme.txt"))
+        assertNull(resolve("/private/password.txt"))
+        listOf("relative.txt", "../a", "~/a", "file://server/share/a", "file:relative", "file:////server/share/a",
+            "//host/a", "content://provider/data", "javascript:alert(1)", "https://example.com/a", "intent://a",
+            "/tmp/../a", "/tmp/%2e%2e/a", "/tmp/a%00", "/tmp/a%0d", "/tmp/a%20/%E2%80%AEtxt",
+            "/tmp/", "/tmp/.", "/tmp/a:b", "/tmp/" + "a".repeat(1024)).forEach { assertNull(it, hostFileLinkPath(it)) }
+    }
+
     @Test fun relativeAndAbsolutePathsInsideTheWorkspace() {
         assertEquals("src/a.ts", resolve("src/a.ts"))
         assertEquals("src/a.ts", resolve("./src/a.ts"))

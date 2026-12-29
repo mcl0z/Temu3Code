@@ -327,7 +327,8 @@ class SyncingIndicatorTest {
         rule.mainClock.advanceTimeBy(300)
         rule.onNodeWithTag("conversation-syncing-bar").assertIsDisplayed()
         rule.onNodeWithTag("conversation-header-syncing").assertIsDisplayed()
-        rule.onNodeWithTag("composer-syncing-notice").assertIsDisplayed()
+        rule.onNodeWithTag("composer-syncing-notice").assertDoesNotExist()
+        rule.onNodeWithTag("composer-connecting-notice").assertDoesNotExist()
         rule.onNodeWithText("Read only · reconnect to continue").assertDoesNotExist()
         rule.onNodeWithText("只读 · 重新连接以继续").assertDoesNotExist()
     }

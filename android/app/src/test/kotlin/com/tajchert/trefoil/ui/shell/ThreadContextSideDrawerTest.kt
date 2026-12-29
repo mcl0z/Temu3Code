@@ -28,6 +28,10 @@ import com.tajchert.trefoil.core.model.ContextWindowUsage
 import com.tajchert.trefoil.core.model.Project
 import com.tajchert.trefoil.core.model.SavedEnvironment
 import com.tajchert.trefoil.core.model.ThreadSummary
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -78,6 +82,19 @@ class ThreadContextSideDrawerTest {
         // Unmounted at rest for zero idle overhead.
         compose.onNodeWithTag("thread-context-drawer").assertDoesNotExist()
 
+        // A fast short swipe held still before release must settle by distance, not stale speed.
+        compose.onNodeWithTag("conversation-body").performTouchInput {
+            down(center)
+            moveBy(Offset(-width * 0.06f, 0f), delayMillis = 12)
+            moveBy(Offset(-width * 0.06f, 0f), delayMillis = 12)
+            advanceEventTime(300)
+            up()
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("thread-context-drawer").assertDoesNotExist()
+
+        val body = compose.onNodeWithTag("conversation-body")
+        val resting = body.fetchSemanticsNode().boundsInRoot
         // Swipe right-to-left over the conversation body.
         compose.onNodeWithTag("conversation-body").performTouchInput {
             swipeLeft(startX = right - 40f, endX = left + 40f, durationMillis = 180L)
@@ -93,12 +110,48 @@ class ThreadContextSideDrawerTest {
         assertTrue("Drawer width should be ~2/3 of 400dp (actual=$widthDp)", widthDp in 255f..278f)
         assertTrue("Drawer should sit anchored to trailing edge (right=${bounds.right.value})", kotlin.math.abs(bounds.right.value - 400f) < 4f)
 
+        val recessed = body.fetchSemanticsNode().boundsInRoot
+        assertTrue("Conversation should recede below the drawer", recessed.top > resting.top && recessed.height < resting.height)
+
         // Tapping the exposed leading ~1/3 scrim area (x = 40px < 133px) closes and unmounts the drawer.
         compose.onNodeWithTag("thread-context-drawer-scrim").performTouchInput {
             click(Offset(40f, centerY))
         }
         compose.waitForIdle()
         compose.onNodeWithTag("thread-context-drawer").assertDoesNotExist()
+        org.junit.Assert.assertEquals(resting, body.fetchSemanticsNode().boundsInRoot)
+    }
+
+    @Test
+    fun interruptedSpringYieldsImmediatelyToFingerAndCannotOverwriteRelease() {
+        val drawer = ThreadContextDrawerState()
+        lateinit var scope: CoroutineScope
+        compose.setContent { scope = androidx.compose.runtime.rememberCoroutineScope() }
+        compose.mainClock.autoAdvance = false
+        compose.runOnUiThread { scope.launch { drawer.open(animationsOff = false) } }
+        compose.mainClock.advanceTimeBy(64)
+        var held = 0f
+        compose.runOnUiThread {
+            val partial = drawer.progress
+            assertTrue("Expected an intermediate frame, got $partial", partial > 0f && partial < 1f)
+            drawer.dragBy(-partial / 2f)
+            held = partial / 2f
+            assertEquals(held, drawer.progress, 0.0001f)
+            repeat(120) { drawer.dragBy(0.001f); drawer.dragBy(-0.001f) }
+            assertTrue(drawer.isDragging)
+        }
+        compose.mainClock.advanceTimeBy(600)
+        compose.runOnUiThread {
+            assertEquals(held, drawer.progress, 0.0001f)
+            scope.launch { drawer.settle(true, 1200f, 300f, 360f, false) }
+        }
+        compose.mainClock.advanceTimeBy(700)
+        compose.runOnUiThread {
+            assertEquals(0f, drawer.progress, 0f)
+            assertFalse(drawer.isVisible)
+            assertFalse(drawer.isDragging)
+        }
+        compose.mainClock.autoAdvance = true
     }
 
     @Test

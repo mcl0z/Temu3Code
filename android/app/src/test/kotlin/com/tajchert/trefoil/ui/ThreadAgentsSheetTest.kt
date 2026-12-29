@@ -35,14 +35,30 @@ class ThreadAgentsSheetTest {
         var opened: String? = null
         compose.setContent { MaterialTheme { ThreadAgentsSheetContent(listOf(running, remote), { opened = it }, {}) } }
         compose.onNodeWithText("Explore code").assertIsDisplayed()
-        compose.onNodeWithText("· Working").assertIsDisplayed()
+        compose.onNodeWithText("Working").assertIsDisplayed()
         compose.onNodeWithText("Claude · Sonnet").assertIsDisplayed()
         compose.onNodeWithText("Reading files").assertIsDisplayed()
         compose.onNodeWithText("Boom").assertIsDisplayed()
         compose.onNodeWithText("on Studio").assertIsDisplayed()
         compose.onNodeWithTag("agent-row-b").assertHasNoClickAction()
-        compose.onNodeWithTag("agent-row-a").performClick()
+        compose.onNodeWithText("Explore code").performClick()
         assertEquals("child", opened)
+    }
+
+    @Test fun nestedWorkflowOnlyComposesVisibleMembersAndOpensAfterScrolling() {
+        val children = (0..79).map { index ->
+            running.copy(id = "member-$index", title = "Worker $index", openThreadId = "child-$index")
+        }
+        val root = running.copy(id = "workflow", children = children, isWorkflow = true)
+        var opened: String? = null
+        compose.setContent {
+            MaterialTheme { ThreadAgentsSheetContent(listOf(root), { opened = it }, {}) }
+        }
+        compose.onNodeWithText("Worker 0").assertIsDisplayed()
+        compose.onNodeWithText("Worker 79").assertDoesNotExist()
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Worker 79"))
+        compose.onNodeWithText("Worker 79").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals("child-79", opened) }
     }
 
     @Test fun stopNeedsConfirmation() {

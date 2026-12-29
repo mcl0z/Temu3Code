@@ -23,6 +23,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.hasContentDescription
 import com.tajchert.trefoil.core.model.ConnectionStatus
+import com.tajchert.trefoil.core.model.ModelKey
 import com.tajchert.trefoil.core.model.ModelOption
 import com.tajchert.trefoil.core.model.ModelOptionChoice
 import com.tajchert.trefoil.core.model.ModelOptionDescriptor
@@ -191,6 +192,23 @@ class ModelPickerTabletTest {
         compose.onNodeWithContentDescription("Fast mode").assertIsDisplayed()
     }
 
+    @Test fun wideSearchAndFavoritesKeepTheBackendSubtitle() {
+        val go = ModelOption("pi", "m4", "MiniMax M4", subProvider = "opencode-go")
+        compose.setContent {
+            TrefoilTheme {
+                ModelPickerContent(
+                    listOf(go, opus), providers + ProviderInstance("pi", "pi", "Pi"), opus, emptyMap(), true,
+                    {}, {}, { _, _ -> }, preferences = ModelPreferences(favorites = listOf(ModelKey.of(go))),
+                    initialQuery = "OPENCODE-GO",
+                )
+            }
+        }
+        compose.onNodeWithText("opencode-go").assertIsDisplayed()
+        compose.onNode(hasContentDescription("Favourites", substring = true) and isTab).performClick()
+        compose.onNode(hasContentDescription("Favourites", substring = true) and isTab).assertIsSelected()
+        compose.onNodeWithText("opencode-go").assertIsDisplayed()
+    }
+
     @Test fun optionsPaneIsHiddenForModelsWithoutOptions() {
         show(listOf(opus, gpt), gpt)
         compose.onNode(hasContentDescription("Codex") and isTab).assertIsSelected()
@@ -273,6 +291,27 @@ class ModelPickerPhoneRedesignTest {
         ProviderInstance("pi_ds", "pi", displayName = "deepseek"),
     )
     private val isTab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+
+    @Test fun piRowsShowTheSourceAndActOnTheCorrectModel() {
+        val cn = ModelOption("pi", "minimax-cn/m4", "MiniMax M4", subProvider = "minimax-cn")
+        val go = cn.copy(model = "opencode-go/m4", subProvider = "opencode-go")
+        var picked: ModelOption? = null
+        var starred: ModelKey? = null
+        compose.setContent {
+            TrefoilTheme {
+                ModelPickerContent(
+                    listOf(cn, go, neon), providers + ProviderInstance("pi", "pi", "Pi"), cn, emptyMap(), true,
+                    {}, { picked = it }, { _, _ -> }, canWriteSettings = true,
+                    onToggleFavorite = { key, favorite -> if (favorite) starred = key },
+                )
+            }
+        }
+        compose.onNodeWithText("minimax-cn").assertIsDisplayed().assertIsSelected()
+        compose.onNodeWithText("opencode-go").assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(go, picked) }
+        compose.onNodeWithContentDescription("Favourite MiniMax M4 · opencode-go").performClick()
+        compose.runOnIdle { assertEquals(ModelKey.of(go), starred) }
+    }
 
     @Test fun phoneShowsRailDefaultBadgeAndExpandableOptions() {
         val optionCalls = mutableListOf<Pair<String, Any>>()

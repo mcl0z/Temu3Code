@@ -51,7 +51,10 @@ private val commandLine = Regex("^(?:[$>]\\s*|(?:adb|cat|ls|cp|mv|rm|chmod|chown
 
 /** Only assistant prose supplies inferred references. Structured attachments retain their metadata. */
 fun ConversationMessage.remoteFiles(): List<RemoteFileReference> {
-    if (role != "assistant") return attachments.distinctBy { it.identity }
+    // Inferred paths must begin with a slash, possibly percent-encoded in a link.
+    if (role != "assistant" || ('/' !in text && '%' !in text)) {
+        return attachments.distinctBy { it.identity }
+    }
     val candidates = mutableListOf<Pair<Int, String>>()
     // Keep offsets while masking code fences, inline code and destinations from the plain-text pass.
     val visible = maskedProse(text)

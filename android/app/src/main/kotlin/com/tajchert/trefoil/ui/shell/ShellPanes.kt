@@ -1,7 +1,7 @@
 package com.tajchert.trefoil.ui.shell
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.Orientation
@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -33,17 +33,23 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import com.tajchert.trefoil.ui.EmphasizedAccelerate
 import com.tajchert.trefoil.ui.Tf
+import com.tajchert.trefoil.ui.TfMotion
 import com.tajchert.trefoil.ui.adaptive.AdaptiveSpec
 import com.tajchert.trefoil.ui.adaptive.HingeAt
 import com.tajchert.trefoil.ui.adaptive.PaneWidths
@@ -53,9 +59,8 @@ import com.tajchert.trefoil.ui.adaptive.TwoPaneState
 import com.tajchert.trefoil.ui.adaptive.horizontalResizePointer
 import com.tajchert.trefoil.ui.adaptive.rememberTwoPaneState
 import com.tajchert.trefoil.ui.rememberAnimationsOff
-import com.tajchert.trefoil.ui.sidePanelExpandEnter
-import com.tajchert.trefoil.ui.sidePanelShrinkExit
 import com.tajchert.trefoil.ui.tr
+import kotlin.math.roundToInt
 
 /**
  * The saved list pane state. The width follows the policy default (rotation, fold, unfold) until the user drags the divider;
@@ -132,19 +137,42 @@ internal fun ShellPanes(
     val desktopChrome = LocalDesktopWindowChrome.current
     var customSidePanelWidthDp by remember { mutableStateOf(desktopChrome?.persistedRightPanelWidthDp) }
     val animationsOff = rememberAnimationsOff()
+    val panelOpen = sidePanel != null
+    val latestPanelOpen = rememberUpdatedState(panelOpen)
     // Non-state holder keeps the last rendered panel for exit transitions without writing Compose state during composition.
     val panelSnapshot = remember { SidePanelSnapshotHolder(panes.sidePanel, sidePanel) }
     if (sidePanel != null) {
         if (panes.sidePanel > 0f) panelSnapshot.width = panes.sidePanel
         panelSnapshot.content = sidePanel
     }
-    val panelVisibleState = remember { MutableTransitionState(sidePanel != null) }
-    SideEffect { panelVisibleState.targetState = sidePanel != null }
-    LaunchedEffect(panelVisibleState.isIdle, panelVisibleState.currentState, panelVisibleState.targetState, animationsOff, sidePanel == null) {
-        if (sidePanel == null && (animationsOff || (panelVisibleState.isIdle && !panelVisibleState.currentState && !panelVisibleState.targetState))) {
+    val sidePanelProgress = remember { Animatable(if (panelOpen) 1f else 0f) }
+    var panelMounted by remember { mutableStateOf(panelOpen) }
+    if (panelOpen && !panelMounted) panelMounted = true
+    LaunchedEffect(panelOpen, animationsOff) {
+        val target = if (panelOpen) 1f else 0f
+        if (animationsOff) {
+            sidePanelProgress.snapTo(target)
+        } else if (sidePanelProgress.value != target) {
+            sidePanelProgress.animateTo(
+                targetValue = target,
+                animationSpec = if (panelOpen) {
+                    TfMotion.TelegramSheetSpring
+                } else {
+                    tween(durationMillis = SIDE_PANEL_EXIT_MS, easing = EmphasizedAccelerate)
+                },
+            )
+        }
+        if (!panelOpen) {
+            panelMounted = false
             panelSnapshot.content = null
         }
     }
+    val settledOpenState = remember(animationsOff) {
+        derivedStateOf {
+            latestPanelOpen.value && (animationsOff || (!sidePanelProgress.isRunning && sidePanelProgress.value >= 0.999f))
+        }
+    }
+    val showPanelSlot = if (animationsOff) panelOpen else (panelOpen || panelMounted)
     Column(modifier.fillMaxSize().statusBarsPadding()) {
         banner()
         BoxWithConstraints(Modifier.weight(1f)) {
@@ -167,27 +195,20 @@ internal fun ShellPanes(
                     else -> AdaptiveSpec.TwoPaneEndMinWidth.dp
                 }
             }
-            Row(Modifier.fillMaxSize()) {
-                TfTwoPane(
-                    state = shown,
-                    defaultStartWidth = policy.defaultListWidth.dp,
-                    start = list,
-                    end = {
-                        Box(if (listOnly) Modifier.clearAndSetSemantics {}.focusProperties { onEnter = { cancelFocusChange() } }.focusGroup() else Modifier) { detailContent() }
-                    },
-                    modifier = Modifier.weight(1f),
-                    minStartWidth = policy.minListWidth.dp,
-                    maxStartWidth = if (listOnly) FullWidth else policy.maxListWidth.dp,
-                    collapseBelow = if (policy.listCollapsible && transient == TransientList.None) AdaptiveSpec.ListCollapseBelow.dp else null,
-                    locked = policy.dividerLocked || transient != TransientList.None,
-                    showDivider = !listOnly,
-                    dividerLabel = tr("Resize thread list", "调整对话列表宽度"),
-                    minEndWidth = effectiveMinEndWidth,
-                    dividerTraversalIndex = (PaneOrder.List + PaneOrder.Detail) / 2,
-                    onWidthCommitted = { width -> desktopChrome?.onPersistLeftSidebarWidthDp?.invoke(width.value) },
-                )
-                if (animationsOff) {
-                    if (sidePanel != null) {
+            val activePanel = sidePanel ?: panelSnapshot.content
+            val dockedPanel: (@Composable () -> Unit)? = if (showPanelSlot && activePanel != null && effectiveSideWidthDp > 0f) {
+                {
+                    Row(
+                        if (!panelOpen) {
+                            Modifier
+                                .fillMaxHeight()
+                                .clearAndSetSemantics {}
+                                .focusProperties { canFocus = false; onEnter = { cancelFocusChange() } }
+                                .focusGroup()
+                        } else {
+                            Modifier.fillMaxHeight()
+                        },
+                    ) {
                         SidePanelResizeDivider(
                             currentWidth = effectiveSideWidthDp.dp,
                             defaultWidth = defaultSideWidthDp.dp,
@@ -210,46 +231,37 @@ internal fun ShellPanes(
                                 desktopChrome?.onPersistRightPanelWidthDp?.invoke(defaultSideWidthDp)
                             },
                         )
-                        Box(Modifier.width(effectiveSideWidthDp.dp).fillMaxHeight()) { sidePanel() }
-                    }
-                } else {
-                    AnimatedVisibility(
-                        visibleState = panelVisibleState,
-                        enter = sidePanelExpandEnter(animationsOff),
-                        exit = sidePanelShrinkExit(animationsOff),
-                        label = "sidePanelVisibility",
-                    ) {
-                        val activePanel = sidePanel ?: panelSnapshot.content
-                        if (activePanel != null && effectiveSideWidthDp > 0f) {
-                            Row(Modifier.fillMaxHeight()) {
-                                SidePanelResizeDivider(
-                                    currentWidth = effectiveSideWidthDp.dp,
-                                    defaultWidth = defaultSideWidthDp.dp,
-                                    minWidth = minSideWidthDp.dp,
-                                    maxWidth = maxDragSideWidthDp.dp,
-                                    onDragStart = {
-                                        if (sidePanelMaximized) {
-                                            customSidePanelWidthDp = effectiveSideWidthDp
-                                            onSidePanelMaximizedChange?.invoke(false)
-                                        }
-                                    },
-                                    onWidthChange = { w -> customSidePanelWidthDp = w.value },
-                                    onWidthCommitted = { w ->
-                                        customSidePanelWidthDp = w.value
-                                        desktopChrome?.onPersistRightPanelWidthDp?.invoke(w.value)
-                                    },
-                                    onResetDefault = {
-                                        onSidePanelMaximizedChange?.invoke(false)
-                                        customSidePanelWidthDp = null
-                                        desktopChrome?.onPersistRightPanelWidthDp?.invoke(defaultSideWidthDp)
-                                    },
-                                )
-                                Box(Modifier.width(effectiveSideWidthDp.dp).fillMaxHeight()) { activePanel() }
-                            }
-                        }
+                        Box(Modifier.width(effectiveSideWidthDp.dp).fillMaxHeight()) { activePanel() }
                     }
                 }
+            } else {
+                null
             }
+            SidePanelDockLayout(
+                main = {
+                    TfTwoPane(
+                        state = shown,
+                        defaultStartWidth = policy.defaultListWidth.dp,
+                        start = list,
+                        end = {
+                            Box(if (listOnly) Modifier.clearAndSetSemantics {}.focusProperties { onEnter = { cancelFocusChange() } }.focusGroup() else Modifier) { detailContent() }
+                        },
+                        minStartWidth = policy.minListWidth.dp,
+                        maxStartWidth = if (listOnly) FullWidth else policy.maxListWidth.dp,
+                        collapseBelow = if (policy.listCollapsible && transient == TransientList.None) AdaptiveSpec.ListCollapseBelow.dp else null,
+                        locked = policy.dividerLocked || transient != TransientList.None,
+                        showDivider = !listOnly,
+                        dividerLabel = tr("Resize thread list", "调整对话列表宽度"),
+                        minEndWidth = effectiveMinEndWidth,
+                        dividerTraversalIndex = (PaneOrder.List + PaneOrder.Detail) / 2,
+                        onWidthCommitted = { width -> desktopChrome?.onPersistLeftSidebarWidthDp?.invoke(width.value) },
+                    )
+                },
+                panel = dockedPanel,
+                progress = { if (animationsOff) (if (latestPanelOpen.value) 1f else 0f) else sidePanelProgress.value },
+                isSettledOpen = { settledOpenState.value },
+                modifier = Modifier.fillMaxSize(),
+            )
         }
     }
 }
@@ -335,9 +347,73 @@ internal fun rememberMovableSurface(content: @Composable (Modifier) -> Unit): @C
     return remember { movableContentOf { modifier: Modifier -> current(modifier) } }
 }
 
+/**
+ * Slides the docked side panel in and out without resizing [main] on every animation frame.
+ * During enter/exit transitions [main] stays locked at the full width while the panel overlays from the trailing edge;
+ * [main] commits to `total - panelWidth` only once the open animation has settled.
+ */
+@Composable
+private fun SidePanelDockLayout(
+    main: @Composable () -> Unit,
+    panel: (@Composable () -> Unit)?,
+    progress: () -> Float,
+    isSettledOpen: () -> Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Layout(
+        content = {
+            main()
+            if (panel != null) {
+                Box(
+                    Modifier
+                        .fillMaxHeight()
+                        .graphicsLayer { alpha = progress().coerceIn(0f, 1f) },
+                ) {
+                    panel()
+                }
+            }
+        },
+        modifier = modifier.clipToBounds(),
+    ) { measurables, constraints ->
+        val total = constraints.maxWidth
+        val height = constraints.maxHeight
+        val panelPlaceable = if (panel != null) {
+            measurables.getOrNull(1)?.measure(
+                Constraints(
+                    minWidth = 0,
+                    maxWidth = total,
+                    minHeight = constraints.minHeight,
+                    maxHeight = height,
+                ),
+            )
+        } else {
+            null
+        }
+        val panelTotalPx = panelPlaceable?.width ?: 0
+        val mainWidth = if (panelPlaceable != null && isSettledOpen()) (total - panelTotalPx).coerceAtLeast(0) else total
+        val mainPlaceable = measurables[0].measure(
+            Constraints(
+                minWidth = mainWidth,
+                maxWidth = mainWidth,
+                minHeight = constraints.minHeight,
+                maxHeight = height,
+            ),
+        )
+        layout(total, height) {
+            mainPlaceable.placeRelative(0, 0)
+            if (panelPlaceable != null) {
+                val clamped = progress().coerceIn(0f, 1f)
+                val panelX = total - (panelTotalPx * clamped).roundToInt()
+                panelPlaceable.placeRelative(panelX, 0)
+            }
+        }
+    }
+}
+
 private class SidePanelSnapshotHolder(
     var width: Float,
     var content: (@Composable () -> Unit)?,
 )
 
+private const val SIDE_PANEL_EXIT_MS = 190
 private val FullWidth = 10_000.dp

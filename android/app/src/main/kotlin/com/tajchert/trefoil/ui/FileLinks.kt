@@ -10,12 +10,8 @@ import com.tajchert.trefoil.core.model.TurnFile
 import com.tajchert.trefoil.core.model.findLatestTurnChangingFile
 import com.tajchert.trefoil.core.model.workspaceFileLinkPath
 
-/**
- * Tappable file links of a conversation. [resolve] gives the workspace path a markdown destination names, or null when
- * it is not a file inside the workspace (the link then stays plain text). [open] only ever shows an in-app view: it
- * never goes to the platform's URI handler.
- */
-internal class FileLinks(val resolve: (String) -> String?, val open: (String) -> Unit)
+/** Resolves a Markdown destination to an in-app action. Never dispatch local paths to a platform URI handler. */
+internal class FileLinks(val actionFor: (String) -> (() -> Unit)?)
 
 internal val LocalFileLinks = compositionLocalOf<FileLinks?> { null }
 
@@ -36,9 +32,13 @@ internal fun rememberFileLinks(
     val hasViewer = openViewer != null
     // Without a viewer the checkpoints decide what is a link, so a new or reverted turn redraws them.
     return remember(cwd, hasViewer, if (hasViewer) Unit else checkpoints) {
-        if (cwd == null) null else FileLinks(
-            resolve = { href -> workspaceFileLinkPath(href, cwd)?.takeIf { hasViewer || findLatestTurnChangingFile(turns, it) != null } },
-            open = { path -> findLatestTurnChangingFile(turns, path)?.let { diff(it) } ?: viewer?.invoke(path) ?: Unit },
-        )
+        if (cwd == null) null else FileLinks { href ->
+            val path = workspaceFileLinkPath(href, cwd) ?: return@FileLinks null
+            if (!hasViewer && findLatestTurnChangingFile(turns, path) == null) return@FileLinks null
+            val action: () -> Unit = {
+                findLatestTurnChangingFile(turns, path)?.let { diff(it) } ?: viewer?.invoke(path) ?: Unit
+            }
+            action
+        }
     }
 }

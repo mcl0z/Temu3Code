@@ -22,6 +22,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
+import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermission
@@ -36,6 +37,7 @@ import java.security.spec.X509EncodedKeySpec
 import java.util.EnumSet
 import java.util.Properties
 import java.util.UUID
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.crypto.AEADBadTagException
@@ -139,30 +141,39 @@ class DesktopSecretBox(
     }
 }
 
+private val SUPPORTS_POSIX_PERMISSIONS: Boolean = runCatching {
+    FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
+}.getOrDefault(false)
+
+private val IS_WINDOWS_OS: Boolean =
+    System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)
+
+private val OWNER_ONLY_DIR_PERMS = EnumSet.of(
+    PosixFilePermission.OWNER_READ,
+    PosixFilePermission.OWNER_WRITE,
+    PosixFilePermission.OWNER_EXECUTE,
+)
+
+private val OWNER_ONLY_FILE_PERMS = EnumSet.of(
+    PosixFilePermission.OWNER_READ,
+    PosixFilePermission.OWNER_WRITE,
+)
+
 internal fun ensurePrivateDirectory(dir: File) {
     if (!dir.exists()) dir.mkdirs()
+    if (!SUPPORTS_POSIX_PERMISSIONS) return
     runCatching {
-        Files.setPosixFilePermissions(
-            dir.toPath(),
-            EnumSet.of(
-                PosixFilePermission.OWNER_READ,
-                PosixFilePermission.OWNER_WRITE,
-                PosixFilePermission.OWNER_EXECUTE,
-            ),
-        )
+        Files.setPosixFilePermissions(dir.toPath(), OWNER_ONLY_DIR_PERMS)
     }
 }
 
 internal fun applyOwnerOnlyPermissions(file: File) {
+    if (!SUPPORTS_POSIX_PERMISSIONS) return
     runCatching {
-        Files.setPosixFilePermissions(
-            file.toPath(),
-            EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
-        )
+        Files.setPosixFilePermissions(file.toPath(), OWNER_ONLY_FILE_PERMS)
     }.onFailure {
         file.setReadable(false, false)
         file.setWritable(false, false)
-        file.setExecutable(false, false)
         file.setReadable(true, true)
         file.setWritable(true, true)
     }
@@ -171,17 +182,17 @@ internal fun applyOwnerOnlyPermissions(file: File) {
 internal fun atomicWriteBytes(target: File, bytes: ByteArray, ownerOnly: Boolean = true) {
     val parent = target.parentFile
     if (parent != null) ensurePrivateDirectory(parent)
+    val enforceOwnerOnly = ownerOnly && SUPPORTS_POSIX_PERMISSIONS
     val temp = Files.createTempFile((parent ?: File(".")).toPath(), ".${target.name}.", ".tmp").toFile()
     try {
-        if (ownerOnly) applyOwnerOnlyPermissions(temp)
+        if (enforceOwnerOnly) applyOwnerOnlyPermissions(temp)
         temp.writeBytes(bytes)
-        if (ownerOnly) applyOwnerOnlyPermissions(temp)
-        runCatching {
+        try {
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        }.onFailure {
+        } catch (_: Exception) {
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            if (enforceOwnerOnly) applyOwnerOnlyPermissions(target)
         }
-        if (ownerOnly) applyOwnerOnlyPermissions(target)
     } finally {
         if (temp.exists()) runCatching { temp.delete() }
     }
@@ -598,6 +609,37 @@ object DesktopComposerDraftStore {
     }
 }
 
+/** Caller holds the store lock when scheduling. Edits during a write enqueue one more snapshot. */
+private class DesktopPropertiesWriter(
+    private val file: File,
+    private val lock: Any,
+    private val props: Properties,
+    private val title: String,
+    private val executor: ExecutorService,
+) {
+    private var pending = false
+
+    fun scheduleLocked() {
+        if (pending) return
+        pending = true
+        executor.execute {
+            val snapshot = synchronized(lock) {
+                pending = false
+                props.clone() as Properties
+            }
+            runCatching {
+                val out = ByteArrayOutputStream()
+                out.writer(Charsets.UTF_8).use { snapshot.store(it, title) }
+                atomicWriteBytes(file, out.toByteArray(), ownerOnly = true)
+            }
+        }
+    }
+
+    fun flushSync(timeoutMs: Long) {
+        runCatching { executor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS) }
+    }
+}
+
 /**
  * Lightweight atomic [Properties]-backed preferences store for Desktop.
  */
@@ -607,6 +649,7 @@ class DesktopPrefs(
     private val file = File(dataDir, "prefs.properties")
     private val lock = Any()
     private val props = Properties()
+    private val writer = DesktopPropertiesWriter(file, lock, props, "Trefoil Desktop Preferences", writerExecutor)
 
     init {
         synchronized(lock) {
@@ -644,7 +687,7 @@ class DesktopPrefs(
         get() = synchronized(lock) {
             props.getProperty(KEY_CLIENT_ACTIVITY_ID)?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString().also {
                 props.setProperty(KEY_CLIENT_ACTIVITY_ID, it)
-                flushLocked()
+                writer.scheduleLocked()
             }
         }
 
@@ -662,7 +705,7 @@ class DesktopPrefs(
         synchronized(lock) {
             if (props.getProperty(key) == value) return
             if (value == null) props.remove(key) else props.setProperty(key, value)
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
@@ -675,7 +718,7 @@ class DesktopPrefs(
             val encoded = value.toString()
             if (props.getProperty(key) == encoded) return
             props.setProperty(key, encoded)
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
@@ -688,7 +731,7 @@ class DesktopPrefs(
             val encoded = value.toString()
             if (props.getProperty(key) == encoded) return
             props.setProperty(key, encoded)
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
@@ -703,30 +746,15 @@ class DesktopPrefs(
             if (edited == snapshot) return
             props.clear()
             edited.forEach { (k, v) -> props.setProperty(k, v) }
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
     fun remove(key: String) = synchronized(lock) {
-        if (props.remove(key) != null) flushLocked()
+        if (props.remove(key) != null) writer.scheduleLocked()
     }
 
-    fun flushSync(timeoutMs: Long = 1_500L) {
-        runCatching {
-            writerExecutor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
-        }
-    }
-
-    private fun flushLocked() {
-        val out = ByteArrayOutputStream()
-        out.writer(Charsets.UTF_8).use { writer ->
-            props.store(writer, "Trefoil Desktop Preferences")
-        }
-        val bytes = out.toByteArray()
-        writerExecutor.execute {
-            runCatching { atomicWriteBytes(file, bytes, ownerOnly = true) }
-        }
-    }
+    fun flushSync(timeoutMs: Long = 1_500L) = writer.flushSync(timeoutMs)
 
     companion object {
         private const val KEY_LAST_ENVIRONMENT_ID = "lastEnvironmentId"
@@ -757,6 +785,7 @@ class DesktopPaneLayoutStore(
     private val file = File(dataDir, "desktop-pane-layout.properties")
     private val lock = Any()
     private val props = Properties()
+    private val writer = DesktopPropertiesWriter(file, lock, props, "Trefoil Desktop Pane Layout", writerExecutor)
 
     init {
         synchronized(lock) {
@@ -775,7 +804,7 @@ class DesktopPaneLayoutStore(
         synchronized(lock) {
             if (props.getProperty(KEY_LEFT_WIDTH) == sanitized) return
             if (sanitized == null) props.remove(KEY_LEFT_WIDTH) else props.setProperty(KEY_LEFT_WIDTH, sanitized)
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
@@ -788,20 +817,11 @@ class DesktopPaneLayoutStore(
         synchronized(lock) {
             if (props.getProperty(KEY_RIGHT_WIDTH) == sanitized) return
             if (sanitized == null) props.remove(KEY_RIGHT_WIDTH) else props.setProperty(KEY_RIGHT_WIDTH, sanitized)
-            flushLocked()
+            writer.scheduleLocked()
         }
     }
 
-    private fun flushLocked() {
-        val out = ByteArrayOutputStream()
-        out.writer(Charsets.UTF_8).use { writer ->
-            props.store(writer, "Trefoil Desktop Pane Layout")
-        }
-        val bytes = out.toByteArray()
-        writerExecutor.execute {
-            runCatching { atomicWriteBytes(file, bytes, ownerOnly = true) }
-        }
-    }
+    fun flushSync(timeoutMs: Long = 1_500L) = writer.flushSync(timeoutMs)
 
     private companion object {
         const val KEY_LEFT_WIDTH = "left_sidebar_width_dp"
@@ -812,6 +832,82 @@ class DesktopPaneLayoutStore(
                 Thread(task, "trefoil-desktop-pane-layout").apply { isDaemon = true }
             }
         }
+    }
+}
+
+internal enum class DesktopRenderApi(val propertyValue: String, val skikoValue: String?) {
+    AUTO("AUTO", null),
+    DIRECT3D("DIRECT3D", "DIRECT3D"),
+    OPENGL("OPENGL", "OPENGL");
+
+    companion object {
+        fun fromProperty(raw: String?): DesktopRenderApi = when (raw?.trim()?.uppercase(java.util.Locale.ROOT)) {
+            DIRECT3D.propertyValue -> DIRECT3D
+            OPENGL.propertyValue -> OPENGL
+            else -> AUTO
+        }
+    }
+}
+
+internal data class DesktopRenderConfig(
+    val renderApi: DesktopRenderApi = DesktopRenderApi.AUTO,
+    val d3dSyncLiveResize: Boolean = false,
+)
+
+/**
+ * Lightweight startup rendering config stored in `desktop-render.properties`.
+ * Read before Compose/AWT window initialization and updated from Desktop Diagnostics.
+ */
+internal class DesktopRenderConfigStore(
+    dataDir: File = defaultDesktopDataDir(),
+) {
+    private val file = File(dataDir, RENDER_CONFIG_FILE)
+    private val lock = Any()
+
+    fun load(): DesktopRenderConfig = synchronized(lock) {
+        if (!file.isFile) return@synchronized DesktopRenderConfig()
+        runCatching {
+            val props = Properties()
+            file.bufferedReader(Charsets.UTF_8).use { props.load(it) }
+            DesktopRenderConfig(
+                renderApi = DesktopRenderApi.fromProperty(props.getProperty(KEY_RENDER_API)),
+                d3dSyncLiveResize = props.getProperty(KEY_D3D_SYNC_LIVE_RESIZE)?.trim()?.toBooleanStrictOrNull() ?: false,
+            )
+        }.getOrDefault(DesktopRenderConfig())
+    }
+
+    fun save(config: DesktopRenderConfig) = synchronized(lock) {
+        val props = Properties().apply {
+            setProperty(KEY_RENDER_API, config.renderApi.propertyValue)
+            setProperty(KEY_D3D_SYNC_LIVE_RESIZE, config.d3dSyncLiveResize.toString())
+        }
+        val out = ByteArrayOutputStream()
+        out.writer(Charsets.UTF_8).use { props.store(it, "Temu3Code Desktop Render Settings") }
+        atomicWriteBytes(file, out.toByteArray(), ownerOnly = false)
+    }
+
+    companion object {
+        internal const val RENDER_CONFIG_FILE = "desktop-render.properties"
+        internal const val KEY_RENDER_API = "render_api"
+        internal const val KEY_D3D_SYNC_LIVE_RESIZE = "d3d_sync_live_resize"
+        internal const val SKIKO_RENDER_API_PROP = "skiko.renderApi"
+        internal const val SKIKO_D3D_SYNC_LIVE_RESIZE_PROP = "skiko.rendering.windows.direct3DSynchronousLiveResize"
+    }
+}
+
+internal fun applyDesktopRenderProperties(
+    config: DesktopRenderConfig,
+    properties: Properties = System.getProperties(),
+    isWindows: Boolean = IS_WINDOWS_OS,
+) {
+    config.renderApi.skikoValue?.let { api ->
+        properties.putIfAbsent(DesktopRenderConfigStore.SKIKO_RENDER_API_PROP, api)
+    }
+    if (isWindows) {
+        properties.putIfAbsent(
+            DesktopRenderConfigStore.SKIKO_D3D_SYNC_LIVE_RESIZE_PROP,
+            config.d3dSyncLiveResize.toString(),
+        )
     }
 }
 

@@ -11,6 +11,7 @@ import com.tajchert.trefoil.core.model.NewThreadDefaults
 import com.tajchert.trefoil.core.model.REASONING_OPTION_IDS
 import com.tajchert.trefoil.core.model.RuntimeMode
 import com.tajchert.trefoil.core.model.ThreadEnvMode
+import com.tajchert.trefoil.core.model.TextGenerator
 import com.tajchert.trefoil.core.protocol.objects
 import com.tajchert.trefoil.core.protocol.string
 import kotlinx.serialization.json.JsonArray
@@ -90,6 +91,22 @@ internal fun modelDefault(element: JsonElement?): ModelDefault? {
 
 private fun JsonObject.literal(key: String): String? = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
+/** Keep disabled IDs too: a registered generator shadows a provider with the same ID. */
+internal fun textGenerators(value: JsonElement?): Map<String, TextGenerator> =
+    (value as? JsonObject).orEmpty().filterKeys { it.isNotBlank() }.mapValues { (id, raw) ->
+        val config = raw as? JsonObject
+        val label = config?.literal("label")?.trim()?.takeIf { it.isNotEmpty() } ?: id
+        val enabled = config != null && ("enabled" !in config || config["enabled"] == JsonPrimitive(true))
+        TextGenerator(label, enabled)
+    }
+
+internal fun textGeneratorModels(id: String, reply: JsonObject): List<ModelOption> =
+    (reply["models"] as? JsonArray ?: error("Missing text generator model list")).mapNotNull { value ->
+        val model = value as? JsonObject ?: return@mapNotNull null
+        val slug = model.literal("id")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        ModelOption(id, slug, model.literal("name")?.trim()?.takeIf { it.isNotEmpty() } ?: slug)
+    }.distinctBy { it.model }
+
 /**
  * New-thread defaults from `server.getConfig` `settings`: the environment's `defaultModelSelection` and each project's
  * `projectSettingsOverrides` entry (the server already folds legacy project-row defaults into it). Unknown runtime
@@ -118,6 +135,9 @@ internal fun catalogModelOption(instanceId: String, modes: List<RuntimeMode>, mo
     shortName = model.text("shortName"), subProvider = model.text("subProvider"),
     isLegacy = model.isTrue("isLegacy"), isDefault = model.isTrue("isDefault"), badge = model.text("badge"), isCustom = model.isTrue("isCustom"),
     notice = model.text("notice"),
+    aliases = (model["aliases"] as? JsonArray).orEmpty().mapNotNull {
+        (it as? JsonPrimitive)?.takeIf { alias -> alias.isString }?.content?.trim()?.takeIf(String::isNotEmpty)
+    },
 )
 
 /**

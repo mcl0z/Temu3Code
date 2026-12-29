@@ -12,6 +12,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.session.withRowUpdate
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -32,6 +33,38 @@ class ThreadSwitchTest {
         connection = ConnectionStatus.Connected, canWrite = false, projects = listOf(Project("p", "app")),
         threads = listOf(ThreadSummary("t", "p", "Long thread")), selectedThreadId = "t", messages = messages,
     )
+
+    @Test fun slideUsesCurrentActivitySnapshotEvenWhenMessagesAreUnchanged() {
+        val memo = TimelineFoldMemo()
+        val turn = listOf(
+            ConversationMessage("u", "user", "Prompt", runId = "r", ordinal = 0),
+            ConversationMessage("a", "assistant", "Answer", runId = "r", ordinal = 2),
+        )
+        val stale = memo.fold("t", turn, emptyList(), null, emptyList())
+        val activities = listOf(ToolActivity("tool", "command_execution", "ls", runId = "r", ordinal = 1, status = "completed"))
+        val preview = foldSlidePreviewTimeline(memo, "t", turn, activities, null, emptyList(), emptyList())
+        val settled = memo.fold("t", turn, activities, null, emptyList())
+        assertNotEquals(stale, settled)
+        assertEquals(settled, preview)
+    }
+
+    @Test fun slideKeepsEarlierCompletedPlanBetweenPromptAndReply() {
+        val plan = ToolActivity(
+            "plan", "todo_list", "Plan", ordinal = 1, status = "completed", runId = "r",
+            todoList = TodoListItem("plan", listOf(TodoStep("step", "Read", "completed"))),
+        )
+        val turns = listOf(
+            ConversationMessage("u", "user", "Prompt", ordinal = 0, runId = "r"),
+            ConversationMessage("a", "assistant", "Answer", ordinal = 2, runId = "r"),
+            ConversationMessage("next", "user", "Next", ordinal = 3),
+        )
+        val activities = listOf(plan)
+        assertNull(resolveDockedTodoActivity(activities, turns, null, emptyList()))
+        val preview = foldSlidePreviewTimeline(null, "t", turns, activities, null, emptyList(), emptyList())
+        val settled = foldConversationTimeline(conversationTimeline(turns, activities), null, emptyList())
+        assertNotEquals(foldConversationTimeline(conversationTimeline(turns, emptyList()), null, emptyList()), settled)
+        assertEquals(settled, preview)
+    }
 
     @Test fun cachedRowsAreLaidOutAtTheEndInTheFirstFrame() {
         compose.mainClock.autoAdvance = false
@@ -104,6 +137,36 @@ class ThreadSwitchTest {
         val assistant = ConversationEntry.Message(ConversationMessage("a", "assistant", "b"))
         val tool = ConversationEntry.Activities(listOf(ToolActivity("t", "command", "ls")))
         assertEquals(3, setOf(timelineContentType(user), timelineContentType(assistant), timelineContentType(tool)).size)
+    }
+
+    @Test fun streamingDeltaDoesNotRepeatedlyCompareTheMessageHistory() {
+        val history = List(1_000) { i -> ConversationMessage("row$i", if (i % 2 == 0) "user" else "assistant", "Line $i", ordinal = i) }
+        var reads = 0
+        val tail = ConversationMessage("live", "assistant", "", ordinal = history.size, runId = "active", streaming = true)
+        val rows = object : AbstractList<ConversationMessage>() {
+            override val size = history.size + 1
+            override fun get(index: Int): ConversationMessage {
+                reads++
+                return if (index == history.size) tail else history[index]
+            }
+        }
+        fun snapshot(text: String) = rows.withRowUpdate(history.size, tail.copy(text = text))
+        val memo = TimelineFoldMemo()
+        var shown by mutableStateOf(state.copy(messages = snapshot("First"), activeRunId = "active"),
+            androidx.compose.runtime.referentialEqualityPolicy())
+        compose.setContent {
+            androidx.compose.runtime.CompositionLocalProvider(LocalTimelineFoldMemo provides memo) {
+                TrefoilTheme { Conversation(shown, {}, {}, { _, _, _ -> }) }
+            }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle {
+            reads = 0
+            shown = shown.copy(messages = snapshot("First update"))
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("First update", substring = true).assertExists()
+        assertTrue("history row reads per delta: $reads", reads < history.size)
     }
 
     @Test fun foldMemoFastPatchesStreamingTailPreservingEarlierEntries() {

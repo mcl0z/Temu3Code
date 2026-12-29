@@ -1,14 +1,14 @@
 package com.tajchert.trefoil.ui.platform
 
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
 
 /** Window dimensions provided on Desktop; Android reads LocalConfiguration instead. */
 @Immutable
 data class DesktopWindowMetrics(val widthDp: Int = 1280, val heightDp: Int = 820)
 
-internal val LocalDesktopWindowMetrics = staticCompositionLocalOf { DesktopWindowMetrics() }
+internal val LocalDesktopWindowMetrics = compositionLocalOf { DesktopWindowMetrics() }
 
 /** Pure-Kotlin thread-safe byte-weighted LRU cache (replaces android.util.LruCache across Android & Desktop). */
 internal class PlatformLruCache<K : Any, V : Any>(

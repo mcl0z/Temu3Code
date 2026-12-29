@@ -2,10 +2,12 @@ package com.tajchert.trefoil.ui
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
@@ -66,7 +68,9 @@ class ResumeForkUiTest {
     private val forked = mutableListOf<Pair<ThreadTarget, ThreadForkPoint>>()
     private var resumeKeys by mutableStateOf(emptySet<String>())
     private var state by mutableStateOf(base)
-    private var forkState by mutableStateOf(ForkState())
+    private val guard = ForkGuard()
+    private val folderDrop = ComposerFolderDrop()
+    private var stored = ""
 
     private fun show(initial: ClientState, draft: ThreadDraft? = null) {
         state = initial
@@ -75,13 +79,16 @@ class ResumeForkUiTest {
 
     @androidx.compose.runtime.Composable
     private fun Content(draft: ThreadDraft? = null) {
+        val forkState by guard.state.collectAsState()
         val forkUi = ForkUi(
             state = forkState,
-            start = { target, point -> forked += target to point; forkState = ForkState(inFlight = true) },
-            consume = { forkState = forkState.copy(created = null) },
-            leave = { forkState = forkState.copy(left = true) },
+            start = { target, point -> if (guard.begin(target, point.messageId)) forked += target to point },
         )
-        CompositionLocalProvider(LocalForkUi provides forkUi) {
+        CompositionLocalProvider(
+            LocalForkUi provides forkUi,
+            LocalComposerFolderDrop provides folderDrop,
+            LocalConversationExtras provides ConversationExtrasUi(onForkThread = { Result.success("fork") }),
+        ) {
             MaterialTheme {
                 Conversation(
                     rawState = state,
@@ -93,7 +100,8 @@ class ResumeForkUiTest {
                     queueOperationKeys = resumeKeys,
                     resumeOperationKeys = resumeKeys,
                     onResumeThread = { target, run -> resumes += target to run },
-                    onForkFromPoint = { target, point -> forked += target to point },
+                    onForkFromPoint = forkUi.start,
+                    composerDrafts = ComposerDraftUi(updateText = { _, text -> stored = text }),
                 )
             }
         }
@@ -131,12 +139,55 @@ class ResumeForkUiTest {
         count("Stop", 1)
     }
 
+    @Test fun folderDropUsesLiveEditorAndPersistsOnlyForMatchingConversation() {
+        show(base)
+        field().performTextInput("look")
+        compose.runOnIdle {
+            assertFalse(folderDrop.insert("other", "p", "wrong"))
+            assertFalse(folderDrop.insert("env", "other", "wrong"))
+            assertTrue(folderDrop.insert("env", "p", "\"C:\\My Folder\""))
+            assertEquals("look \"C:\\My Folder\"", stored)
+        }
+        field().assertTextContains("look \"C:\\My Folder\"")
+        field().performTextInput("!")
+        compose.runOnIdle { assertTrue(stored.contains("\"C:\\My Folder\"")) }
+    }
+
+    @Test fun folderDropTargetsOnlyTheCurrentNewThreadDraft() {
+        val draft = ThreadDraft("proj", ModelOption("instance", "model"))
+        show(base, draft)
+        compose.runOnIdle {
+            assertFalse(folderDrop.insert("env", "p", "wrong"))
+            assertTrue(folderDrop.insert("env", draftComposerKey(draft), "/folder"))
+            assertEquals("/folder", stored)
+        }
+        field().assertTextContains("/folder")
+    }
+
+    @Test fun providerChildDoesNotFallBackToLegacyRunFork() {
+        val withRun = forkable.copy(messages = base.messages.map { it.copy(runId = "r1") })
+        show(withRun.copy(threads = listOf(base.threads.single().copy(
+            parentThreadId = "parent", relationshipToParent = "subagent", creationSource = "provider",
+        ))))
+        compose.onNodeWithText("Done").assertExists()
+        compose.onNodeWithTag("fork-reply-button:a1").assertDoesNotExist()
+        compose.onNodeWithTag("fork-message-a1").assertDoesNotExist()
+        state = withRun.copy(forkPoint = null)
+        compose.onNodeWithTag("fork-message-a1").assertExists()
+    }
+
     @Test fun forkFromReplyRunsWhenIdleAndWaitsWhileARunIsActive() {
         show(forkable)
         compose.onNodeWithTag("fork-reply-button:a1").assertIsEnabled().performClick()
         compose.runOnIdle {
             assertEquals(listOf(ThreadTarget("env", "p") to ThreadForkPoint("p", "r1", "a1")), forked)
         }
+        button("Forking conversation…").assertIsNotEnabled()
+        compose.runOnIdle {
+            assertFalse(guard.begin())
+            guard.finish()
+        }
+        compose.onNodeWithTag("fork-reply-button:a1").assertIsEnabled()
         // The reply has no run, so as in T3 it keeps its actions while a run is active; forking waits.
         val blocked = forkable.copy(activeRunId = "r2", queueHeld = true)
         state = blocked

@@ -194,6 +194,8 @@ data class ClientAppearanceSettings(
     val timestampFormat: TimestampFormatMode = TimestampFormatMode.System,
     val sideThreadOpenMode: SideThreadOpenMode = SideThreadOpenMode.Auto,
     val todoBarTucked: Boolean = false,
+    /** Until this device makes a choice, preserve any tint supplied by an older server. */
+    val sidebarThreadGroupTint: Boolean? = null,
     val watchUiMode: WatchUiMode = WatchUiMode.Auto,
     val customUiFontName: String = "",
     val backgroundTone: AppBackgroundTone = AppBackgroundTone.ThemeDefault,
@@ -219,6 +221,7 @@ data class ClientAppearanceSettings(
         KEY_TIMESTAMP_FORMAT to timestampFormat.wire,
         KEY_SIDE_THREAD_OPEN_MODE to sideThreadOpenMode.wire,
         KEY_TODO_BAR_TUCKED to todoBarTucked.toString(),
+        KEY_GROUP_TINT to sidebarThreadGroupTint?.toString().orEmpty(),
         KEY_WATCH_UI_MODE to watchUiMode.wire,
         KEY_CUSTOM_UI_FONT_NAME to customUiFontName,
         KEY_BACKGROUND_TONE to backgroundTone.wire,
@@ -244,6 +247,7 @@ data class ClientAppearanceSettings(
         private const val KEY_CHAT_WIDTH = "chatWidth"
         private const val KEY_TIMESTAMP_FORMAT = "timestampFormat"
         private const val KEY_SIDE_THREAD_OPEN_MODE = "sideThreadOpenMode"
+        private const val KEY_GROUP_TINT = "sidebarThreadGroupTint"
         private const val KEY_TODO_BAR_TUCKED = "todoBarTucked"
         private const val KEY_WATCH_UI_MODE = "watchUiMode"
         private const val KEY_CUSTOM_UI_FONT_NAME = "customUiFontName"
@@ -281,6 +285,7 @@ data class ClientAppearanceSettings(
                 chatWidth = ChatWidthMode.fromWire(map[KEY_CHAT_WIDTH]),
                 timestampFormat = TimestampFormatMode.fromWire(map[KEY_TIMESTAMP_FORMAT]),
                 sideThreadOpenMode = SideThreadOpenMode.fromWire(map[KEY_SIDE_THREAD_OPEN_MODE]),
+                sidebarThreadGroupTint = map[KEY_GROUP_TINT]?.toBooleanStrictOrNull(),
                 todoBarTucked = map[KEY_TODO_BAR_TUCKED]?.toBooleanStrictOrNull() ?: defaults.todoBarTucked,
                 watchUiMode = WatchUiMode.fromWire(map[KEY_WATCH_UI_MODE]),
                 customUiFontName = map[KEY_CUSTOM_UI_FONT_NAME]?.trim().orEmpty().take(64),

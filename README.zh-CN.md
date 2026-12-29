@@ -8,7 +8,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/mcl0z/Temu3Code?include_prereleases&label=Release&color=2e7d32)](https://github.com/mcl0z/Temu3Code/releases)
 ![Android 10+](https://img.shields.io/badge/Android-10%2B-3ddc84?logo=android&logoColor=white)
-![Windows x64](https://img.shields.io/badge/Windows-x64%20Desktop-0078d4?logo=windows&logoColor=white)
+![Windows x64 and ARM64](https://img.shields.io/badge/Windows-x64%20%7C%20ARM64-0078d4?logo=windows&logoColor=white)
 ![Kotlin · Compose](https://img.shields.io/badge/Compose-Multiplatform-7f52ff?logo=kotlin&logoColor=white)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 
@@ -91,6 +91,8 @@
 | **Android（10+）** | `temu3code-*-release.apk` | 包名 `com.mcl0z.temu3code`，可与原版 Trefoil 同机共存 |
 | **Windows（x64 便携版）** | `Temu3Code-windows-x64-portable.zip` | 解压后双击 `Temu3Code.exe` 免安装即用 |
 | **Windows（x64 安装版）** | `Temu3Code-windows-x64.msi` | 标准安装器，支持同 UUID 覆盖升级 |
+| **Windows（ARM64 便携版）** | `Temu3Code-windows-arm64-portable.zip` | 原生支持 Windows on Arm，解压即可运行 |
+| **Windows（ARM64 安装版）** | `Temu3Code-windows-arm64.msi` | 为 Windows on Arm 的所有用户安装，需要管理员权限 |
 
 ### 2. 连接到 T3 Code 主机
 
@@ -144,10 +146,14 @@ cd android
 
 仓库内置 [`.github/workflows/release-dual.yml`](.github/workflows/release-dual.yml)：
 
-- 推送任意 `v*` 标签自动在 `windows-latest` 上构建 `Temu3Code-windows-x64-portable.zip` 与 `Temu3Code-windows-x64.msi`，并上传至同名 GitHub Release；
+- 推送 `v*` 标签后，`windows-latest` 和 `windows-11-arm` 分别构建 x64 和 ARM64 版本，各自把 ZIP 便携包和 MSI 安装包上传至对应的 GitHub Release。
 - 同时支持在 Actions 页面通过 `workflow_dispatch` 手动按需构建 Android 或 Windows 产物。
 
 ---
+
+## 设置与接口
+
+[原版设置与接口对照](docs/T3_SETTINGS_PARITY.md)列出双端设置入口、所需权限、未对接功能和复查命令。
 
 ## 项目结构
 

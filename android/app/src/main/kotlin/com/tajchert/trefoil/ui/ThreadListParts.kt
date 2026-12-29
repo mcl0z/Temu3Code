@@ -1,5 +1,6 @@
 package com.tajchert.trefoil.ui
 
+import com.tajchert.trefoil.ui.settings.LocalClientAppearance
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -31,6 +32,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -52,6 +54,8 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -192,7 +196,11 @@ internal fun ThreadListHeader(
         onLimitOrderChange != null && slice.providers.any { it.enabled && it.usageLimits?.windows?.any { w -> w.usedPercent.isFinite() } == true }
     }
     BoxWithConstraints {
-        val minHeight = if (compactHeight) 46.dp else 54.dp
+        val minHeight = when {
+            chrome != ThreadListChrome() -> if (compactHeight) 48.dp else 64.dp
+            compactHeight -> 46.dp
+            else -> 54.dp
+        }
         val listWidth = maxWidth
         val selectLabel = tr("Select threads", "批量选择")
         when {
@@ -314,6 +322,7 @@ internal fun ThreadListHeader(
                             LimitChip(
                                 arcs = arcs,
                                 onClick = openUsage,
+                                showPercent = listWidth >= LimitPercentMinWidth,
                                 onLongClick = if (canConfigureRings) ({ ringPickerOpen = true }) else null,
                             )
                         }
@@ -604,6 +613,7 @@ private fun BulkSelectionCheckCircle(checked: Boolean, enabled: Boolean, modifie
 
 /** List widths (dp) at which header details appear; shared with tests. */
 internal val RouteIconMinWidth = 340.dp
+internal val LimitPercentMinWidth = 340.dp
 internal val CollapseMinWidth = 360.dp
 
 /** Current machine: status dot + environment name + chevron. Opens Machines. */
@@ -804,7 +814,7 @@ internal fun ThreadSearchField(query: String, onQuery: (String) -> Unit, onSubmi
 }
 
 /**
- * Clean T3-desktop-inspired sidebar top chrome for desktop / wide screens (`tabletChrome == true`):
+ * Sidebar for a desktop window. Android rail and drawer panes use [ThreadListHeader].
  * Row 1: quiet machine-scope selector (no heavy green pill border) + minimal collapse/bulk actions.
  * Row 2: inline search field + compact filter dropdown (replacing stacked pill bars & multi-machine strip).
  * Optional Row 3 (only while a non-default filter or project is active): tiny active-filter summary with Clear.
@@ -964,17 +974,14 @@ internal fun DesktopThreadListChrome(
                 )
             }
             Box(Modifier.weight(1f)) {
-                val scopeHover = remember { MutableInteractionSource() }
-                val isScopeHovered by scopeHover.collectIsHoveredAsState()
                 Row(
                     Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (isScopeHovered || scopePickerExpanded) c.s2 else Color.Transparent)
+                        .background(if (scopePickerExpanded) c.s2 else Color.Transparent)
                         .drawSyncPillSweep(sweep = pillSweep, accent = c.accent, cornerRadius = 10.dp)
-                        .hoverable(scopeHover)
                         .focusRing(RoundedCornerShape(10.dp))
                         .handPointer()
-                        .clickable(role = Role.Button, onClick = onMachineClick)
+                        .desktopSidebarClickable(onClick = onMachineClick)
                         .padding(horizontal = if (pillSyncing) 8.dp else 6.dp, vertical = 5.dp)
                         .testTag("machine-scope-pill"),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1136,7 +1143,10 @@ internal fun DesktopThreadListChrome(
                             .background(if (hasActiveFilter) c.accentSoft else Color.Transparent)
                             .focusRing(RoundedCornerShape(8.dp))
                             .handPointer()
-                            .clickable(role = Role.Button, onClickLabel = filterLabel) { filterMenuOpen = true },
+                            .desktopSidebarClickable(
+                                hoverColor = if (hasActiveFilter) Color.Transparent else c.s2,
+                                onClickLabel = filterLabel,
+                            ) { filterMenuOpen = true },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -1265,7 +1275,8 @@ internal fun DesktopThreadListChrome(
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
                         .handPointer()
-                        .clickable(role = Role.Button) {
+                        .focusRing(RoundedCornerShape(4.dp))
+                        .desktopSidebarClickable {
                             onFilter(ThreadFilter.All)
                             if (onScopedProject != null) onScopedProject(null) else onProject(null)
                         }
@@ -1286,8 +1297,9 @@ internal fun ThreadFilterChips(
     project: Project?,
     onFilter: (ThreadFilter) -> Unit,
     onProject: (String?) -> Unit,
-    /** Shell chrome only. Fades the strip where it scrolls, spaces chips 6dp, tightens the chips (10dp inner padding) and the start inset (12dp) so a 336-340dp list peeks the Project chip, and centres them in the 48dp strip. */
     tabletChrome: Boolean = false,
+    groupByProjectFolder: Boolean = false,
+    onToggleGroupByProjectFolder: (() -> Unit)? = null,
     scopedProjects: List<ScopedProjectChoice>? = null,
     selectedScopedProjectKey: String? = null,
     onScopedProject: ((String?) -> Unit)? = null,
@@ -1320,7 +1332,8 @@ internal fun ThreadFilterChips(
     Row(Modifier.fillMaxWidth()
         .then(if (tabletChrome && !c.hasBackdrop) Modifier.scrollEdgeFades(scroll, c.bg, ChipFadeWidth) else Modifier)
         .horizontalScroll(scroll)
-        .padding(start = if (tabletChrome) 8.dp else 12.dp, end = if (tabletChrome) 8.dp else 12.dp, top = 2.dp, bottom = 6.dp)
+        .then(if (tabletChrome) Modifier.heightIn(min = 48.dp).padding(horizontal = 8.dp)
+            else Modifier.padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 6.dp))
         .slidingPillIndicator(pillState, filter, c.text),
         horizontalArrangement = Arrangement.spacedBy(if (tabletChrome) 5.dp else 6.dp), verticalAlignment = Alignment.CenterVertically) {
         TfChip(tr("All", "全部"), onSelectAll, allPillModifier, selected = filter == ThreadFilter.All, count = counts[ThreadFilter.All], dense = true, drawSelectedContainer = false)
@@ -1359,6 +1372,15 @@ internal fun ThreadFilterChips(
                         onClick = { onProject(item.id); projectsOpen = false })
                 }
             }
+        }
+        if (onToggleGroupByProjectFolder != null) {
+            TfChip(
+                tr("Group by project folder", "按项目文件夹分组"),
+                onToggleGroupByProjectFolder,
+                selected = groupByProjectFolder,
+                leading = { Icon(TfIcons.Folder, null, Modifier.size(16.dp)) },
+                dense = true,
+            )
         }
     }
 }
@@ -1436,9 +1458,11 @@ internal fun ProjectFolderHeader(
     val animationsOff = rememberAnimationsOff()
     val hover = remember { MutableInteractionSource() }
     val hovered by hover.collectIsHoveredAsState()
-    val arrowRotation by animateFloatAsState(
-        targetValue = if (open) 90f else 0f,
-        animationSpec = tween(durationMillis = if (animationsOff) 0 else 150, easing = FastOutSlowInEasing),
+    val desktop = LocalDesktopWindowChrome.current != null
+    val targetRotation = if (open) 90f else 0f
+    val arrowRotation = if (animationsOff) null else animateFloatAsState(
+        targetValue = targetRotation,
+        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
         label = "projectFolderArrow",
     )
     val expandedState = if (open) tr("Expanded", "已展开") else tr("Collapsed", "已折叠")
@@ -1448,10 +1472,14 @@ internal fun ProjectFolderHeader(
             .padding(horizontal = 4.dp, vertical = 1.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(if (hovered) c.s2.copy(alpha = 0.6f) else Color.Transparent)
-            .hoverable(hover)
+            .then(if (desktop) Modifier else Modifier.hoverable(hover))
             .focusRing(RoundedCornerShape(8.dp))
             .handPointer(enabled)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onToggle)
+            .then(
+                if (desktop) Modifier.desktopSidebarClickable(
+                    enabled = enabled, hoverColor = Color.Transparent, interactionSource = hover, onClick = onToggle,
+                ) else Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onToggle),
+            )
             .semantics {
                 contentDescription = if (machineSuffix != null) "$title ($machineSuffix)" else title
                 stateDescription = expandedState
@@ -1465,7 +1493,7 @@ internal fun ProjectFolderHeader(
         Icon(
             TfIcons.ChevronRight,
             contentDescription = null,
-            modifier = Modifier.size(13.dp).rotate(arrowRotation),
+            modifier = Modifier.size(13.dp).graphicsLayer { rotationZ = arrowRotation?.value ?: targetRotation },
             tint = c.muted.copy(alpha = 0.8f),
         )
         Icon(
@@ -1730,7 +1758,7 @@ internal data class ThreadRowEnv(
 }
 
 @Immutable
-private class ThreadRowStyles(
+internal class ThreadRowStyles(
     val meta: androidx.compose.ui.text.TextStyle,
     val metaMedium: androidx.compose.ui.text.TextStyle,
     val desktopMeta: androidx.compose.ui.text.TextStyle,
@@ -1741,8 +1769,10 @@ private class ThreadRowStyles(
     val phoneTitleEmphasized: androidx.compose.ui.text.TextStyle,
 )
 
+internal val LocalThreadRowStyles = staticCompositionLocalOf<ThreadRowStyles?> { null }
+
 @Composable
-private fun rememberThreadRowStyles(): ThreadRowStyles {
+internal fun rememberThreadRowStyles(): ThreadRowStyles {
     val metaBase = TrefoilType.meta
     val rowTitleBase = TrefoilType.rowTitle
     return remember(metaBase, rowTitleBase) {
@@ -1949,13 +1979,16 @@ internal fun ThreadRow(
     val desktopChrome = LocalDesktopWindowChrome.current
     val indicator = remember(thread, env.connection) { threadIndicator(thread, env.connection) }
     val mark = remember(thread, indicator) { threadRowMarkFor(thread, indicator) }
-    val statusAnchorMillis = remember(thread, indicator.kind) {
+    val serverAnchorMillis = remember(thread, indicator.kind) {
         when (indicator.kind) {
             "working" -> threadWorkStartedAtMillis(thread)
             "waiting" -> validThreadInstant(thread.latestRunCompletedAt)
             else -> null
         }
     }
+    val statusAnchorMillis = rememberLiveWorkStart(
+        env.environmentId, thread.id, if (indicator.kind == "working") thread.activeRunId else null, serverAnchorMillis,
+    )
     val rowTimeAnchorMillis = remember(thread.updatedAt, thread.latestRunCompletedAt, thread.createdAt) {
         validThreadInstant(thread.updatedAt ?: thread.latestRunCompletedAt ?: thread.createdAt)
     }
@@ -1968,18 +2001,12 @@ internal fun ThreadRow(
     var menuMounted by remember(env.environmentId, thread.id) { mutableStateOf(false) }
     var menuOffset by remember { mutableStateOf(RowMenuOffset) }
     val hasMenu = actionsMenuEnabled && env.environmentId != null && !selectionMode
-    val hover = remember { MutableInteractionSource() }
-    val hovered = if (tabletChrome) hover.collectIsHoveredAsState().value else false
-    val hoverCardEligible = tabletChrome && desktopChrome != null && !selectionMode && !menu
-    var showHoverCard by remember { mutableStateOf(false) }
-    LaunchedEffect(hoverCardEligible, hovered, thread.id) {
-        if (hoverCardEligible && hovered) {
-            delay(420L)
-            showHoverCard = true
-        } else {
-            showHoverCard = false
-        }
-    }
+    val desktopRow = tabletChrome && desktopChrome != null
+    val hover = if (tabletChrome) remember { MutableInteractionSource() } else null
+    val hoverState = hover?.collectIsHoveredAsState()
+    // The desktop background and hover card observe pointer changes in their own scopes.
+    val hovered = !desktopRow && hoverState?.value == true
+    val dismissHoverCard = if (desktopRow) remember(thread.id) { mutableStateOf(false) } else null
     val density = LocalDensity.current
     fun openMenu(offset: DpOffset = RowMenuOffset) {
         menuOffset = offset
@@ -1991,7 +2018,7 @@ internal fun ThreadRow(
     val lineX = if (tabletChrome) 16.dp else 22.dp
     val groupColorSpec = remember(outline?.icon) { threadGroupColorSpec(threadGroupIconColor(outline?.icon)) }
     val groupLineColor = groupColorSpec?.line(c.isDark) ?: c.line
-    val groupTintColor = if (outline != null && env.sidebarThreadGroupTint && groupColorSpec != null) {
+    val groupTintColor = if (outline != null && (LocalClientAppearance.current.sidebarThreadGroupTint ?: env.sidebarThreadGroupTint) && groupColorSpec != null) {
         groupColorSpec.tint(c.isDark)
     } else {
         Color.Transparent
@@ -2136,22 +2163,25 @@ internal fun ThreadRow(
             val actionsLabel = tr("Thread actions", "对话操作")
             val rowEnabled = !selectionMode || selectable
             val targetRowBg = when {
+                desktopRow -> Color.Transparent
                 selectionMode && checked -> c.accent.copy(alpha = 0.12f)
                 !selectionMode && selected -> c.s2
                 hovered && rowEnabled -> c.s2.copy(alpha = .55f)
                 else -> Color.Transparent
             }
-            var hadRowBgTransition by remember { mutableStateOf(false) }
-            val needsRowBgAnim = !animationsOff && (hadRowBgTransition || selected || hovered || selectionMode)
-            if (selected || hovered || selectionMode) hadRowBgTransition = true
-            val rowBgState = if (!needsRowBgAnim) null else animateColorAsState(
-                targetValue = targetRowBg,
-                animationSpec = tween(120),
-                label = "threadRowBg",
-            )
+            val rowBgState = if (desktopRow || animationsOff) null else {
+                var hadRowBgTransition by remember { mutableStateOf(false) }
+                if (selected || hovered || selectionMode) hadRowBgTransition = true
+                if (!hadRowBgTransition) null else animateColorAsState(
+                    targetValue = targetRowBg,
+                    animationSpec = tween(120),
+                    label = "threadRowBg",
+                )
+            }
+            val tabletRow = tabletChrome && !desktopRow
+            val compactTabletRow = tabletRow && compact
             val rowGap = if (tabletChrome) 8.dp else 10.dp
-            val rowVerticalPad = if (tabletChrome) (if (compact) 6.dp else 8.dp) else (if (compact) 6.dp else 8.dp)
-            val tileSize = if (compact) 28.dp else 32.dp
+            val tile = rowTileMetrics(compact, tabletRow)
             val preview = remember(thread.latestMessage) { firstNonBlankLine(thread.latestMessage) }
             val needs = indicator.kind in NeedsYouIndicatorKinds
             val draftLine = remember(replyDraft, selected) { replyDraft?.takeIf { !selected }?.let(::draftFirstLine) }
@@ -2161,11 +2191,10 @@ internal fun ThreadRow(
                 thread.providerInstanceHistory,
                 env.providers,
             ) { threadProviders(thread, env.providersById) }
-            val rowStyles = rememberThreadRowStyles()
+            val rowStyles = LocalThreadRowStyles.current ?: rememberThreadRowStyles()
             val metaStyle = rowStyles.meta
-            val projectLabel = project?.title?.takeIf { it.isNotBlank() }
-            val branchLabel = thread.branch?.takeIf { it.isNotBlank() }
-            val selectedBorderColor = if (tabletChrome && !selectionMode && selected) c.line.copy(alpha = 0.85f) else Color.Transparent
+            val projectLabel = project?.title?.takeIf { !compactTabletRow && it.isNotBlank() }
+            val branchLabel = thread.branch?.takeIf { !compactTabletRow && it.isNotBlank() }
             val moveGlowAnim = if (!animationsOff && justMovedToRecent) {
                 val glowAnim = remember { Animatable(1f) }
                 LaunchedEffect(justMovedToRecent, thread.id) {
@@ -2175,8 +2204,10 @@ internal fun ThreadRow(
                 glowAnim
             } else null
 
+            // In a touch pane the header owns bulk selection. Match the secondary-click menu on long press.
+            val longPressSelects = !selectionMode && onLongPressSelect != null && !(tabletRow && hasMenu)
             val longPressAction: (() -> Unit)? = when {
-                !selectionMode && onLongPressSelect != null -> onLongPressSelect
+                longPressSelects -> onLongPressSelect
                 hasMenu -> ({ openMenu() })
                 else -> null
             }
@@ -2192,61 +2223,63 @@ internal fun ThreadRow(
                         onLongPressSelect?.let { selectFn -> CustomAccessibilityAction(selectActionLabel) { selectFn(); true } },
                     )
                 }
-                .then(if (tabletChrome) Modifier.hoverable(hover) else Modifier)
+                .then(if (tabletRow && hover != null) Modifier.hoverable(hover) else Modifier)
                 .then(if (tabletChrome && hasMenu) Modifier.pointerInput(density) { openMenuOnSecondaryPress(density) { offset -> openMenu(offset) } } else Modifier)
                 .focusRing().handPointer(rowEnabled).combinedClickable(
                     enabled = rowEnabled,
                     interactionSource = hover,
-                    indication = LocalIndication.current,
+                    indication = if (desktopRow) null else LocalIndication.current,
                     onClickLabel = openLabel,
                     onLongClickLabel = when {
                         longPressAction == null -> null
-                        !selectionMode && onLongPressSelect != null -> tr("Select thread", "选择对话")
+                        longPressSelects -> tr("Select thread", "选择对话")
                         else -> actionsLabel
                     },
                     onLongClick = longPressAction,
                     onClick = {
-                        showHoverCard = false
+                        dismissHoverCard?.value = true
                         if (onSelectInEnv != null) onSelectInEnv(env.environmentId, thread)
                         else onSelect(thread)
                     },
                 )) {
+                val rowInsets = Modifier.padding(
+                    start = (startInset - tintOuterPad).coerceAtLeast(0.dp),
+                    end = (edgeInset - tintOuterPad).coerceAtLeast(0.dp),
+                )
+                if (desktopRow && hover != null && hoverState != null) {
+                    DesktopThreadHighlight(
+                        interactions = hover,
+                        hovered = hoverState,
+                        enabled = rowEnabled,
+                        selected = selected && !selectionMode,
+                        checked = selectionMode && checked,
+                        animationsOff = animationsOff,
+                        modifier = Modifier.matchParentSize().then(rowInsets),
+                    )
+                }
+                val underlay = if (desktopRow && moveGlowAnim == null) Modifier else Modifier.drawWithCache {
+                    val cornerRadius = CornerRadius(10.dp.toPx())
+                    val stroke = Stroke(width = 1.dp.toPx())
+                    onDrawBehind {
+                        val bg = rowBgState?.value ?: targetRowBg
+                        if (bg.alpha > 0f) drawRoundRect(color = bg, cornerRadius = cornerRadius)
+                        val glow = moveGlowAnim?.value ?: 0f
+                        if (glow > 0.01f) {
+                            drawRoundRect(color = c.accent.copy(alpha = 0.16f * glow), cornerRadius = cornerRadius)
+                            drawRoundRect(
+                                color = c.accent.copy(alpha = 0.55f * glow),
+                                cornerRadius = cornerRadius,
+                                style = stroke,
+                            )
+                        }
+                    }
+                }
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .padding(start = (startInset - tintOuterPad).coerceAtLeast(0.dp), end = (edgeInset - tintOuterPad).coerceAtLeast(0.dp))
-                        .drawWithCache {
-                            val cornerRadius = CornerRadius(10.dp.toPx())
-                            val strokePx = 1.dp.toPx()
-                            onDrawBehind {
-                                val bg = rowBgState?.value ?: targetRowBg
-                                if (bg.alpha > 0f) {
-                                    drawRoundRect(color = bg, cornerRadius = cornerRadius)
-                                }
-                                val glow = moveGlowAnim?.value ?: 0f
-                                if (glow > 0.01f) {
-                                    drawRoundRect(
-                                        color = c.accent.copy(alpha = 0.16f * glow),
-                                        cornerRadius = cornerRadius,
-                                    )
-                                }
-                                if (selectedBorderColor.alpha > 0f) {
-                                    drawRoundRect(
-                                        color = selectedBorderColor,
-                                        cornerRadius = cornerRadius,
-                                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = strokePx),
-                                    )
-                                }
-                                if (glow > 0.01f) {
-                                    drawRoundRect(
-                                        color = c.accent.copy(alpha = 0.55f * glow),
-                                        cornerRadius = cornerRadius,
-                                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = strokePx),
-                                    )
-                                }
-                            }
-                        }
-                        .padding(horizontal = if (tabletChrome) 10.dp else 10.dp, vertical = rowVerticalPad),
+                        .then(rowInsets)
+                        .then(underlay)
+                        .padding(horizontal = 10.dp, vertical = tile.padding),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     var hadSelectionMode by remember { mutableStateOf(selectionMode) }
@@ -2272,7 +2305,7 @@ internal fun ThreadRow(
                             )
                         }
                     }
-                    if (tabletChrome) {
+                    if (desktopRow) {
                         // Official T3 desktop-inspired airy layout:
                         // Line 1: mini 16dp project badge + project name (+ pin) on left, crisp status/time on right.
                         // Line 2: full-width unobstructed conversation title.
@@ -2435,12 +2468,13 @@ internal fun ThreadRow(
                             }
                         }
                     } else {
-                        // Phone compact 2-line layout preserved untouched.
+                        // Touch layouts keep the title beside the avatar, including in short windows.
                         ThreadAvatarTile(
                             environmentId = env.environmentId,
                             threadId = thread.id,
                             fallbackTitle = project?.title ?: "?",
-                            size = tileSize,
+                            modifier = if (tabletRow) Modifier.align(Alignment.Top) else Modifier,
+                            size = tile.size,
                             key = project?.id ?: thread.projectId,
                             capFontScale = true,
                         )
@@ -2449,7 +2483,7 @@ internal fun ThreadRow(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     title,
-                                    Modifier.weight(1f),
+                                    Modifier.weight(1f).travelWithThread(env.environmentId, thread.id),
                                     style = if (unread || selected) rowStyles.phoneTitleEmphasized else rowStyles.phoneTitleRegular,
                                     color = c.text,
                                     maxLines = 1,
@@ -2472,7 +2506,9 @@ internal fun ThreadRow(
                                     )
                                 }
                             }
-                            Row(
+                            val showMeta = !compactTabletRow || machineBadgeName != null || draftLine != null ||
+                                needs || indicator.kind == "error" || indicator.kind in ThreadConnectionKinds
+                            if (showMeta) Row(
                                 Modifier.fillMaxWidth().heightIn(min = 18.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2560,10 +2596,10 @@ internal fun ThreadRow(
                         }
                     }
                 }
-                // Round-3a item 15: the bar sits beside the project tile on phone rows; desktop rows use a crisp rounded outline instead.
-                val showSelectedBar = !tabletChrome && selected && !selectionMode
-                val bar = tileBarTop(compact)
-                if (animationsOff) {
+                // Touch layouts use a marker beside the tile. Desktop rows use an outline.
+                val showSelectedBar = !desktopRow && selected && !selectionMode
+                val bar = tileBarTop(compact, tabletRow)
+                if (desktopRow || animationsOff) {
                     if (showSelectedBar) {
                         Box(
                             Modifier
@@ -2604,23 +2640,25 @@ internal fun ThreadRow(
             } else {
                 rowContent()
             }
-            if (showHoverCard && hoverCardEligible) {
-                ThreadHoverCard(
-                    title = title,
-                    machineName = machineBadgeName,
-                    projectName = projectLabel,
-                    branchName = branchLabel,
-                    statusLabel = indicator.label.ifBlank { if (unread) tr("Unread", "未读") else tr("Ready", "就绪") },
-                    statusColor = when {
-                        indicator.kind in NeedsYouIndicatorKinds -> c.amber
-                        indicator.kind == "working" || indicator.kind == "waiting" -> c.blue
-                        indicator.kind == "error" -> c.red
-                        unread -> c.accent
-                        else -> c.green
-                    },
-                    latestMessage = thread.latestMessage.trim(),
-                    pressureNote = resolvedPressureNote,
-                )
+            if (dismissHoverCard != null && hoverState != null && !selectionMode && !menu) {
+                DelayedThreadHoverCard(hoverState, dismissHoverCard) {
+                    ThreadHoverCard(
+                        title = title,
+                        machineName = machineBadgeName,
+                        projectName = projectLabel,
+                        branchName = branchLabel,
+                        statusLabel = indicator.label.ifBlank { if (unread) tr("Unread", "未读") else tr("Ready", "就绪") },
+                        statusColor = when {
+                            indicator.kind in NeedsYouIndicatorKinds -> c.amber
+                            indicator.kind == "working" || indicator.kind == "waiting" -> c.blue
+                            indicator.kind == "error" -> c.red
+                            unread -> c.accent
+                            else -> c.green
+                        },
+                        latestMessage = thread.latestMessage.trim(),
+                        pressureNote = resolvedPressureNote,
+                    )
+                }
             }
             if (hasMenu && menuMounted) {
                 ThreadRowActionsMenuHost(
@@ -2639,6 +2677,74 @@ internal fun ThreadRow(
         }
         if (outline?.isLast == true) Spacer(Modifier.height(4.dp))
     }
+}
+
+/** Keep the first hover animated too. Only this background layer changes opacity, so scrolling
+ * over a title never re-records its text, avatar, status or other sibling content on each frame. */
+@Composable
+private fun DesktopThreadHighlight(
+    interactions: MutableInteractionSource,
+    hovered: State<Boolean>,
+    enabled: Boolean,
+    selected: Boolean,
+    checked: Boolean,
+    animationsOff: Boolean,
+    modifier: Modifier,
+) {
+    val c = Tf.colors
+    val pressed = interactions.collectIsPressedAsState()
+    val target = when {
+        selected || checked -> 1f
+        enabled && pressed.value -> 0.85f
+        enabled && hovered.value -> 0.55f
+        else -> 0f
+    }
+    // Idle rows have no layer or animation job. Keep the layer until the exit fade settles.
+    val opacity = if (animationsOff) {
+        if (target == 0f) return
+        null
+    } else {
+        val animation = remember { Animatable(target) }
+        if (target == 0f && !animation.isRunning && animation.value == 0f) return
+        LaunchedEffect(target) {
+            if (animation.value != target) animation.animateTo(target, tween(110))
+        }
+        animation
+    }
+    Box(
+        modifier
+            .graphicsLayer {
+                alpha = opacity?.value ?: target
+                compositingStrategy = CompositingStrategy.ModulateAlpha
+            }
+            .drawWithCache {
+                val radius = CornerRadius(10.dp.toPx())
+                val stroke = Stroke(width = 1.dp.toPx())
+                val fill = if (checked) c.accent.copy(alpha = 0.12f) else c.s2
+                val outline = c.line.copy(alpha = 0.85f)
+                onDrawBehind {
+                    drawRoundRect(fill, cornerRadius = radius)
+                    if (selected) drawRoundRect(outline, cornerRadius = radius, style = stroke)
+                    if (enabled && pressed.value) drawRoundRect(c.text.copy(alpha = 0.06f), cornerRadius = radius)
+                }
+            },
+    )
+}
+
+@Composable
+private fun DelayedThreadHoverCard(
+    hovered: State<Boolean>,
+    dismissed: MutableState<Boolean>,
+    content: @Composable () -> Unit,
+) {
+    if (!hovered.value) return
+    var ready by remember(dismissed) { mutableStateOf(false) }
+    LaunchedEffect(dismissed) {
+        dismissed.value = false
+        delay(420L)
+        ready = true
+    }
+    if (ready && !dismissed.value) content()
 }
 
 @Composable
@@ -2800,8 +2906,21 @@ private fun RowSnoozeBadge(snoozedUntil: String?, minuteClock: State<Long>) {
 
 internal data class SelectedBar(val top: Dp, val height: Dp)
 
-/** Selected-row accent bar: anchored to the project tile (tile top 12dp, or 8dp compact, plus centring on the tile). */
-internal fun tileBarTop(compact: Boolean) = if (compact) SelectedBar(12.dp, 16.dp) else SelectedBar(15.dp, 18.dp)
+private class RowTileMetrics(val size: Dp, val padding: Dp, barHeight: Dp) {
+    val bar = SelectedBar(padding + (size - barHeight) / 2, barHeight)
+}
+
+private val TabletTile = RowTileMetrics(40.dp, 12.dp, 24.dp)
+private val CompactTabletTile = RowTileMetrics(32.dp, 8.dp, 20.dp)
+private val PhoneTile = RowTileMetrics(32.dp, 8.dp, 18.dp)
+private val CompactPhoneTile = RowTileMetrics(28.dp, 6.dp, 16.dp)
+
+private fun rowTileMetrics(compact: Boolean, tablet: Boolean): RowTileMetrics = when {
+    tablet -> if (compact) CompactTabletTile else TabletTile
+    else -> if (compact) CompactPhoneTile else PhoneTile
+}
+
+internal fun tileBarTop(compact: Boolean, tablet: Boolean = true) = rowTileMetrics(compact, tablet).bar
 
 /** Where the actions menu opens for a long-press or an accessibility action: below the row, near its text. */
 private val RowMenuOffset = DpOffset(74.dp, 0.dp)

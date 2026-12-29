@@ -20,13 +20,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
@@ -140,13 +145,16 @@ class ComposerEfficiencyUiTest {
         compose.onNodeWithText("No matching files or threads.").assertIsDisplayed()
 
         items = listOf(threadItem, dirItem, fileItem)
-        compose.onNodeWithTag("composer-mention-item:${fileItem.id}").assertIsDisplayed().performClick()
+        val menu = compose.onNode(hasScrollAction())
+        fun row(item: MentionMenuItem) = compose.onNodeWithTag("composer-mention-item:${item.id}")
+        row(threadItem).assertIsDisplayed().assert(hasText("Thread"))
+        menu.performScrollToNode(hasTestTag("composer-mention-item:${dirItem.id}"))
+        row(dirItem).assertIsDisplayed().assert(hasText("Dir"))
+        menu.performScrollToNode(hasTestTag("composer-mention-item:${fileItem.id}"))
+        row(fileItem).assertIsDisplayed()
+            .assert(hasText("Composer.kt")).assert(hasText("src/ui")).assert(hasText("File"))
+            .performClick()
         compose.runOnIdle { assertEquals(fileItem, selected) }
-        compose.onNodeWithText("Composer.kt").assertIsDisplayed()
-        compose.onNodeWithText("src/ui").assertIsDisplayed()
-        compose.onNodeWithText("File").assertIsDisplayed()
-        compose.onNodeWithText("Dir").assertIsDisplayed()
-        compose.onNodeWithText("Thread").assertIsDisplayed()
     }
 
     @Test fun mentionCompletionMenuRendersChineseUnderZhLocale() {
@@ -167,8 +175,9 @@ class ComposerEfficiencyUiTest {
             }
         }
 
-        compose.onNodeWithText("对话").assertIsDisplayed()
-        compose.onNodeWithText("文件").assertIsDisplayed()
+        compose.onNodeWithTag("composer-mention-item:${threadItem.id}").assertIsDisplayed().assert(hasText("对话"))
+        compose.onNodeWithTag("composer-mention-header:files").assertIsDisplayed().assert(hasText("文件"))
+        compose.onNodeWithTag("composer-mention-item:${fileItem.id}").assertIsDisplayed().assert(hasText("文件"))
     }
 
     @Test fun queuedMessageEditDialogEditsAndSavesTrimmedText() {

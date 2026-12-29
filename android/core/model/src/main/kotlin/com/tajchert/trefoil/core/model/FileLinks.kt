@@ -34,6 +34,21 @@ fun workspaceFileLinkPath(href: String, cwd: String?): String? {
     val trimmedRoot = cwd?.trim()?.replace('\\', '/') ?: return null
     if (trimmedRoot.isEmpty()) return null
     val root = if (trimmedRoot.all { it == '/' }) "/" else trimmedRoot.trimEnd('/')
+    val target = fileLinkDestination(href) ?: return null
+    val drive = DRIVE.containsMatchIn(target)
+    if (!drive && SCHEME.containsMatchIn(target)) return null
+    val absolute = drive || target.startsWith("/")
+    if (!absolute && !looksLikeRelativeFile(target)) return null
+    val rootSegments = collapse(root) ?: return null
+    val segments = collapse(if (absolute) target else "$root/$target") ?: return null
+    if (segments.size <= rootSegments.size) return null
+    // Windows paths ignore case; a POSIX root does not.
+    val ignoreCase = DRIVE.containsMatchIn("$root/")
+    if (rootSegments.indices.any { !segments[it].equals(rootSegments[it], ignoreCase) }) return null
+    return segments.drop(rootSegments.size).joinToString("/")
+}
+
+private fun fileLinkDestination(href: String): String? {
     var target = unwrapLinkDestination(href)
     if ('<' in target || '>' in target) return null
     target = target.substringBefore('#').substringBefore('?')
@@ -50,17 +65,23 @@ fun workspaceFileLinkPath(href: String, cwd: String?): String? {
     if (isFileUrl && target.length > 2 && target[0] == '/' && DRIVE.containsMatchIn(target.substring(1))) target = target.substring(1)
     if (target.isEmpty() || target.any { it.isISOControl() }) return null
     if (target.startsWith("//") || target == "~" || target.startsWith("~/") || target.endsWith("/")) return null
-    val drive = DRIVE.containsMatchIn(target)
-    if (!drive && SCHEME.containsMatchIn(target)) return null
-    val absolute = drive || target.startsWith("/")
-    if (!absolute && !isFileUrl && !looksLikeRelativeFile(target)) return null
-    val rootSegments = collapse(root) ?: return null
-    val segments = collapse(if (absolute) target else "$root/$target") ?: return null
-    if (segments.size <= rootSegments.size) return null
-    // Windows paths ignore case; a POSIX root does not.
-    val ignoreCase = DRIVE.containsMatchIn("$root/")
-    if (rootSegments.indices.any { !segments[it].equals(rootSegments[it], ignoreCase) }) return null
-    return segments.drop(rootSegments.size).joinToString("/")
+    return target
+}
+
+/**
+ * Only explicit absolute host paths qualify for a user-confirmed signed asset preview.
+ * Never resolve relative traversal, home aliases, network shares or device URIs on the client.
+ */
+fun hostFileLinkPath(href: String): String? {
+    val path = fileLinkDestination(href) ?: return null
+    if (path.length > 1024 || path.any { it in '\u202A'..'\u202E' || it in '\u2066'..'\u2069' }) return null
+    val rest = when {
+        path.startsWith('/') -> path.drop(1)
+        DRIVE.containsMatchIn(path) -> path.drop(3)
+        else -> return null
+    }
+    if (':' in rest || rest.split('/').any { it.isBlank() || it == "." || it == ".." }) return null
+    return path
 }
 
 /** A bare word or a hostname (`example.com`) is not a file; a relative path needs a folder, an extension or a known name. */

@@ -54,6 +54,7 @@ class TrefoilViewModelLifecycleTest {
         http.set(client, (http.get(client) as okhttp3.OkHttpClient).newBuilder()
             .addInterceptor { offline.await(); throw java.io.IOException("Fixture network is unreachable") }.build())
         setPongAge(0)
+        awaitMain { model.state.value.connection == ConnectionStatus.Connected }
     }
 
     @After fun tearDown() { model.viewModelScope.cancel(); client.close(); offline.countDown() }
@@ -62,6 +63,17 @@ class TrefoilViewModelLifecycleTest {
     private val offline = java.util.concurrent.CountDownLatch(1)
 
     private fun advance(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+    /** ActiveClientSlot forwards state on a worker. Drain posted updates without advancing the backoff clock. */
+    private fun awaitMain(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (!condition() && System.nanoTime() < deadline) {
+            advance(0)
+            Thread.sleep(2)
+        }
+        advance(0)
+        assertTrue("Timed out waiting for the view model to observe the client", condition())
+    }
+
     /** When set, the fake socket answers every ping with a pong, as a healthy server does. Off by default for link-check tests. */
     private var answerPings = false
     /** Delivers [frame] as the live socket's listener does: counts it as an inbound frame, then decodes it. */
@@ -90,8 +102,9 @@ class TrefoilViewModelLifecycleTest {
     }
 
     @Test fun stalePongReconnectsEvenWhenStateIsConnected() {
+        armLiveConnection()
         model.pause()
-        setPongAge(20_001)
+        setPongAge(RETAINED_CONNECTION_FRESHNESS_MS + 1)
         model.resume()
         assertEquals(ConnectionPhase.Testing, model.connectionAttempt.value.phase)
         assertTrue(model.connectionAttempt.value.id > 0)
@@ -112,7 +125,7 @@ class TrefoilViewModelLifecycleTest {
     @Test fun graceExpiresAndRetainsSelectionWithWritesDisabled() {
         model.pause()
         advance(BACKGROUND_CONNECTION_GRACE_MS + 1)
-        assertEquals(ConnectionStatus.Disconnected, model.state.value.connection)
+        awaitMain { model.state.value.connection == ConnectionStatus.Disconnected }
         assertFalse(model.state.value.canWrite)
         assertEquals("thread", model.state.value.selectedThreadId)
     }
@@ -122,12 +135,13 @@ class TrefoilViewModelLifecycleTest {
         model.pause(); advance(40_000)
         assertEquals(ConnectionStatus.Connected, model.state.value.connection)
         advance(20_001)
-        assertEquals(ConnectionStatus.Disconnected, model.state.value.connection)
+        awaitMain { model.state.value.connection == ConnectionStatus.Disconnected }
     }
 
     @Test fun socketLostDuringGraceStartsNormalReconnectOnResume() {
+        armLiveConnection()
         model.pause(); advance(1_000)
-        mutable.value = mutable.value.copy(connection = ConnectionStatus.Error, canWrite = false, error = "Connection lost")
+        dropConnection()
         model.resume()
         assertEquals(ConnectionPhase.Testing, model.connectionAttempt.value.phase)
         assertTrue(model.connectionAttempt.value.id > 0)
@@ -135,7 +149,7 @@ class TrefoilViewModelLifecycleTest {
 
     @Test fun repeatedPauseDoesNotExtendGrace() {
         model.pause(); advance(40_000); model.pause(); advance(20_001)
-        assertEquals(ConnectionStatus.Disconnected, model.state.value.connection)
+        awaitMain { model.state.value.connection == ConnectionStatus.Disconnected }
     }
 
     private fun field(name: String) = TrefoilViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }
@@ -143,18 +157,19 @@ class TrefoilViewModelLifecycleTest {
     /** As after a successful connect: the machine is saved and the view model owns the live connection. */
     private fun armLiveConnection() {
         val initialized = field("initialized").get(model) as kotlinx.coroutines.Deferred<*>
-        val deadline = System.currentTimeMillis() + 5_000
-        while (!initialized.isCompleted && System.currentTimeMillis() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(5) }
-        assertTrue(initialized.isCompleted)
+        awaitMain { initialized.isCompleted }
         @Suppress("UNCHECKED_CAST")
         (field("_environments").get(model) as MutableStateFlow<List<SavedEnvironment>>).value = listOf(environment)
         field("liveEnvironment").set(model, environment)
     }
-    private fun dropConnection() { mutable.value = mutable.value.copy(connection = ConnectionStatus.Error, canWrite = false, error = "Connection lost") }
+    private fun dropConnection() {
+        mutable.value = mutable.value.copy(connection = ConnectionStatus.Error, canWrite = false, error = "Connection lost")
+        awaitMain { model.state.value.connection == ConnectionStatus.Error }
+    }
 
     @Test fun unexpectedDropReconnectsThroughThePlanAfterABackoff() {
         armLiveConnection()
-        dropConnection(); advance(1_999)
+        dropConnection(); advance(AUTO_RECONNECT_BACKOFF_MS.first() - 1)
         assertEquals(ConnectionAttempt(), model.connectionAttempt.value)
         advance(1)
         assertEquals(ConnectionPhase.Testing, model.connectionAttempt.value.phase)
@@ -196,7 +211,7 @@ class TrefoilViewModelLifecycleTest {
 
     @Test fun anotherMachinesRejectedSignInLeavesThisOneReconnecting() {
         armLiveConnection(); rejectSignIn("other")
-        dropConnection(); advance(2_000)
+        dropConnection(); advance(AUTO_RECONNECT_BACKOFF_MS.first())
         assertEquals(ConnectionPhase.Testing, model.connectionAttempt.value.phase)
     }
 
@@ -240,7 +255,7 @@ class TrefoilViewModelLifecycleTest {
     @Test fun userDisconnectNeverAutoReconnects() {
         armLiveConnection()
         model.disconnect(); advance(100)
-        assertEquals(ConnectionStatus.Disconnected, model.state.value.connection)
+        awaitMain { model.state.value.connection == ConnectionStatus.Disconnected }
         advance(30_000)
         assertEquals(ConnectionAttempt(), model.connectionAttempt.value)
     }
@@ -279,7 +294,8 @@ class TrefoilViewModelLifecycleTest {
         assertEquals(ConnectionStatus.Connected, model.state.value.connection)
         assertEquals(ConnectionAttempt(), model.connectionAttempt.value)
         advance(1)
-        // Dropped and already walking the plan: no initial 2 s backoff.
+        // No virtual time elapses between the missed deadline and the reconnect.
+        awaitMain { model.connectionAttempt.value.id > 0 }
         assertEquals(ConnectionPhase.Testing, model.connectionAttempt.value.phase)
         assertTrue(model.connectionAttempt.value.id > 0)
     }
@@ -324,12 +340,11 @@ class TrefoilViewModelLifecycleTest {
         armLiveConnection()
         model.onDefaultNetwork(1); model.onDefaultNetwork(2); advance(0)
         assertEquals(1, pings())
-        T3Client::class.java.getDeclaredMethod("receive", kotlinx.serialization.json.JsonObject::class.java).apply { isAccessible = true }
-            .invoke(client, kotlinx.serialization.json.buildJsonObject { put("_tag", kotlinx.serialization.json.JsonPrimitive("Pong")) })
+        deliver("""{"_tag":"Pong"}""")
         advance(LINK_CHECK_TIMEOUT_MS + 1)
         assertEquals(ConnectionStatus.Connected, model.state.value.connection)
         assertEquals(ConnectionAttempt(), model.connectionAttempt.value)
-        dropConnection(); advance(1_999)
+        dropConnection(); advance(AUTO_RECONNECT_BACKOFF_MS.first() - 1)
         assertEquals(ConnectionAttempt(), model.connectionAttempt.value)
         advance(1)
         assertEquals(ConnectionPhase.Testing, model.connectionAttempt.value.phase)
@@ -343,7 +358,7 @@ class TrefoilViewModelLifecycleTest {
         model.sshFilePickerActive = true
         model.pause(); advance(BACKGROUND_CONNECTION_GRACE_MS + 1)
         assertEquals(login, model.sshLogin.value)
-        assertEquals(ConnectionStatus.Disconnected, model.state.value.connection)
+        awaitMain { model.state.value.connection == ConnectionStatus.Disconnected }
     }
 
     private fun shellSubscribes() = sent.mapNotNull { Regex(""""id":"(\d+)","tag":"orchestration.subscribeShell"""").find(it)?.groupValues?.get(1) }
@@ -373,9 +388,7 @@ class TrefoilViewModelLifecycleTest {
 
     @Test fun pullToRefreshWithoutALiveConnectionReconnects() {
         armLiveConnection() // A reconnect only runs for a saved machine.
-        mutable.value = mutable.value.copy(connection = ConnectionStatus.Error)
-        // Checked before the paused main looper runs: the fixture address fails fast once the shared HTTP client has
-        // resolved it in an earlier test, which would settle the attempt (and the refresh) within advance(0).
+        dropConnection()
         model.refresh()
         assertTrue(model.isRefreshing.value)
         assertEquals(ConnectionPhase.Testing, model.connectionAttempt.value.phase)
@@ -394,10 +407,12 @@ class TrefoilViewModelLifecycleTest {
         model.resume(); advance(0)
         assertEquals(1, shellSubscribes().size)
         assertFalse(model.isRefreshing.value)
-        // A repeat while that re-read is still pending does not stack another one.
+        // The 30 s snapshot deadline expires during the next pause. No retry until resume,
+        // then exactly one fresh subscription. The gated test below covers a still-pending read.
         model.pause(); advance(RESUME_SHELL_REFRESH_MIN_BACKGROUND_MS + 1_000)
-        model.resume(); advance(0)
         assertEquals(1, shellSubscribes().size)
+        model.resume(); advance(0)
+        assertEquals(2, shellSubscribes().size)
         assertTrue("The unanswered re-read probed the socket", pings() > 0)
         assertEquals("A probe the socket answers keeps the session", ConnectionAttempt(), model.connectionAttempt.value)
     }

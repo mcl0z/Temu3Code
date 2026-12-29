@@ -54,7 +54,7 @@ class ModelCatalogTest {
     @Test fun codexFamiliesGroupVersionsAndFollowTierOrder() {
         val families = catalog().section("codex").families
         assertEquals(listOf("GPT Sol", "GPT Astra", "GPT Terra", "GPT Luna"), families.map { it.name })
-        assertEquals(listOf("gpt sol", "gpt astra", "gpt terra", "gpt luna"), families.map { it.key })
+        assertEquals(listOf("v:gpt sol", "v:gpt astra", "v:gpt terra", "v:gpt luna"), families.map { it.key })
         assertEquals(listOf("gpt-6.2-sol", "gpt-6.1-sol"), families[0].versions.map { it.model })
         assertEquals("gpt-6.2-sol", families[0].latest.model)
         assertEquals(listOf("gpt-6.2-astra", "gpt-6-astra"), families[1].versions.map { it.model })
@@ -93,7 +93,7 @@ class ModelCatalogTest {
     @Test fun unversionedModelsAreTheirOwnFamilyKeyedBySlug() {
         val list = listOf(m("p", "o-neon", "Orchestrator (Neon)"), m("p", "o-neon2", "Orchestrator (Neon)"))
         val families = buildModelCatalog(list, emptyList(), none, null).sections.single().families
-        assertEquals(listOf("o-neon", "o-neon2"), families.map { it.key })
+        assertEquals(listOf("u:o-neon", "u:o-neon2"), families.map { it.key })
         assertEquals("Orchestrator (Neon)", families[0].name)
     }
 
@@ -102,6 +102,36 @@ class ModelCatalogTest {
         assertEquals(1, c.section("antigravity").families.count { it.name == "Claude Opus" })
         assertEquals(1, c.section("claudeAgent").families.count { it.name == "Claude Opus" })
         assertEquals(1, c.section("antigravity").families.first { it.name == "Claude Opus" }.versions.size)
+    }
+
+    @Test fun versionsAndFavoritesStayWithTheirOwnSource() {
+        val go = m("pi", "opencode-go/haiku-5", "Claude Haiku 5").copy(subProvider = "opencode-go")
+        val old = go.copy(model = "opencode-go/haiku-4", label = "Claude Haiku 4")
+        val other = go.copy(model = "anthropic/haiku-5", subProvider = "anthropic")
+        val prefs = ModelPreferences(favorites = listOf(ModelKey.of(other)))
+        val catalog = buildModelCatalog(listOf(old, other, go), emptyList(), prefs, go)
+        assertEquals(listOf(listOf(go, old), listOf(other)), catalog.section("pi").families.map { it.versions })
+        assertEquals(2, catalog.section("pi").families.map { it.key }.distinct().size)
+        assertEquals(listOf(other), catalog.favorites)
+        assertFalse(prefs.isFavorite(go))
+    }
+
+    @Test fun absentSourceKeepsOrdinaryModelLabelsAndGrouping() {
+        val plain = m("pi", "default", "Pi default")
+        val blank = m("pi", "custom", "Custom").copy(subProvider = "  ")
+        assertNull(plain.pickerSource)
+        assertNull(blank.pickerSource)
+        assertEquals("Pi default", plain.pickerLabel())
+        assertEquals("Custom", blank.pickerLabel())
+    }
+
+    @Test fun sourceSearchAlsoWorksWhenTheSourceIsNotInTheSlug() {
+        val first = m("pi", "m4-a", "MiniMax M4").copy(subProvider = "minimax-cn")
+        val second = m("pi", "m4-b", "MiniMax M4").copy(subProvider = "opencode-go")
+        val list = listOf(first, second)
+        val prefs = ModelPreferences(favorites = listOf(ModelKey.of(second)), hiddenModels = mapOf("pi" to setOf(second.model)))
+        assertEquals(listOf(first), searchModels(list, emptyList(), prefs, "MINIMAX-CN m4"))
+        assertEquals(listOf(second), searchModels(list, emptyList(), prefs, "opencode-go"))
     }
 
     @Test fun hiddenModelsAreDroppedExceptTheCurrentOne() {
@@ -214,7 +244,7 @@ class ModelCatalogTest {
 
     @Test fun familyOfFindsAnyVersionAndHandlesNull() {
         val c = catalog()
-        assertEquals("gpt sol", familyOf(c, codex.first { it.model == "gpt-6.1-sol" })?.key)
+        assertEquals("v:gpt sol", familyOf(c, codex.first { it.model == "gpt-6.1-sol" })?.key)
         assertEquals("claudeAgent", c.sections.first { s -> s.families.contains(familyOf(c, claude[0])) }.instanceId)
         assertNull(familyOf(c, null))
         assertNull(familyOf(c, m("codex", "unknown")))

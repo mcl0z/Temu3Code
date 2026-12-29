@@ -1217,10 +1217,16 @@ internal fun platformProviderMonoPainter(driver: String): Painter? {
     return rememberDesktopProviderPainter(path)
 }
 
-internal fun platformOpenExternalUrl(url: String): Boolean {
-    val parsed = runCatching { URI(url) }.getOrNull() ?: return false
-    val scheme = parsed.scheme?.lowercase(Locale.ROOT)
-    if (scheme != "http" && scheme != "https" && scheme != "file") return false
+private fun canOpenExternalUri(): Boolean {
+    val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
+    val hasOsFallback = "mac" in os || "darwin" in os || "win" !in os
+    if (hasOsFallback) return true
+    return runCatching {
+        Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)
+    }.getOrDefault(false)
+}
+
+private fun openExternalUriSync(parsed: URI): Boolean {
     val openedViaDesktop = runCatching {
         if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
             Desktop.getDesktop().browse(parsed)
@@ -1243,9 +1249,29 @@ internal fun platformOpenExternalUrl(url: String): Boolean {
     }.getOrDefault(false)
 }
 
-internal fun platformOpenLocalHtml(title: String, html: String): Boolean = runCatching {
+internal fun platformOpenExternalUrl(url: String): Boolean {
+    val parsed = runCatching { URI(url) }.getOrNull() ?: return false
+    val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+    if (scheme != "http" && scheme != "https" && scheme != "file") return false
+    if (!canOpenExternalUri()) return false
+    desktopTempCleanupScope.launch {
+        openExternalUriSync(parsed)
+    }
+    return true
+}
+
+internal fun platformOpenLocalHtml(title: String, html: String): Boolean {
+    if (!canOpenExternalUri()) return false
     val safeName = title.replace(HTML_FILENAME_INVALID_CHARS, "_").take(32).ifBlank { "preview" }
-    val temp = File.createTempFile("trefoil-$safeName-", ".html", desktopTempDir())
-    temp.writeText(html, Charsets.UTF_8)
-    platformOpenExternalUrl(temp.toURI().toString())
-}.getOrDefault(false)
+    desktopTempCleanupScope.launch {
+        runCatching {
+            val temp = File.createTempFile("trefoil-$safeName-", ".html", desktopTempDir())
+            temp.writeText(html, Charsets.UTF_8)
+            openExternalUriSync(temp.toURI())
+        }
+    }
+    return true
+}
+
+@Composable
+internal fun rememberImeOpening(): (() -> Boolean)? = null

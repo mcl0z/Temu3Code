@@ -14,17 +14,22 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], qualifiers = "w411dp-h891dp")
+@org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 class NewThreadFlowTest {
     @get:Rule val compose = createComposeRule()
     private val models = listOf(ModelOption("codex", "gpt-a", "Model A"), ModelOption("claude", "sonnet", "Model B"))
-    private val state = ClientState(projects = listOf(Project("p1", "Alpha"), Project("p2", "Beta")), models = models, canWrite = true)
+    private val state = ClientState(projects = listOf(Project("p1", "Alpha", "/alpha"), Project("p2", "Beta", "/beta")), models = models, canWrite = true)
 
-    private fun sheet(s: ClientState, onStart: (ThreadDraft, String) -> Unit = { _, _ -> }) =
-        compose.setContent { TrefoilTheme { NewThreadSheetContent(s, {}, onStart) } }
+    private fun sheet(s: ClientState, project: String? = null, onStart: (ThreadDraft, String) -> Unit = { _, _ -> }) =
+        compose.setContent { TrefoilTheme { NewThreadSheetContent(s, {}, onStart, openProjectId = project) } }
+
+    private fun closeModelPicker() {
+        compose.onNode(hasContentDescription("Close") and hasAnyAncestor(isDialog())).performClick()
+    }
 
     @Test fun noTitleFieldAndStartEnabledWithoutOne() {
-        sheet(state)
+        sheet(state, "p1")
         compose.onNodeWithText("Conversation title").assertDoesNotExist()
         compose.onNodeWithText("What should the agent do?").assertExists()
         compose.onNodeWithContentDescription("Start").assertIsEnabled()
@@ -38,6 +43,7 @@ class NewThreadFlowTest {
         compose.onNodeWithContentDescription("Model: Model A").performClick()
         compose.onNodeWithContentDescription("claude").performClick()
         compose.onNodeWithText("Model B").performClick()
+        closeModelPicker()
         compose.onNodeWithContentDescription("Access: Supervised").performClick()
         compose.onNodeWithText("Auto-accept edits").performClick()
         compose.onNodeWithText("What should the agent do?").performTextInput("Fix the build")
@@ -54,20 +60,20 @@ class NewThreadFlowTest {
         sheet(many)
         compose.onNodeWithText("Project 05").assertExists()
         compose.onNodeWithText("Project 06").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Show all 12 projects").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Show all 12 directories").performScrollTo().performClick()
         compose.onNodeWithText("Project 12").assertExists()
-        compose.onNodeWithText("Search projects").performTextInput("project-11")
+        compose.onNodeWithText("Enter path or search…").performTextInput("project-11")
         compose.onNodeWithText("Project 12").assertDoesNotExist()
         compose.onNode(hasText("Project 11") and hasClickAction() and !isEditable()).assertExists()
     }
 
     @Test fun fewProjectsHaveNoSearchField() {
         sheet(state)
-        compose.onNodeWithContentDescription("Search projects").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Enter path or search…").assertDoesNotExist()
         compose.onNodeWithContentDescription("Show all", substring = true).assertDoesNotExist()
     }
 
-    @Test fun projectsSortByRecentThreadActivityAndTheMostRecentIsPreselected() {
+    @Test fun projectsSortByRecentThreadActivityAndRequireExplicitSelection() {
         var started: ThreadDraft? = null
         val threads = listOf(
             ThreadSummary("t1", "p3", "old", latestUserMessageAt = "2026-01-01T00:00:00Z"),
@@ -76,11 +82,13 @@ class NewThreadFlowTest {
             ThreadSummary("t4", "p1", "gone", latestUserMessageAt = "2026-09-01T00:00:00Z", deletedAt = "2026-09-02T00:00:00Z"),
         )
         sheet(many.copy(threads = threads)) { draft, _ -> started = draft }
-        compose.onNode(hasText("Project 09") and hasClickAction()).assertIsSelected()
+        compose.onNodeWithContentDescription("Start").assertIsNotEnabled()
+        compose.onNode(hasText("Project 09") and hasClickAction()).assertIsNotSelected()
         // The two active projects lead, so Project 03 is listed even though alphabetical order would hide it behind 01, 02, 04...
         compose.onNodeWithText("Project 03").assertExists()
         compose.onNodeWithText("Project 05").assertDoesNotExist()
-        compose.onNodeWithContentDescription("Start").performScrollTo().performClick()
+        compose.onNodeWithText("Project 09").performClick()
+        compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertEquals("p9", started?.projectId) }
     }
 
@@ -96,7 +104,7 @@ class NewThreadFlowTest {
     @Test fun tappingProjectCollapsesPickerToSelectedPill() {
         sheet(state)
         compose.onNodeWithText("Beta").performClick()
-        compose.onNodeWithContentDescription("Project: Beta").assertExists()
+        compose.onNodeWithContentDescription("Working directory: /beta").assertExists()
         compose.onNodeWithText("Alpha").assertDoesNotExist()
     }
 
@@ -104,74 +112,75 @@ class NewThreadFlowTest {
         var started: ThreadDraft? = null
         sheet(state) { draft, _ -> started = draft }
         compose.onNodeWithText("Beta").performClick()
-        compose.onNodeWithContentDescription("Project: Beta").performClick()
+        compose.onNodeWithContentDescription("Working directory: /beta").performClick()
         compose.onNodeWithText("Alpha").assertExists()
         compose.onNode(hasText("Beta") and hasClickAction()).assertIsSelected()
         compose.onNodeWithText("Alpha").performClick()
-        compose.onNodeWithContentDescription("Project: Alpha").performClick()
+        compose.onNodeWithContentDescription("Working directory: /alpha").performClick()
         compose.onNodeWithText("Beta").assertExists()
         compose.onNodeWithText("What should the agent do?").performClick()
-        compose.onNodeWithContentDescription("Project: Alpha").assertExists()
+        compose.onNodeWithContentDescription("Working directory: /alpha").assertExists()
         compose.onNodeWithText("Beta").assertDoesNotExist()
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertEquals("p1", started?.projectId) }
     }
 
     @Test fun focusCollapseWorksFromExpandedDefaultSelection() {
-        sheet(state)
+        sheet(state, "p1")
+        compose.onNodeWithContentDescription("Working directory: /alpha").performClick()
         compose.onNodeWithText("Beta").assertExists()
         compose.onNodeWithText("What should the agent do?").performClick()
-        compose.onNodeWithContentDescription("Project: Alpha").assertExists()
+        compose.onNodeWithContentDescription("Working directory: /alpha").assertExists()
         compose.onNodeWithText("Beta").assertDoesNotExist()
     }
 
-    @Test fun singleProjectStartsCollapsed() {
-        sheet(state.copy(projects = listOf(Project("p1", "Alpha"))))
-        compose.onNodeWithContentDescription("Project: Alpha").assertExists()
-        compose.onNode(hasText("Alpha") and !hasContentDescription("Project: Alpha")).assertDoesNotExist()
-        compose.onNodeWithContentDescription("Search projects").assertDoesNotExist()
+    @Test fun explicitProjectStartsCollapsed() {
+        sheet(state.copy(projects = listOf(Project("p1", "Alpha", "/alpha"))), "p1")
+        compose.onNodeWithContentDescription("Working directory: /alpha").assertExists()
+        compose.onNode(hasText("Alpha") and !hasContentDescription("Working directory: /alpha")).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Enter path or search…").assertDoesNotExist()
     }
 
     @Test fun searchImeActionSelectsTopResultAndCollapses() {
-        val projects = state.copy(projects = listOf("Alpha", "Beta", "Alps", "Delta", "Echo", "Foxtrot").mapIndexed { i, t -> Project("p$i", t) })
+        val projects = state.copy(projects = listOf("Alpha", "Beta", "Alps", "Delta", "Echo", "Foxtrot").mapIndexed { i, t -> Project("p$i", t, "/" + t.lowercase()) })
         sheet(projects)
-        compose.onNode(hasImeAction(ImeAction.Search)).performImeAction()
-        compose.onNodeWithContentDescription("Project: Alpha").assertDoesNotExist()
-        compose.onNode(hasImeAction(ImeAction.Search)).performTextInput("Al")
-        compose.onNode(hasImeAction(ImeAction.Search)).performImeAction()
-        compose.onNodeWithContentDescription("Project: Alpha").assertExists()
-        compose.onNodeWithContentDescription("Search projects").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Working directory: /alpha").assertDoesNotExist()
+        compose.onNode(hasImeAction(ImeAction.Done)).performTextInput("Al")
+        compose.onNode(hasImeAction(ImeAction.Done)).performImeAction()
+        compose.onNodeWithContentDescription("Working directory: /alpha").assertExists()
+        compose.onNodeWithContentDescription("Enter path or search…").assertDoesNotExist()
     }
 
     @Test fun collapsingClearsSearchQuery() {
         sheet(many)
-        compose.onNodeWithText("Search projects").performTextInput("Project 07")
+        compose.onNodeWithText("Enter path or search…").performTextInput("Project 07")
         compose.onNode(hasText("Project 07") and hasClickAction() and !isEditable()).performClick()
-        compose.onNodeWithContentDescription("Project: Project 07").performClick()
+        compose.onNodeWithContentDescription("Working directory: /work/team/project-7").performClick()
         compose.onNodeWithText("Project 01").assertExists()
         compose.onNode(hasText("Project 07") and isEditable()).assertDoesNotExist()
     }
 
-    @Test fun lateArrivingProjectSelectsAndCollapses() {
+    @Test fun lateArrivingProjectCanBeSelectedAndCollapses() {
         val current = mutableStateOf(state.copy(projects = emptyList()))
         var started: ThreadDraft? = null
         compose.setContent { TrefoilTheme { NewThreadSheetContent(current.value, {}, { d, _ -> started = d }) } }
         compose.onNodeWithContentDescription("Start").assertIsNotEnabled()
-        compose.runOnIdle { current.value = state.copy(projects = listOf(Project("p9", "Late"))) }
-        compose.onNodeWithContentDescription("Project: Late").assertExists()
+        compose.runOnIdle { current.value = state.copy(projects = listOf(Project("p9", "Late", "/late"))) }
+        compose.onNodeWithText("Late").performClick()
+        compose.onNodeWithContentDescription("Working directory: /late").assertExists()
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertEquals("p9", started?.projectId) }
     }
 
     @Test fun defaultModeIsApprovalRequired() {
         var started: ThreadDraft? = null
-        sheet(state) { draft, _ -> started = draft }
+        sheet(state, "p1") { draft, _ -> started = draft }
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertEquals(RuntimeMode.ApprovalRequired, started?.runtimeMode); assertEquals("p1", started?.projectId) }
     }
 
     @Test fun startDisabledWhenReadOnly() {
-        sheet(state.copy(canWrite = false))
+        sheet(state.copy(canWrite = false), "p1")
         compose.onNodeWithContentDescription("Start").assertIsNotEnabled()
     }
 
@@ -183,11 +192,13 @@ class NewThreadFlowTest {
         compose.setContent { MaterialTheme { Conversation(state, { sent += it }, {}, { _, _, _ -> }, draft = draft, onSetRuntimeMode = { mode = it }, onSetModel = { model = it }) } }
         compose.onNodeWithText("New thread in Alpha").assertIsDisplayed()
         compose.onNodeWithText("Your first message starts the thread.").assertIsDisplayed()
+        compose.onNode(hasSetTextAction()).performClick()
         compose.onNodeWithContentDescription("Runtime mode: Supervised").performClick()
         compose.onNodeWithText("Full access").performClick()
         compose.onNodeWithContentDescription("Model: Model A").performClick()
         compose.onNodeWithContentDescription("claude").performClick()
         compose.onNodeWithText("Model B").performClick()
+        closeModelPicker()
         compose.onNodeWithText("What should the agent do?").performTextInput("hello")
         compose.onNodeWithContentDescription("Send message").performClick()
         compose.runOnIdle { assertEquals(RuntimeMode.FullAccess, mode); assertEquals(models[1], model); assertEquals(listOf("hello"), sent) }
@@ -195,13 +206,15 @@ class NewThreadFlowTest {
 
     @Test fun pickersDisabledWhenReadOnlyAndModelPickerWhenNoModels() {
         compose.setContent { MaterialTheme { Conversation(state.copy(selectedThreadId = "t", canWrite = false), {}, {}, { _, _, _ -> }) } }
-        compose.onNodeWithContentDescription("Runtime mode: not set").assertIsNotEnabled()
+        compose.onNode(hasSetTextAction()).performClick()
+        compose.onNodeWithContentDescription("Runtime mode: not set").assertDoesNotExist()
         compose.onNodeWithContentDescription("Model: not set").assertIsNotEnabled()
     }
 
     @Test fun modelPickerDisabledWithoutModels() {
         compose.setContent { MaterialTheme { Conversation(state.copy(selectedThreadId = "t", models = emptyList()), {}, {}, { _, _, _ -> }) } }
-        compose.onNodeWithContentDescription("Runtime mode: not set").assertIsEnabled()
+        compose.onNode(hasSetTextAction()).performClick()
+        compose.onNodeWithContentDescription("Runtime mode: not set").assertDoesNotExist()
         compose.onNodeWithContentDescription("Model: not set").assertIsNotEnabled()
     }
 
@@ -212,14 +225,14 @@ class NewThreadFlowTest {
 
     @Test fun dialogDefaultsToServerDefaultMode() {
         var started: ThreadDraft? = null
-        sheet(state.copy(defaultRuntimeMode = RuntimeMode.FullAccess)) { draft, _ -> started = draft }
+        sheet(state.copy(defaultRuntimeMode = RuntimeMode.FullAccess), "p1") { draft, _ -> started = draft }
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertEquals(RuntimeMode.FullAccess, started?.runtimeMode) }
     }
 
     @Test fun dialogShowsOnlySupportedModesAndFallsBackAfterModelChange() {
         var started: ThreadDraft? = null
-        sheet(state.copy(models = restricted)) { draft, _ -> started = draft }
+        sheet(state.copy(models = restricted), "p1") { draft, _ -> started = draft }
         compose.onNodeWithContentDescription("Access: Supervised").performClick()
         compose.onNodeWithText("Auto-accept edits").assertDoesNotExist()
         compose.onNodeWithText("Auto", substring = false).assertDoesNotExist()
@@ -228,6 +241,7 @@ class NewThreadFlowTest {
         compose.onNodeWithContentDescription("Model: Model A").performClick()
         compose.onNodeWithContentDescription("claude").performClick()
         compose.onNodeWithText("Model B").performClick()
+        closeModelPicker()
         compose.onNodeWithContentDescription("Access: Auto-accept edits").assertExists()
         compose.onNodeWithContentDescription("Access: Auto-accept edits").performClick()
         compose.onNodeWithText("Full access").assertDoesNotExist()
@@ -239,6 +253,7 @@ class NewThreadFlowTest {
     @Test fun composerModeMenuFiltersByModel() {
         val draft = ThreadDraft("p1", restricted[0])
         compose.setContent { MaterialTheme { Conversation(state.copy(models = restricted), {}, {}, { _, _, _ -> }, draft = draft) } }
+        compose.onNode(hasSetTextAction()).performClick()
         compose.onNodeWithContentDescription("Runtime mode: Supervised").performClick()
         compose.onNodeWithText("Full access").assertExists()
         compose.onNodeWithText("Auto-accept edits").assertDoesNotExist()
@@ -248,6 +263,7 @@ class NewThreadFlowTest {
         val more = models + ModelOption("codex", "gpt-b", "Model C")
         val locked = state.copy(models = more, selectedThreadId = "t", selectedModel = more[0], selectedRuntimeMode = RuntimeMode.Auto, selectedProviderLocked = true)
         compose.setContent { MaterialTheme { Conversation(locked, {}, {}, { _, _, _ -> }) } }
+        compose.onNode(hasSetTextAction()).performClick()
         compose.onNodeWithContentDescription("Model: Model A").performClick()
         compose.onNodeWithText("Model C").assertExists()
         compose.onNodeWithText("Model B").assertDoesNotExist()
@@ -256,6 +272,7 @@ class NewThreadFlowTest {
     @Test fun unlockedProviderListsAllModels() {
         val unlocked = state.copy(selectedThreadId = "t", selectedModel = models[0], selectedRuntimeMode = RuntimeMode.Auto)
         compose.setContent { MaterialTheme { Conversation(unlocked, {}, {}, { _, _, _ -> }) } }
+        compose.onNode(hasSetTextAction()).performClick()
         compose.onNodeWithContentDescription("Model: Model A").performClick()
         compose.onNodeWithContentDescription("claude").performClick()
         compose.onNodeWithText("Model B").assertExists()
@@ -274,10 +291,10 @@ class NewThreadFlowTest {
         repeat(2) {
             if (it == 0) compose.onNodeWithText("Reply…").performTextInput("hello")
             compose.onNodeWithContentDescription("Send message").performClick()
-            compose.onNodeWithText("Waiting for server confirmation…").assertIsDisplayed()
+            compose.runOnIdle { assertEquals(it + 1, ids.size) }
             compose.runOnIdle { outcomes.value = mapOf(ids.last() to SendOutcome.Failed) }
             compose.waitForIdle()
-            compose.onNodeWithText("Waiting for server confirmation…").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Send message").assertIsEnabled()
             compose.onNodeWithText("hello").assertExists()
         }
         compose.runOnIdle { assertEquals(2, ids.distinct().size) }
@@ -299,7 +316,7 @@ class NewThreadFlowTest {
 
     @Test fun effortPillShowsDefaultAndStartSendsNoOptionUntilPicked() {
         var started: ThreadDraft? = null
-        sheet(reasoningState) { draft, _ -> started = draft }
+        sheet(reasoningState, "p1") { draft, _ -> started = draft }
         compose.onNodeWithContentDescription("Reasoning: High").assertExists()
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertTrue(started!!.modelOptions.isEmpty()) }
@@ -307,7 +324,7 @@ class NewThreadFlowTest {
 
     @Test fun pickingEffortUpdatesLabelAndStartEmitsOption() {
         var started: ThreadDraft? = null
-        sheet(reasoningState) { draft, _ -> started = draft }
+        sheet(reasoningState, "p1") { draft, _ -> started = draft }
         compose.onNodeWithContentDescription("Reasoning: High").performClick()
         compose.onNodeWithText("Low").performClick()
         compose.onNodeWithContentDescription("Reasoning: Low").assertExists()
@@ -321,11 +338,12 @@ class NewThreadFlowTest {
             defaultModelSelection = ModelDefault("claude", "opus", mapOf("effort" to "low", "gone" to "x")),
             projectDefaults = mapOf("p2" to NewThreadDefaults(ModelDefault("codex", "gpt-a"), RuntimeMode.FullAccess)),
         )
-        sheet(configured) { draft, _ -> started = draft }
+        sheet(configured, "p1") { draft, _ -> started = draft }
         compose.onNodeWithContentDescription("Model: Opus").assertExists()
         compose.onNodeWithContentDescription("Reasoning: Low").assertExists()
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertEquals("opus" to mapOf<String, Any>("effort" to "low"), started!!.model.model to started!!.modelOptions) }
+        compose.onNodeWithContentDescription("Working directory: /alpha").performClick()
         compose.onNodeWithText("Beta").performClick()
         compose.onNodeWithContentDescription("Model: Plain").assertExists()
         compose.onNodeWithContentDescription("Access: Full access").assertExists()
@@ -339,20 +357,22 @@ class NewThreadFlowTest {
         compose.onNodeWithContentDescription("Model: Plain").performClick()
         compose.onNodeWithContentDescription("claude").performClick()
         compose.onNodeWithText("Opus").performClick()
+        closeModelPicker()
         compose.onNodeWithText("Beta").performClick()
-        compose.onNodeWithContentDescription("Project: Beta").performClick()
+        compose.onNodeWithContentDescription("Working directory: /beta").performClick()
         compose.onNodeWithText("Alpha").performClick()
         compose.onNodeWithContentDescription("Model: Opus").assertExists()
     }
 
     @Test fun switchingToModelWithoutEffortDropsOption() {
         var started: ThreadDraft? = null
-        sheet(reasoningState) { draft, _ -> started = draft }
+        sheet(reasoningState, "p1") { draft, _ -> started = draft }
         compose.onNodeWithContentDescription("Reasoning: High").performClick()
         compose.onNodeWithText("Low").performClick()
         compose.onNodeWithContentDescription("Model: Opus").performClick()
         compose.onNodeWithContentDescription("codex").performClick()
         compose.onNodeWithText("Plain").performClick()
+        closeModelPicker()
         compose.onAllNodes(hasContentDescription("Reasoning", substring = true)).assertCountEquals(0)
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertTrue(started!!.modelOptions.isEmpty()) }
@@ -365,9 +385,10 @@ class NewThreadFlowTest {
         var started: ThreadDraft? = null
         val written = mutableListOf<Boolean?>()
         val drafts = ComposerDraftUi(update = { _, _, _, _, _, _, fastMode -> written += fastMode })
-        compose.setContent { TrefoilTheme { NewThreadSheetContent(fastState.copy(environment = SavedEnvironment("env", "Env", "https://fixture.invalid", "env")), {}, { draft, _ -> started = draft }, composerDrafts = drafts) } }
+        compose.setContent { TrefoilTheme { NewThreadSheetContent(fastState.copy(environment = SavedEnvironment("env", "Env", "https://fixture.invalid", "env")), {}, { draft, _ -> started = draft }, composerDrafts = drafts, openProjectId = "p1") } }
         compose.onNodeWithContentDescription("Model: Opus").performClick()
-        compose.onNodeWithContentDescription("Fast mode").performClick()
+        compose.onNodeWithTag("model-option-fastMode").performClick()
+        closeModelPicker()
         compose.onNodeWithContentDescription("Model: Opus · Fast").assertExists()
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle {
@@ -378,11 +399,12 @@ class NewThreadFlowTest {
 
     @Test fun switchingToModelWithoutFastDropsIt() {
         var started: ThreadDraft? = null
-        sheet(fastState) { draft, _ -> started = draft }
+        sheet(fastState, "p1") { draft, _ -> started = draft }
         compose.onNodeWithContentDescription("Model: Opus").performClick()
-        compose.onNodeWithContentDescription("Fast mode").performClick()
+        compose.onNodeWithTag("model-option-fastMode").performClick()
         compose.onNodeWithContentDescription("codex").performClick()
         compose.onNodeWithText("Plain").performClick()
+        closeModelPicker()
         compose.onNodeWithContentDescription("Model: Plain").assertExists()
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertTrue(started!!.modelOptions.isEmpty()) }
@@ -391,11 +413,12 @@ class NewThreadFlowTest {
     @Test fun switchingToModelWithoutFastStoresNoFast() {
         val written = mutableListOf<Boolean?>()
         val drafts = ComposerDraftUi(update = { _, _, _, _, _, _, fastMode -> written += fastMode })
-        compose.setContent { TrefoilTheme { NewThreadSheetContent(fastState.copy(environment = SavedEnvironment("env", "Env", "https://fixture.invalid", "env")), {}, { _, _ -> }, composerDrafts = drafts) } }
+        compose.setContent { TrefoilTheme { NewThreadSheetContent(fastState.copy(environment = SavedEnvironment("env", "Env", "https://fixture.invalid", "env")), {}, { _, _ -> }, composerDrafts = drafts, openProjectId = "p1") } }
         compose.onNodeWithContentDescription("Model: Opus").performClick()
-        compose.onNodeWithContentDescription("Fast mode").performClick()
+        compose.onNodeWithTag("model-option-fastMode").performClick()
         compose.onNodeWithContentDescription("codex").performClick()
         compose.onNodeWithText("Plain").performClick()
+        closeModelPicker()
         compose.runOnIdle { assertEquals(listOf(true, null), written) }
     }
 
@@ -408,6 +431,7 @@ class NewThreadFlowTest {
         compose.onNodeWithContentDescription("Model: Plain").performClick()
         compose.onNodeWithContentDescription("claude").performClick()
         compose.onNodeWithText("Opus").performClick()
+        closeModelPicker()
         compose.onNodeWithContentDescription("Model: Opus").assertExists()
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertTrue(started!!.modelOptions.isEmpty()) }
@@ -415,9 +439,10 @@ class NewThreadFlowTest {
 
     @Test fun theDefaultsFastModeCanBeTurnedOff() {
         var started: ThreadDraft? = null
-        sheet(fastState.copy(defaultModelSelection = ModelDefault("claude", "opus", mapOf("fastMode" to true)))) { draft, _ -> started = draft }
+        sheet(fastState.copy(defaultModelSelection = ModelDefault("claude", "opus", mapOf("fastMode" to true))), "p1") { draft, _ -> started = draft }
         compose.onNodeWithContentDescription("Model: Opus · Fast").performClick()
-        compose.onNodeWithContentDescription("Fast mode").performClick()
+        compose.onNodeWithTag("model-option-fastMode").performClick()
+        closeModelPicker()
         compose.onNodeWithContentDescription("Model: Opus").assertExists()
         compose.onNodeWithContentDescription("Start").performClick()
         compose.runOnIdle { assertEquals(mapOf<String, Any>("fastMode" to false), started!!.modelOptions) }

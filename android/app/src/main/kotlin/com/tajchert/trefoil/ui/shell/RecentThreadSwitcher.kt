@@ -25,7 +25,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
@@ -256,6 +261,7 @@ internal fun RecentThreadSwitcherOverlay(
     onDismiss: () -> Unit,
 ) {
     val c = Tf.colors
+    val isDesktop = LocalDesktopWindowChrome.current != null
     val animationsOff = rememberAnimationsOff()
     val now = remember(switcher.order) { System.currentTimeMillis() }
     val backdropInteraction = remember { MutableInteractionSource() }
@@ -270,8 +276,10 @@ internal fun RecentThreadSwitcherOverlay(
     Box(
         Modifier
             .fillMaxSize()
-            .graphicsLayer { alpha = enterProgress.value.coerceIn(0f, 1f) }
-            .background(c.scrim)
+            .drawBehind {
+                val a = enterProgress.value.coerceIn(0f, 1f)
+                if (a > 0f) drawRect(c.scrim.copy(alpha = c.scrim.alpha * a))
+            }
             .testTag("recent-thread-switcher")
             .clickable(interactionSource = backdropInteraction, indication = null, onClick = onDismiss),
         contentAlignment = Alignment.Center,
@@ -284,7 +292,9 @@ internal fun RecentThreadSwitcherOverlay(
                 .fillMaxWidth()
                 .graphicsLayer {
                     val p = enterProgress.value
+                    val clamped = p.coerceIn(0f, 1f)
                     val s = 0.955f + 0.045f * p
+                    alpha = clamped
                     scaleX = s
                     scaleY = s
                     translationY = (1f - p) * 10.dp.toPx()
@@ -294,7 +304,7 @@ internal fun RecentThreadSwitcherOverlay(
             color = c.sheet,
             contentColor = c.text,
             border = BorderStroke(1.dp, c.line),
-            shadowElevation = 16.dp,
+            shadowElevation = if (isDesktop) 0.dp else 16.dp,
         ) {
             Column(Modifier.fillMaxWidth()) {
                 Row(
@@ -387,19 +397,34 @@ private fun RecentSwitcherRow(
     }
     val targetBg = if (highlighted) c.accentSoft else Color.Transparent
     val targetBorder = if (highlighted) c.accent.copy(alpha = 0.5f) else Color.Transparent
-    val rowBg = if (animationsOff) targetBg else animateColorAsState(targetBg, SwitcherHighlightSpring, label = "switcherRowBg").value
-    val rowBorder = if (animationsOff) targetBorder else animateColorAsState(targetBorder, SwitcherHighlightSpring, label = "switcherRowBorder").value
+    val rowBgState = if (animationsOff) null else animateColorAsState(targetBg, SwitcherHighlightSpring, label = "switcherRowBg")
+    val rowBorderState = if (animationsOff) null else animateColorAsState(targetBorder, SwitcherHighlightSpring, label = "switcherRowBorder")
     Row(
         Modifier
             .fillMaxWidth()
             .testTag("recent-switcher-row-${thread.id}")
             .tactileSpringPress(pressedScale = 0.985f)
             .clip(SwitcherRowShape)
-            .background(rowBg)
-            .then(
-                if (rowBorder.alpha > 0.005f) Modifier.border(width = 1.dp, color = rowBorder, shape = SwitcherRowShape)
-                else Modifier,
-            )
+            .drawBehind {
+                val radiusPx = 12.dp.toPx()
+                val bg = rowBgState?.value ?: targetBg
+                if (bg.alpha > 0.004f) {
+                    drawRoundRect(color = bg, cornerRadius = CornerRadius(radiusPx))
+                }
+                val border = rowBorderState?.value ?: targetBorder
+                if (border.alpha > 0.005f) {
+                    val strokePx = 1.dp.toPx()
+                    val half = strokePx / 2f
+                    val innerRadius = (radiusPx - half).coerceAtLeast(0f)
+                    drawRoundRect(
+                        color = border,
+                        topLeft = Offset(half, half),
+                        size = Size(size.width - strokePx, size.height - strokePx),
+                        cornerRadius = CornerRadius(innerRadius),
+                        style = Stroke(width = strokePx),
+                    )
+                }
+            }
             .handPointer()
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { selected = highlighted }

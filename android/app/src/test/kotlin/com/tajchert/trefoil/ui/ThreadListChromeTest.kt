@@ -4,6 +4,9 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -11,6 +14,8 @@ import androidx.compose.ui.unit.dp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.ThreadListChrome
+import com.tajchert.trefoil.ui.shell.DesktopWindowChrome
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -47,6 +52,68 @@ class ThreadListChromeTest {
     }
 
     private fun percentText() = compose.onAllNodesWithText("%", substring = true, useUnmergedTree = true)
+
+    @Test fun desktopKeepsInlineSearchAndFolderGrouping() {
+        compose.setContent {
+            TrefoilTheme {
+                CompositionLocalProvider(LocalDesktopWindowChrome provides DesktopWindowChrome()) {
+                    Box(Modifier.width(340.dp)) {
+                        ThreadList(state, {}, {}, shell = shell, chrome = ThreadListChrome(railPresent = true))
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("desktop-thread-list-chrome").assertIsDisplayed()
+        compose.onNode(hasSetTextAction()).assertIsDisplayed().performTextInput("Polish")
+        compose.mainClock.advanceTimeBy(150)
+        compose.onNodeWithText("Review the connection flow").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Clear search").performClick()
+        compose.mainClock.advanceTimeBy(150)
+        compose.onNodeWithContentDescription("Filter threads").performClick()
+        compose.onNodeWithText("Group by project folder").performClick()
+        compose.onNodeWithTag("project-folder-header").assertIsDisplayed()
+    }
+
+    @Test fun tabletSearchCanBeDismissedWithBackWhileAThreadIsSelected() {
+        show(340, ThreadListChrome(railPresent = true), selectedId = "a")
+        compose.onNodeWithContentDescription("Search").performClick()
+        compose.onNodeWithText("Search threads").performTextInput("Polish")
+        compose.mainClock.advanceTimeBy(150)
+        compose.onNodeWithText("Review the connection flow").assertDoesNotExist()
+        compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
+        compose.mainClock.advanceTimeBy(200)
+        compose.onNode(hasSetTextAction()).assertDoesNotExist()
+        compose.onNodeWithText("Review the connection flow").assertIsDisplayed()
+        compose.onNodeWithText("Group by project folder").performScrollTo().performClick()
+        compose.onNodeWithTag("project-folder-header").assertIsDisplayed()
+    }
+
+    @Test fun tabletShowsRemainingQuotaAndOpensUsage() {
+        var opens = 0
+        show(340, ThreadListChrome(onOpenNavigation = {}), shellActions = shell.copy(onUsage = { opens++ }))
+        compose.onNodeWithText("38%", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNode(hasContentDescription("Limits and usage", substring = true)).performClick()
+        assertEquals(1, opens)
+    }
+
+    @Test fun tabletSelectionRemainsAvailableFromHeaderAndPhoneStillLongPressesToSelect() {
+        var tablet by mutableStateOf(true)
+        compose.setContent {
+            TrefoilTheme {
+                Box(Modifier.width(360.dp)) {
+                    ThreadList(state, {}, {}, shell = shell, chrome = ThreadListChrome(railPresent = tablet))
+                }
+            }
+        }
+        compose.onNodeWithContentDescription("Select threads").performClick()
+        compose.onNodeWithText("Polish the Android thread list").performClick()
+        compose.onNode(isSelected() and hasText("Polish the Android thread list")).assertExists()
+        compose.runOnUiThread { compose.activity.onBackPressedDispatcher.onBackPressed() }
+        compose.runOnIdle { tablet = false }
+        compose.onNodeWithText("Polish the Android thread list").performTouchInput { longClick() }
+        compose.onNode(isSelected() and hasText("Polish the Android thread list")).assertExists()
+        compose.onNodeWithText("Copy thread ID").assertDoesNotExist()
+    }
 
     @Test fun defaultChromeIsThePhoneHeader() {
         show(380, ThreadListChrome())

@@ -9,8 +9,19 @@ import java.util.Locale
  */
 
 /** Open (not archived, settled or snoozed) threads that need approval or input, in thread-list order. */
-internal fun needsYouThreads(threads: List<ThreadSummary>, now: Long = System.currentTimeMillis()): List<ThreadSummary> =
-    threadSections(threadShelves(threads, now), ThreadFilter.NeedsYou).flatMap { it.threads }
+internal fun needsYouThreads(threads: List<ThreadSummary>, now: Long = System.currentTimeMillis()): List<ThreadSummary> {
+    if (threads.none(::threadNeedsYou)) return emptyList()
+    // Roll up child requests before filtering. A pinned or working peer can move its entire group.
+    val rows = threadListRows(threads)
+    val waiting = rows.filter(::threadNeedsYou)
+    if (waiting.isEmpty()) return emptyList()
+    val groups = waiting.mapNotNullTo(HashSet()) { it.group?.id }
+    val candidates = if (groups.isEmpty()) waiting else rows.filter {
+        it.group?.id in groups || threadNeedsYou(it)
+    }
+    val shelves = threadShelves(candidates, now, alreadyNormalized = true)
+    return threadSections(shelves, ThreadFilter.NeedsYou).firstOrNull()?.threads.orEmpty()
+}
 
 /** Threads in [needsYou] that were not needing the user in [previousIds] and are not the open conversation. */
 internal fun threadsToAnnounce(previousIds: Set<String>, needsYou: List<ThreadSummary>, openThreadId: String?): List<ThreadSummary> =
@@ -32,12 +43,13 @@ internal data class AttentionStep(val track: AttentionTrack, val announce: List<
 internal fun attentionStep(
     track: AttentionTrack, environmentId: String?, connected: Boolean, fresh: Boolean,
     threads: List<ThreadSummary>, openThreadId: String?, now: Long = System.currentTimeMillis(),
+    waiting: List<ThreadSummary>? = null,
 ): AttentionStep {
     val base = if (environmentId != track.environmentId || !connected) AttentionTrack(environmentId, null) else track
     if (!connected) return AttentionStep(base, emptyList())
     val previous = base.needsYouIds
     if (previous == null && !fresh) return AttentionStep(base, emptyList())
-    val needsYou = needsYouThreads(threads, now)
+    val needsYou = waiting ?: needsYouThreads(threads, now)
     val ids = needsYou.mapTo(HashSet()) { it.id }
     val announce = if (previous == null) emptyList() else threadsToAnnounce(previous, needsYou, openThreadId)
     return AttentionStep(AttentionTrack(environmentId, ids), announce)

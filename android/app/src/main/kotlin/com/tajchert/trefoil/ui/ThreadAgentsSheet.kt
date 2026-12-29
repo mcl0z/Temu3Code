@@ -74,12 +74,10 @@ internal data class AgentRowUi(
     val liveElapsed: Boolean = false,
 ) {
     /** True when this node or any descendant is actively running or awaiting user action (lights up ancestor tree branches). */
-    val subtreeActive: Boolean
-        get() = tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention || children.any { it.subtreeActive }
+    val subtreeActive: Boolean = tone == SubagentTone.Working || tone == SubagentTone.NeedsAttention || children.any { it.subtreeActive }
 
     /** True when this node or any descendant currently waits on user input, secret entry, or approval. */
-    val subtreeNeedsAttention: Boolean
-        get() = pendingRequest != null || children.any { it.subtreeNeedsAttention }
+    val subtreeNeedsAttention: Boolean = pendingRequest != null || children.any { it.subtreeNeedsAttention }
 }
 
 private fun workflowMemberRow(
@@ -234,6 +232,7 @@ internal fun agentRows(
             .map { buildSubagentNode(it, visiting) }
         visiting.remove(id)
         val allChildren = (if (wfChildren.isEmpty()) directNested else wfChildren + directNested)
+            .distinctBy { it.id }
             .sortedBy { !it.subtreeNeedsAttention }
         return if (allChildren.isEmpty()) base else base.copy(children = allChildren)
     }
@@ -354,7 +353,7 @@ internal fun ThreadAgentsSheet(
             }
         } else {
             TfModalSideSheet(onDismiss = dismiss, title = tr("Agents", "代理")) {
-                ThreadAgentsSheetContent(rows, onOpen, onStopRow, Modifier.padding(top = 16.dp), threadId = effectiveThreadId)
+                ThreadAgentsSheetContent(rows, onOpen, onStopRow, Modifier.padding(top = 16.dp), threadId = effectiveThreadId, horizontalPadding = 16.dp)
             }
         }
         return
@@ -389,6 +388,7 @@ internal fun ThreadAgentsSheetContent(
     showHeading: Boolean = true,
     onClose: (() -> Unit)? = null,
     threadId: String? = null,
+    horizontalPadding: Dp = 12.dp,
 ) {
     val c = Tf.colors
     var stoppingId by remember(threadId) { mutableStateOf<String?>(null) }
@@ -411,8 +411,8 @@ internal fun ThreadAgentsSheetContent(
     val list = rememberLazyListState()
     val onRequestStopRow: (String) -> Unit = remember { { id -> stoppingId = id } }
 
-    // A lazy list: only visible agent subtrees compose, and rows are keyed by unique agent id so the 1s elapsed tick
-    // stays isolated inside active AgentElapsedText leaves.
+    // One lazy item per agent, including workflow members and nested agents.
+    val treeItems = remember(displayRows) { agentTreeItems(displayRows) }
     @Composable
     fun AgentItems(heading: Boolean, horizontalPadding: Dp, bottomPadding: Dp, listModifier: Modifier) {
         LazyColumn(
@@ -447,28 +447,31 @@ internal fun ThreadAgentsSheetContent(
                     )
                 }
             }
-            itemsIndexed(displayRows, key = { _, row -> row.id }, contentType = { _, _ -> "agent" }) { index, row ->
-                AgentTreeSubtree(
+            itemsIndexed(treeItems, key = { _, item -> item.key }, contentType = { _, _ -> "agent" }) { _, item ->
+                val row = item.row
+                TreeRow(
                     row = row,
-                    level = 0,
-                    isLast = true,
+                    level = item.level,
+                    isLast = item.isLast,
                     branchActive = row.subtreeActive,
                     branchAttention = row.subtreeNeedsAttention,
-                    nextSiblingsActive = false,
-                    nextSiblingsAttention = false,
-                    ancestorGuides = emptyList(),
+                    nextSiblingsActive = item.nextSiblingsActive,
+                    nextSiblingsAttention = item.nextSiblingsAttention,
+                    hasChildren = row.children.isNotEmpty(),
+                    stemActive = row.children.any { it.subtreeActive },
+                    stemAttention = row.children.any { it.subtreeNeedsAttention },
+                    ancestorGuides = item.guides,
+                    compactDialog = onClose != null,
                     onOpen = onOpen,
-                    onRequestStop = onRequestStopRow,
+                    onRequestStop = { onRequestStopRow(row.id) },
                 )
-                if (index < displayRows.lastIndex) {
-                    HorizontalDivider(color = c.line.copy(alpha = 0.7f))
-                }
+                if (item.dividerAfter) HorizontalDivider(color = c.line.copy(alpha = 0.7f))
             }
         }
     }
 
     if (onClose == null) {
-        AgentItems(showHeading, horizontalPadding = 12.dp, bottomPadding = 20.dp, listModifier = modifier.fillMaxWidth())
+        AgentItems(showHeading, horizontalPadding = horizontalPadding, bottomPadding = 20.dp, listModifier = modifier.fillMaxWidth())
     } else {
         Column(modifier.fillMaxWidth()) {
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -575,6 +578,9 @@ private data class TreeGuide(
 private const val TREE_WIDE_LEVELS = 4
 private val TREE_PAD_START = 4.dp
 private val TREE_PAD_END = 4.dp
+private val TREE_STOP_SIZE = 40.dp
+private val DIALOG_CHEVRON_SIZE = 20.dp
+private val DIALOG_ACTION_GAP = 12.dp
 private val TREE_PAD_Y = 10.dp
 private val TREE_MARK_SIZE = 16.dp
 private val TREE_MARK_GAP = 10.dp
@@ -592,66 +598,38 @@ private fun treeIndentOf(level: Int): Dp {
     return TREE_PAD_START + TREE_INDENT * wide + TREE_DEEP_INDENT * deep
 }
 
-@Composable
-private fun AgentTreeSubtree(
-    row: AgentRowUi,
-    level: Int,
-    isLast: Boolean,
-    branchActive: Boolean,
-    branchAttention: Boolean,
-    nextSiblingsActive: Boolean,
-    nextSiblingsAttention: Boolean,
-    ancestorGuides: List<TreeGuide>,
-    onOpen: (String) -> Unit,
-    onRequestStop: (String) -> Unit,
-) {
-    val hasChildren = row.children.isNotEmpty()
-    val stemActive = hasChildren && row.children.any { it.subtreeActive }
-    val stemAttention = hasChildren && row.children.any { it.subtreeNeedsAttention }
-    TreeRow(
-        row = row,
-        level = level,
-        isLast = isLast,
-        branchActive = branchActive,
-        branchAttention = branchAttention,
-        nextSiblingsActive = nextSiblingsActive,
-        nextSiblingsAttention = nextSiblingsAttention,
-        hasChildren = hasChildren,
-        stemActive = stemActive,
-        stemAttention = stemAttention,
-        ancestorGuides = ancestorGuides,
-        onOpen = onOpen,
-        onRequestStop = { onRequestStop(row.id) },
-    )
-    if (hasChildren) {
-        val childGuides = if (level == 0) {
-            ancestorGuides
-        } else {
-            ancestorGuides + TreeGuide(
-                level = level - 1,
-                continues = !isLast,
-                active = nextSiblingsActive,
-                attention = nextSiblingsAttention,
-            )
-        }
-        row.children.forEachIndexed { idx, child ->
-            val laterSiblings = row.children.drop(idx + 1)
-            val laterSiblingsActive = laterSiblings.any { it.subtreeActive }
-            val laterSiblingsAttention = laterSiblings.any { it.subtreeNeedsAttention }
-            AgentTreeSubtree(
-                row = child,
-                level = level + 1,
-                isLast = idx == row.children.lastIndex,
-                branchActive = child.subtreeActive,
-                branchAttention = child.subtreeNeedsAttention,
-                nextSiblingsActive = laterSiblingsActive,
-                nextSiblingsAttention = laterSiblingsAttention,
-                ancestorGuides = childGuides,
-                onOpen = onOpen,
-                onRequestStop = onRequestStop,
-            )
+private class AgentTreeItem(
+    val key: String,
+    val row: AgentRowUi,
+    val level: Int,
+    val isLast: Boolean,
+    val nextSiblingsActive: Boolean,
+    val nextSiblingsAttention: Boolean,
+    val guides: List<TreeGuide>,
+    var dividerAfter: Boolean = false,
+)
+
+/** Build the connector metadata once per tree. The last active sibling determines the
+ * entire vertical guide, without copying or walking each remaining suffix for every row. */
+private fun agentTreeItems(roots: List<AgentRowUi>): List<AgentTreeItem> = buildList {
+    fun appendRows(rows: List<AgentRowUi>, level: Int, parentKey: String, guides: List<TreeGuide>) {
+        val lastActive = rows.indexOfLast { it.subtreeActive }
+        val lastAttention = rows.indexOfLast { it.subtreeNeedsAttention }
+        rows.forEachIndexed { index, row ->
+            val root = level == 0
+            val isLast = root || index == rows.lastIndex
+            val active = !root && index < lastActive
+            val attention = !root && index < lastAttention
+            val key = parentKey + row.id.length + ":" + row.id
+            add(AgentTreeItem(key, row, level, isLast, active, attention, guides))
+            if (row.children.isNotEmpty()) {
+                val childGuides = if (root) guides else guides + TreeGuide(level - 1, !isLast, active, attention)
+                appendRows(row.children, level + 1, key, childGuides)
+            }
+            if (root && index != rows.lastIndex) last().dividerAfter = true
         }
     }
+    appendRows(roots, 0, "agent:", emptyList())
 }
 
 /**
@@ -671,6 +649,7 @@ private fun TreeRow(
     stemActive: Boolean,
     stemAttention: Boolean,
     ancestorGuides: List<TreeGuide>,
+    compactDialog: Boolean,
     onOpen: (String) -> Unit,
     onRequestStop: () -> Unit,
 ) {
@@ -693,6 +672,9 @@ private fun TreeRow(
     }
     val openId = row.openThreadId
     val showStopControl = row.canStop || row.stopping
+    // The landscape dialog keeps the open affordance at the trailing edge on every openable row.
+    val trailingChevron = compactDialog && openId != null
+    val stopInset = TREE_PAD_END + if (trailingChevron) DIALOG_CHEVRON_SIZE + DIALOG_ACTION_GAP else 0.dp
     val rowIndent = treeIndentOf(level)
     val drawConnectors = level > 0 || hasChildren || ancestorGuides.any { it.continues }
 
@@ -805,13 +787,11 @@ private fun TreeRow(
             }
         }
 
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Top,
-        ) {
+        Box(Modifier.fillMaxWidth()) {
             Row(
                 Modifier
-                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(end = if (showStopControl && !trailingChevron) TREE_STOP_SIZE + TREE_PAD_END else 0.dp)
                     .then(
                         if (openId != null) {
                             Modifier
@@ -827,7 +807,7 @@ private fun TreeRow(
                     )
                     .padding(
                         start = rowIndent,
-                        end = if (showStopControl) 4.dp else TREE_PAD_END,
+                        end = if (showStopControl && trailingChevron) stopInset + TREE_STOP_SIZE + TREE_PAD_END else TREE_PAD_END,
                         top = TREE_PAD_Y,
                         bottom = TREE_PAD_Y,
                     ),
@@ -901,7 +881,7 @@ private fun TreeRow(
                             }
                         }
 
-                        if (openId != null) {
+                        if (openId != null && !trailingChevron) {
                             Icon(
                                 imageVector = TfIcons.ChevronRight,
                                 contentDescription = null,
@@ -937,8 +917,17 @@ private fun TreeRow(
                 }
             }
 
+            if (trailingChevron) {
+                Icon(
+                    imageVector = TfIcons.ChevronRight,
+                    contentDescription = null,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(end = TREE_PAD_END, top = TREE_PAD_Y).size(DIALOG_CHEVRON_SIZE),
+                    tint = if (pending != null) c.amber else c.muted,
+                )
+            }
+            // A sibling above the open target consumes its own taps, including while a stop is pending.
             if (showStopControl) {
-                Box(Modifier.padding(end = TREE_PAD_END, top = 4.dp)) {
+                Box(Modifier.align(Alignment.TopEnd).padding(end = stopInset, top = 4.dp)) {
                     CompactAgentStopButton(
                         title = row.title,
                         stopping = row.stopping,
@@ -1077,7 +1066,7 @@ private fun CompactAgentStopButton(
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(TREE_STOP_SIZE)
             .clip(CircleShape)
             .semantics {
                 contentDescription = label

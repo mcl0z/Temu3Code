@@ -276,6 +276,13 @@ data class ProviderInstance(
     val updateOutput: String? = null,
     val compatibilityMessage: String? = null,
     val isDefault: Boolean = false,
+    val availability: String? = null,
+    val canListNativeSessions: Boolean = false,
+    val canConfigureAcp: Boolean = false,
+    val canLogoutAcp: Boolean = false,
+    val pendingAcpLoginId: String? = null,
+    val supportsTextGeneration: Boolean = true,
+    val investigatesCheckout: Boolean = true,
 )
 /** [allowCustomAnswer] is T3 `allowCustomAnswer != false` (a typed answer is accepted); [minSelections] the fewest options a required multi-select needs. */
 data class Question(
@@ -322,6 +329,7 @@ data class ModelOption(
     val isCustom: Boolean = false,
     /** What the provider wants users to know before they pick this model (`notice`), plain text. */
     val notice: String? = null,
+    val aliases: List<String> = emptyList(),
 ) {
     /** The model's reasoning control (T3 `isReasoningSelect`): the first reasoning select. */
     val reasoning: ModelOptionDescriptor.Select? get() = descriptors.filterIsInstance<ModelOptionDescriptor.Select>().firstOrNull { it.isReasoning }
@@ -377,9 +385,14 @@ fun ClientState.defaultableModels(): List<ModelOption> =
  */
 fun ClientState.newThreadSettings(projectId: String?): NewThreadSettings {
     val project = projectId?.let { projectDefaults[it] }
-    val defaultable = defaultableModels()
-    fun offered(selection: ModelDefault?) = selection?.let { s -> defaultable.firstOrNull { it.instanceId == s.instanceId && it.model == s.model }?.let { it to s } }
-    val (model, selection) = offered(project?.model) ?: offered(defaultModelSelection) ?: (defaultable.firstOrNull() to null)
+    val disabled = projectId?.let { serverSettings.disabledProjectProviders[it] }.orEmpty()
+    val defaultable = defaultableModels().let { models ->
+        if (disabled.isEmpty()) models else models.filterNot { it.instanceId in disabled }
+    }
+    fun offered(selection: ModelDefault?) = selection?.let { s -> defaultable.resolveDefaultModel(s)?.let { it to s } }
+    val inherited = defaultModelSelection.takeUnless { projectId in serverSettings.automaticModelProjects }
+    val primary = offered(project?.model) ?: offered(inherited) ?: (defaultable.firstOrNull() to null)
+    val (model, selection) = fallbackForNewThread(primary.first, defaultable) ?: primary
     return NewThreadSettings(
         model,
         selection?.let { model?.validOptions(it.options) }.orEmpty(),
@@ -413,6 +426,9 @@ data class ThreadDraft(
     val envMode: ThreadEnvMode = ThreadEnvMode.Local,
 )
 enum class ConnectionStatus { Disconnected, Connecting, Connected, Reconnecting, Error }
+/** Public metadata only. The server owns the generator's endpoint and credentials. */
+data class TextGenerator(val label: String, val enabled: Boolean)
+
 /** Server-wide settings mirrored from `ServerConfig.settings` and `settingsUpdated`. */
 data class ServerSettingsState(
     val promptSuggestionsEnabled: Boolean = false,
@@ -434,6 +450,43 @@ data class ServerSettingsState(
     val branchNamePrefix: String = "t3",
     val threadTitleInstructions: String = "",
     val sourceControlCustomInstructions: String = "",
+    /** Only expose newer controls when the live server actually reports the setting. */
+    val reportedKeys: Set<String> = emptySet(),
+    val automaticModelProjects: Set<String> = emptySet(),
+    val disabledProjectProviders: Map<String, Set<String>> = emptyMap(),
+    val fallbackModelSelection: ModelDefault? = null,
+    val textGenerationModelSelection: ModelDefault? = null,
+    val textGenerators: Map<String, TextGenerator> = emptyMap(),
+    val reviewGuideModelSelection: ModelDefault? = null,
+    val sourceControlWriterModelSelection: ModelDefault? = null,
+    val responseStreamingMode: String = "paragraph",
+    val idleCompaction: String = "onReturn",
+    val legacyIdleModeString: Boolean = false,
+    val sidebarAutoSettleAfterDays: Int? = 7,
+    val sidebarAutoSettleKeepPullRequests: Boolean = false,
+    val telemetryTier: String? = null,
+    val autoUpdateProviders: Boolean = false,
+    val workflowsEnabled: Boolean = false,
+    val workflowSkippedRunsKept: Int = 500,
+    val defaultAutoPull: Boolean = false,
+    val worktreeSubmodules: String? = null,
+    val worktreesDirectory: String = "",
+    val addProjectBaseDirectory: String = "",
+    val ghqCloneLayout: Boolean = false,
+    val branchNamingMode: String = "static",
+    val branchNameInstructions: String = "",
+    val sourceControlWritingMode: String = "repo_conventions",
+    val followChangeRequestTemplates: Boolean = true,
+    val reviewGuidesEnabled: Boolean = false,
+    val reviewGuideInstructions: String = "",
+    val backgroundActivityProfile: String = "balanced",
+    val enableAgentBrowserAccess: Boolean = true,
+    val enableDeviceSupport: Boolean = false,
+    val enableAgentDeviceAccess: Boolean = false,
+    val requireConnectDeviceApproval: Boolean = false,
+    val agentFeedbackMode: String = "on-request",
+    val usageHistoryRetentionDays: Int? = 92,
+    val storageCleanup: StorageCleanupPolicy = StorageCleanupPolicy(),
 )
 /**
  * Active thread's latest context window usage snapshot derived from the thread projection
@@ -490,8 +543,12 @@ data class ClientState(
     val selectedModel: ModelOption? = null,
     /** Selected thread's explicit `modelSelection.options` (id to String or Boolean); empty when none. */
     val selectedModelOptions: ModelOptionValues = emptyMap(),
+    /** Display-only defaults reported by the active provider thread for this exact selection. */
+    val reportedModelOptions: ModelOptionValues = emptyMap(),
     /** True when the selected thread has started and the server cannot hand it to another provider instance. */
     val selectedProviderLocked: Boolean = false,
+    /** Server `managedPolicy.limits.maxRuntimeMode`, when the environment enforces a ceiling. */
+    val maxRuntimeMode: RuntimeMode? = null,
     /** Server `settings.defaultRuntimeMode`; null when not reported. */
     val defaultRuntimeMode: RuntimeMode? = null,
     /** Server `settings.defaultThreadEnvMode`; null when not reported (T3 built-in default is local). */
@@ -600,6 +657,10 @@ data class ClientState(
     val threadHandoffSupported: Boolean = false,
     /** Server `environment.capabilities.commandOutputStreaming` (JSON `true` only); gates [TrefoilClient.commandOutput]. */
     val commandOutputStreamingSupported: Boolean = false,
+    /** Server capabilities for global cleanup rules, settled-thread retention and manual cleanup. */
+    val storageCleanupSupported: Boolean = false,
+    val settledWorktreeCleanupSupported: Boolean = false,
+    val storageCleanupRunSupported: Boolean = false,
     /** Selected thread's projection `thread.handoff`; null when none or not read. Read it through [selectedHandoff]. */
     val selectedThreadHandoff: ThreadHandoff? = null,
     /** Selected thread's latest context window usage snapshot derived from the thread projection; null when not reported. */
@@ -644,6 +705,9 @@ data class ClientState(
     /** Session grants `filesystem:read` (folder browsing for add project). */
     val canReadFiles: Boolean = false,
 ) {
+    val displayedModelOptions: ModelOptionValues get() =
+        if (reportedModelOptions.isEmpty()) selectedModelOptions else reportedModelOptions + selectedModelOptions
+
     /** Projects can be added: connected, fresh, `orchestration:operate` (same as [canWriteThreads]). */
     val canCreateProjects: Boolean get() = canWriteThreads
     /** Repositories can be cloned into new projects: [canCreateProjects], `source-control:write` and `projectCloneTracking`. */

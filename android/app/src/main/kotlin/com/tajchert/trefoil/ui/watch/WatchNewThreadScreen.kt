@@ -73,8 +73,7 @@ internal fun WatchNewThreadScreen(
     var selectedInstanceId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedModelId by rememberSaveable { mutableStateOf<String?>(null) }
     var chosenModeWire by rememberSaveable { mutableStateOf<String?>(null) }
-    var chosenEffort by rememberSaveable { mutableStateOf<String?>(null) }
-    var chosenFast by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var chosenOptions by rememberSaveable { mutableStateOf<ModelOptionValues>(emptyMap()) }
     var chosenEnvWire by rememberSaveable { mutableStateOf<String?>(null) }
     var pickingModel by rememberSaveable { mutableStateOf(false) }
     var promptText by rememberSaveable { mutableStateOf("") }
@@ -107,26 +106,12 @@ internal fun WatchNewThreadScreen(
             defaults.model
         }
     }
-    val reasoning = model?.reasoning?.takeIf { it.selectableChoices.isNotEmpty() }
     val baseOptions = if (model != null && model.sameModelAs(defaults.model)) defaults.options else emptyMap()
-    val explicitOptions: ModelOptionValues = remember(model, baseOptions, reasoning, chosenEffort, chosenFast) {
-        model?.validOptions(
-            baseOptions + listOfNotNull(
-                reasoning?.id?.let { id -> chosenEffort?.let { id to it } },
-                chosenFast?.let { FAST_MODE_OPTION_ID to it },
-            ),
-        ).orEmpty()
+    val explicitOptions = remember(model, baseOptions, chosenOptions) {
+        model?.validOptions(baseOptions + chosenOptions).orEmpty()
     }
-
-    LaunchedEffect(model, reasoning) {
-        if (chosenEffort != null && (reasoning == null || model.validOptions(mapOf(reasoning.id to chosenEffort!!)).isEmpty())) {
-            chosenEffort = null
-        }
-    }
-    LaunchedEffect(model) {
-        if (chosenFast != null && (model == null || model.validOptions(mapOf(FAST_MODE_OPTION_ID to chosenFast!!)).isEmpty())) {
-            chosenFast = null
-        }
+    fun pickOption(id: String, value: Any) {
+        if (model?.offersOptionValue(id, value) == true) chosenOptions = model.validOptions(chosenOptions + (id to value))
     }
 
     val allowedModes = remember(model) { allowedRuntimeModes(model) }
@@ -166,13 +151,9 @@ internal fun WatchNewThreadScreen(
             onSelectModel = { chosen ->
                 selectedInstanceId = chosen.instanceId
                 selectedModelId = chosen.model
-                chosenEffort = null
-                chosenFast = null
+                if (!chosen.sameModelAs(model)) chosenOptions = emptyMap()
             },
-            onSetModelOption = { id, value ->
-                if (id == FAST_MODE_OPTION_ID && value is Boolean) chosenFast = value
-                else if (value is String) chosenEffort = value
-            },
+            onSetModelOption = ::pickOption,
             onSetModelFavorite = onSetModelFavorite,
         )
         return
@@ -453,7 +434,7 @@ internal fun WatchNewThreadScreen(
                 val effortText = remember(model, explicitOptions) {
                     reasoningChoice(model, explicitOptions, threadSelection = false)?.let { watchCompactEffortLabel(it.id, it.label) }
                 }
-                val fastText = if (fastModeOn(model, explicitOptions)) tr("Fast", "极速") else null
+                val fastText = model?.activeSpeedLabel(explicitOptions)
                 val sub = listOfNotNull(effortText, fastText).joinToString(" · ")
                 Surface(
                     onClick = { pickingModel = true },
@@ -497,10 +478,7 @@ internal fun WatchNewThreadScreen(
                         values = explicitOptions,
                         enabled = !launchingProject,
                         threadSelection = false,
-                        onSetOption = { id, value ->
-                            if (id == FAST_MODE_OPTION_ID && value is Boolean) chosenFast = value
-                            else if (value is String) chosenEffort = value
-                        },
+                        onSetOption = ::pickOption,
                     )
                 }
             }
