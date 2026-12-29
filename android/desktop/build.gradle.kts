@@ -1,3 +1,6 @@
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 
 plugins {
@@ -72,6 +75,53 @@ sourceSets {
     }
 }
 
+// The extended set contains over 11,000 vector getters. Keep it on the compiler
+// classpath, then collect only the getters referenced by the compiled desktop app.
+@CacheableTask
+abstract class PackageDesktopIcons : DefaultTask() {
+    @get:Classpath abstract val library: ConfigurableFileCollection
+    @get:Classpath abstract val classes: ConfigurableFileCollection
+    @get:OutputFile abstract val outputJar: RegularFileProperty
+
+    @TaskAction
+    fun pack() {
+        val reference = Regex("androidx/compose/material/icons/[A-Za-z0-9_/]+Kt")
+        ZipFile(library.singleFile).use { source ->
+            val used = sortedSetOf<String>()
+            fun collect(bytes: ByteArray) {
+                // The owner of each static icon getter is a UTF-8 constant in JVM bytecode.
+                val constants = bytes.toString(Charsets.ISO_8859_1)
+                if ("androidx/compose/material/icons/" !in constants) return
+                for (match in reference.findAll(constants)) {
+                    val name = match.value + ".class"
+                    val entry = source.getEntry(name) ?: continue // Core icons live in their own jar.
+                    if (used.add(name)) source.getInputStream(entry).use { collect(it.readBytes()) }
+                }
+            }
+            classes.asFileTree.matching { include("**/*.class") }.forEach { collect(it.readBytes()) }
+            check(used.isNotEmpty()) { "No extended desktop icons found. Check icon library and bytecode format." }
+            ZipOutputStream(outputJar.get().asFile.outputStream().buffered()).use { out ->
+                for (name in used) {
+                    out.putNextEntry(ZipEntry(name).apply { time = 0L })
+                    source.getInputStream(source.getEntry(name)).use { it.copyTo(out) }
+                    out.closeEntry()
+                }
+            }
+            logger.lifecycle("Packaged ${used.size} extended desktop icons")
+        }
+    }
+}
+
+val extendedIcons by configurations.creating {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+val packageDesktopIcons by tasks.registering(PackageDesktopIcons::class) {
+    library.from(extendedIcons)
+    classes.from(sourceSets.main.get().output.classesDirs)
+    outputJar.set(layout.buildDirectory.file("generated/icons/material-icons-used.jar"))
+}
+
 dependencies {
     testImplementation(libs.junit)
     implementation(project(":core:model"))
@@ -80,7 +130,11 @@ dependencies {
     implementation(project(":core:ssh"))
     implementation(compose.desktop.currentOs)
     implementation(compose.material3)
-    implementation("org.jetbrains.compose.material:material-icons-extended-desktop:${libs.versions.composeIconsDesktop.get()}")
+    val iconLibrary = "org.jetbrains.compose.material:material-icons-extended-desktop:${libs.versions.composeIconsDesktop.get()}"
+    implementation("org.jetbrains.compose.material:material-icons-core-desktop:${libs.versions.composeIconsDesktop.get()}")
+    compileOnly(iconLibrary)
+    extendedIcons(iconLibrary)
+    runtimeOnly(files(packageDesktopIcons))
     implementation(libs.coroutines.core)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:${libs.versions.coroutines.get()}")
     implementation(libs.serialization.json)
@@ -93,7 +147,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Deb)
             packageName = "Temu3Code"
-            packageVersion = "1.15.2"
+            packageVersion = "1.15.3"
             description = "Temu3Code Desktop Client for T3 Code"
             vendor = "Temu3Code"
             modules("java.desktop", "java.instrument", "java.logging", "java.naming", "java.net.http", "java.prefs", "java.sql", "java.xml", "jdk.crypto.ec", "jdk.unsupported")

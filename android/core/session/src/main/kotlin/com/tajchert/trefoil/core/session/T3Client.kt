@@ -20,7 +20,6 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
-import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 private const val FRESH_THREAD_WAIT_MS = 3_500L
@@ -569,21 +568,19 @@ class T3Client(
         val call = http.newCall(request)
         timeoutMillis?.let { call.timeout().timeout(it, java.util.concurrent.TimeUnit.MILLISECONDS) }
         if (!enqueued) return execute(call, onSuccess, maxBodyBytes)
-        val response = suspendCancellableCoroutine { continuation ->
-            continuation.invokeOnCancellation { call.cancel() }
+        return suspendCancellableCoroutine { continuation ->
+            // A cancellation handler can run on the thread cancelling the job, including Main.
+            continuation.invokeOnCancellation { Dispatchers.IO.asExecutor().execute { call.cancel() } }
             call.enqueue(object : Callback {
-                override fun onResponse(call: Call, response: Response) { if (continuation.isActive) continuation.resume(response) else response.close() }
+                override fun onResponse(call: Call, response: Response) {
+                    // Keep ownership on OkHttp's worker, even if cancellation races delivery of
+                    // the headers. Only the parsed value crosses back to the caller.
+                    if (!continuation.isActive) return response.close()
+                    continuation.resumeWith(runCatching { response.use { parseFetched(it, onSuccess, maxBodyBytes) } })
+                }
                 override fun onFailure(call: Call, e: java.io.IOException) { if (continuation.isActive) continuation.resumeWithException(e) }
             })
         }
-        // Cancelling the call reaches a body read stalled after the headers; the response is closed even when
-        // cancellation lands before the IO dispatch runs the read.
-        return try {
-            withContext(Dispatchers.IO) {
-                val cancellation = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
-                try { response.use { parseFetched(it, onSuccess, maxBodyBytes) } } finally { cancellation.cancel() }
-            }
-        } finally { response.close() }
     }
     /** [onSuccess] sees a 2xx response's headers before its body is read (the `/bounded` ETag). */
     private fun parseFetched(response: Response, onSuccess: ((Response) -> Unit)? = null, maxBodyBytes: Long? = null): JsonObject {
@@ -1119,6 +1116,7 @@ class T3Client(
                         models = models,
                         providers = providers,
                         providerCommands = commands,
+                        maxRuntimeMode = RuntimeMode.fromWire(config.obj("managedPolicy").obj("limits").string("maxRuntimeMode")),
                         defaultRuntimeMode = defaultMode,
                         defaultThreadEnvMode = defaultEnvMode,
                         defaultModelSelection = defaultModel,
@@ -1697,12 +1695,15 @@ class T3Client(
                 flow {
                     delay(RESUME_REPLACEMENT_AFTER_MS)
                     if (answered() || probe.epoch != generation) return@flow
-                    // Idle connections only: the live socket and calls in flight keep theirs.
-                    http.connectionPool.evictAll()
                     if (probe.base == null || probe.environmentId == null) return@flow
+                    // Keep the ping and deadline on the caller's clock. Closing an idle TLS
+                    // socket can write close_notify, so only evict on IO, outside lifecycleLock.
+                    withContext(Dispatchers.IO) {
+                        if (!answered() && probe.epoch == generation) http.connectionPool.evictAll()
+                    }
                     repeat(RESUME_HOST_CHECKS) { attempt ->
                         if (attempt > 0) delay(RESUME_HOST_CHECK_EVERY_MS)
-                        if (probe.epoch != generation) return@flow
+                        if (answered() || probe.epoch != generation) return@flow
                         if (hostAnswers(probe.base, probe.environmentId)) { emit(answered() && probe.epoch == generation); return@flow }
                     }
                 },
@@ -2737,7 +2738,7 @@ class T3Client(
         update { base ->
             val it = statePatch?.invoke(base) ?: base
             projectionLive = false
-            it.copy(threadError = null, selectedThreadId = threadId, runResume = null, forkPoint = null, messages = emptyList(), requests = emptyList(), unansweredRequestIds = emptySet(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canRead = false, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null, contextWindow = null, threadHistory = nextHistory)
+            it.copy(threadError = null, selectedThreadId = threadId, runResume = null, forkPoint = null, messages = emptyList(), requests = emptyList(), unansweredRequestIds = emptySet(), activities = emptyList(), runs = emptyList(), attempts = emptyList(), subagents = emptyList(), backgroundWork = emptyList(), queuedMessages = emptyList(), queueHeld = false, canSteer = false, canStop = false, activeRunId = null, canRead = false, canWrite = false, selectedRuntimeMode = null, selectedModel = null, selectedModelOptions = emptyMap(), reportedModelOptions = emptyMap(), selectedProviderLocked = false, checkpoints = emptyList(), threadPullRequests = emptyList(), selectedThreadHandoff = null, contextWindow = null, threadHistory = nextHistory)
         }
     }
     /** Drops the selection of a thread the synchronized shell no longer lists, without touching the connection. Caller holds [lifecycleLock]. */
@@ -4183,6 +4184,7 @@ class T3Client(
                 selectedRuntimeMode = shown.runtimeMode,
                 selectedModel = selectedModel(shown.modelSelection, it.models),
                 selectedModelOptions = shown.modelOptions,
+                reportedModelOptions = shown.reportedModelOptions,
                 selectedProviderLocked = shown.providerLocked,
                 checkpoints = checkpoints,
                 threadPullRequests = pullRequests,
@@ -5980,10 +5982,10 @@ class T3Client(
         }
         sendInSession(session, "plan approval", dispatchPayload)
     }
-    fun resolveRollbackTargetFor(userMessage: ConversationMessage): RollbackTarget? = synchronized(lifecycleLock) {
-        val current = state.value
-        val snapshot = projection
-        if (snapshot.isNotEmpty()) {
+    fun resolveRollbackTargetFor(userMessage: ConversationMessage): RollbackTarget? {
+        // Capture a consistent pair, then scan the immutable snapshot without blocking session updates.
+        val (current, snapshot) = synchronized(lifecycleLock) { state.value to projection }
+        return if (snapshot.isNotEmpty()) {
             resolveRollbackTarget(snapshot, current.messages, userMessage)
         } else {
             resolveRollbackTarget(current.messages, current.checkpoints, userMessage)
@@ -6120,7 +6122,7 @@ class T3Client(
     }
     /**
      * Keeps the thread's provider `options` (e.g. reasoning effort) when the model is unchanged and
-     * drops them for another model. A started thread whose provider cannot hand off stays on its
+     * restores the last selection for this model in this conversation. A started thread whose provider cannot hand off stays on its
      * provider instance ([ClientState.selectedProviderLocked]).
      */
     override suspend fun setModel(model: ModelOption) {
@@ -6130,15 +6132,21 @@ class T3Client(
                 "This conversation has started and its provider cannot change. Choose a model from the same provider."
             }
             val sameModel = base.instanceId == selected.instanceId && base.model == selected.model
+            if (modelMemoryGeneration != threadGeneration) {
+                modelOptionMemory.clear()
+                modelMemoryGeneration = threadGeneration
+            }
+            modelOptionMemory[ModelKey(base.instanceId, base.model)] = base.options
+            val restored = if (sameModel) base.options else selected.validOptions(modelOptionMemory[ModelKey.of(selected)].orEmpty())
             val wire = projection.obj("thread").obj("modelSelection")["options"]
             // Without an accepted change still pending, either projected wire form is passed through unchanged.
             val options: JsonElement? = when {
-                !sameModel -> null
+                !sameModel -> restored.takeIf { it.isNotEmpty() }?.let(::modelOptionsJson)
                 !pending -> wire?.takeIf { it is JsonObject || it is JsonArray }
                 base.options.isNotEmpty() -> modelOptionsJson(base.options)
                 else -> null
             }
-            ModelSelection(selected.instanceId, selected.model, if (sameModel) base.options else emptyMap()) to buildJsonObject { put("modelSelection", buildJsonObject {
+            ModelSelection(selected.instanceId, selected.model, restored) to buildJsonObject { put("modelSelection", buildJsonObject {
                 put("instanceId", selected.instanceId); put("model", selected.model); options?.let { put("options", it) }
             }) }
         }
@@ -6499,7 +6507,13 @@ class T3Client(
     private val settingsWriteMutex = Mutex()
 
     suspend fun providerRuntimeModeLimits(target: ProjectRuntimeTarget): Map<RuntimeMode, RuntimeModeLimitReason> {
-        fun fresh() = mcpFresh(target.environmentId) && state.value.projectRuntimeTarget(target.projectId) == target
+        fun fresh(): Boolean {
+            if (!mcpFresh(target.environmentId)) return false
+            val current = state.value
+            return target == if (target.forModelPicker) {
+                current.pickerRuntimeTarget(target.projectId, target.instanceId, target.threadId)
+            } else current.projectRuntimeTarget(target.projectId)
+        }
         val epoch = synchronized(lifecycleLock) { check(fresh()); generation }
         val payload = buildJsonObject {
             put("instanceId", target.instanceId)
@@ -6868,6 +6882,9 @@ class T3Client(
     private class PendingModelSelections(val epoch: Long, val selection: Long, val threadId: String, var base: ModelSelection, val accepted: MutableList<ModelSelection>)
     private var pendingModelSelections: PendingModelSelections? = null
     private val modelSelectionMutex = Mutex()
+    // Accessed under lifecycleLock. Selections never cross threads or connections.
+    private var modelMemoryGeneration = -1L
+    private val modelOptionMemory = mutableMapOf<ModelKey, ModelOptionValues>()
     private fun projectedModelSelection(current: ClientState = state.value): ModelSelection {
         val selection = projection.obj("thread").obj("modelSelection")
         return ModelSelection(
@@ -7902,15 +7919,20 @@ class T3Client(
         disconnectNow(); forgetPullRequests { true }; environmentStates.clear(); retainedRawThreads.clear(); rawShellThreads = emptyList(); shellCheckpoints.clear(); shellResume.forget(null); threadProjections.clear(); boundedEtags.clear(); turnDiffs.retainOnly(null)
         if (ownsDiskCache) threadDiskCache?.close()
         synchronized(lifecycleLock) { usageCache.clear(); limitsFinished.clear() }
-        // Shut down this client's private tunnelHttp (it owns its own Dispatcher and ConnectionPool).
-        if (tunnelHttpLazy.isInitialized()) {
-            runCatching { tunnelHttp.dispatcher.executorService.shutdown() }
-            runCatching { tunnelHttp.connectionPool.evictAll() }
-        }
-        // Only shut down `http` when this client created it privately; a shared OkHttpClient injected by the caller stays untouched.
-        if (ownsPool) {
-            runCatching { http.dispatcher.executorService.shutdown() }
-            runCatching { http.connectionPool.evictAll() }
+        if (tunnelHttpLazy.isInitialized()) tunnelHttp.shutdownOwnedTransport()
+        if (ownsPool) http.shutdownOwnedTransport()
+    }
+
+    private fun OkHttpClient.shutdownOwnedTransport() {
+        // close() may run on Main after the session scope has been cancelled. Queue the
+        // TLS closes on the owned executor before shutting it down. Never shut down a shared pool.
+        val executor = dispatcher.executorService
+        try {
+            if (connectionPool.connectionCount() > 0) executor.execute { runCatching { connectionPool.evictAll() } }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Already closed by a previous call.
+        } finally {
+            executor.shutdown()
         }
     }
 }

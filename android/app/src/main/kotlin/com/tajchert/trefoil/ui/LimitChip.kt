@@ -9,6 +9,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.State
@@ -104,6 +105,7 @@ internal fun LimitChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
+    showPercent: Boolean = false,
 ) {
     val c = Tf.colors
     val lang = appLanguageOverride
@@ -133,7 +135,13 @@ internal fun LimitChip(
         Row(Modifier.height(32.dp).background(c.s2, LimitChipPillShape).padding(horizontal = if (shown.isEmpty()) 9.dp else 5.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             if (shown.isEmpty()) Icon(TfIcons.Gauge, null, Modifier.size(18.dp), tint = c.muted)
-            else LimitRings(shown)
+            else {
+                LimitRings(shown)
+                if (showPercent) {
+                    val remaining = tightestLimitArc(shown)?.remainingPercent
+                    if (remaining != null) Text("$remaining%", style = TrefoilType.meta, color = c.text, maxLines = 1)
+                }
+            }
         }
     }
 }

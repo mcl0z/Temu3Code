@@ -32,6 +32,7 @@ internal data class ThreadPresentation(
     val forkPoint: ThreadForkPoint? = null,
     /** T3 `unansweredRequestIds`: requests no longer pending that carry no `answers`. */
     val unansweredRequestIds: Set<String> = emptySet(),
+    val reportedModelOptions: ModelOptionValues = emptyMap(),
 ) {
     /** The rows this thread holds in memory: what the cache budget counts. */
     val rows: Int get() = messages.size + activities.size
@@ -131,6 +132,21 @@ internal fun pendingRuntimeRequests(value: JsonObject, items: List<JsonObject> =
             )
         }
 
+// T3 deriveReportedModelSelection + getReportedOptionValue. Hints from a previous model
+// or provider must not become a new selection or be copied into a write.
+private fun reportedOptions(projection: JsonObject, thread: JsonObject): ModelOptionValues {
+    val active = thread.string("activeProviderThreadId").takeIf { it.isNotBlank() } ?: return emptyMap()
+    val selection = thread.obj("modelSelection")
+    val instance = selection.string("instanceId").takeIf { it.isNotBlank() } ?: return emptyMap()
+    val model = selection.string("model").takeIf { it.isNotBlank() } ?: return emptyMap()
+    val provider = projection.objects("providerThreads").firstOrNull {
+        it.string("id") == active && it.string("providerInstanceId") == instance
+    } ?: return emptyMap()
+    val reported = provider.obj("nativeMetadata").obj("modelSelection")
+    if (reported.string("instanceId") != instance || reported.string("model") != model) return emptyMap()
+    return modelOptionValues(reported["options"])
+}
+
 /** Derives the [ClientState] slice of one projection. Pure (reads only [value]); parses each row once. Shared by the selected thread and the inspector. */
 internal fun threadPresentation(value: JsonObject): ThreadPresentation {
     val items = presentationItems(value)
@@ -154,6 +170,7 @@ internal fun threadPresentation(value: JsonObject): ThreadPresentation {
         runtimeMode = RuntimeMode.fromWire(thread.string("runtimeMode")),
         modelSelection = thread["modelSelection"] as? JsonObject,
         modelOptions = modelOptionValues(thread.obj("modelSelection")["options"]),
+        reportedModelOptions = reportedOptions(value, thread),
         providerLocked = providerLocked(value),
         runResume = runResume(value), forkPoint = threadForkPoint(value, items),
         unansweredRequestIds = unanswered)
@@ -227,12 +244,52 @@ internal class ThreadProjectionCache(private val maxThreads: Int = 20, private v
 }
 
 /**
+ * Read-only view of an immutable projection with one replaced row. Consecutive updates
+ * to the same row share the original list. Changing the target materializes the previous
+ * update once so indexing and memory retention never depend on the number of deltas.
+ */
+private class UpdatedRows<T>(
+    val base: List<T>,
+    val index: Int,
+    val row: T,
+) : AbstractList<T>(), RandomAccess {
+    override val size: Int get() = base.size
+    override fun get(index: Int): T = if (index == this.index) row else base[index]
+
+    override fun equals(other: Any?): Boolean {
+        if (other === this) return true
+        if (other is UpdatedRows<*> && base === other.base && index == other.index) return row == other.row
+        return super.equals(other)
+    }
+}
+
+/** The receiver and its elements must be immutable snapshots. */
+fun <T> List<T>.withRowUpdate(index: Int, row: T): List<T> {
+    require(index in indices)
+    val base = when {
+        this !is UpdatedRows<T> -> this
+        this.index == index -> this.base
+        else -> ArrayList(this)
+    }
+    return UpdatedRows(base, index, row)
+}
+
+/** Only attest to unchanged rows when the projections share the exact same storage. */
+fun List<*>.sharesRowsExcept(previous: List<*>, index: Int): Boolean =
+    this is UpdatedRows<*> && this.index == index &&
+        (base === previous || (previous is UpdatedRows<*> && previous.index == index && base === previous.base))
+
+/**
  * [next] with every element that equals one in [previous] (matched by [id]) replaced by that previous instance, and
  * [previous] itself when the lists are equal. A refreshed projection rebuilds every row; keeping unchanged rows' identity
  * lets Compose skip them (strong skipping compares unstable parameters by instance).
  */
 internal fun <T : Any> stableRows(previous: List<T>, next: List<T>, id: (T) -> Any?): List<T> {
     if (previous === next || previous.isEmpty() || next.isEmpty()) return next
+    if (next is UpdatedRows<T> && next.sharesRowsExcept(previous, next.index)) {
+        val old = previous[next.index]
+        if (id(old) == id(next.row)) return if (old == next.row) previous else next
+    }
     var byId: HashMap<Any?, T>? = null
     var merged: ArrayList<T>? = null
     var reused = false
@@ -247,6 +304,7 @@ internal fun <T : Any> stableRows(previous: List<T>, next: List<T>, id: (T) -> A
                 reused = true
                 prev
             } else {
+                if (wasAllSamePosition && i == next.lastIndex) return previous.withRowUpdate(i, row)
                 allSamePosition = false
                 row
             }

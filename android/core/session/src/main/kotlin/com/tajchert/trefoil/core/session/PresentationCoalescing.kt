@@ -154,7 +154,7 @@ private fun <T : Any> replaceRows(previous: List<T>, fresh: List<T>, ids: Set<St
         }
         if (matchIndex == -1) return null
         if (previous[matchIndex] == replacement) return previous
-        return previous.toMutableList().also { it[matchIndex] = replacement }
+        return previous.withRowUpdate(matchIndex, replacement)
     }
     val byId = fresh.groupBy(id)
     val cursor = HashMap<String, Int>()

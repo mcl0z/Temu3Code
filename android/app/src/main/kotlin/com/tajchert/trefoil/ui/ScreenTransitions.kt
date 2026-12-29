@@ -2,10 +2,12 @@ package com.tajchert.trefoil.ui
 
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.BoundsTransform
+import androidx.compose.animation.EnterExitState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.SharedTransitionScope
-import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.State
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -40,22 +42,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
-
-internal class ThreadTitleLinks(val shared: SharedTransitionScope, val page: AnimatedVisibilityScope)
-internal val LocalThreadTitleLinks = staticCompositionLocalOf<ThreadTitleLinks?> { null }
-private data class ThreadTitleKey(val environment: String, val thread: String)
-
-@Composable
-internal fun ThreadTitleHost(singlePane: Boolean, content: @Composable (SharedTransitionScope?) -> Unit) {
-    if (singlePane) SharedTransitionLayout { content(this) } else content(null)
-}
-
-@Composable
-internal fun Modifier.travelWithThread(environmentId: String?, threadId: String?): Modifier {
-    val links = LocalThreadTitleLinks.current ?: return this
-    if (environmentId == null || threadId == null) return this
-    return sharedTitle(links.shared, links.page, ThreadTitleKey(environmentId, threadId))
-}
 
 // Keep the row's weight outside the moving text. Scale the measured line from its
 // leading edge instead of centering it in the spare space or reshaping it each frame.
@@ -105,13 +91,96 @@ internal sealed interface ShellRoute {
 /** Motion style chosen between two routes. */
 internal enum class TransitionMotion { None, Push, Pop, Lateral }
 
+internal enum class PageLayer { Stationary, Front, Behind }
+
+/** Reversing a push must keep the same physical page on top, even when the target changes mid-slide. */
+internal fun <T> pageLayer(from: T, to: T, page: T, motion: TransitionMotion): PageLayer = when {
+    from == to || (page != from && page != to) -> PageLayer.Stationary
+    motion == TransitionMotion.Push -> if (page == to) PageLayer.Front else PageLayer.Behind
+    motion == TransitionMotion.Pop -> if (page == from) PageLayer.Front else PageLayer.Behind
+    else -> PageLayer.Stationary
+}
+
+@Composable
+internal fun AnimatedVisibilityScope.pageSurface(
+    layer: PageLayer,
+    sharedBackdrop: Boolean,
+    background: Modifier = Modifier,
+): Modifier {
+    if (layer == PageLayer.Stationary || (sharedBackdrop && layer == PageLayer.Front)) return background
+    val visibility = transition.animateFloat(
+        transitionSpec = { TelegramSettleSpring },
+        label = "pageVisibility",
+    ) { if (it == EnterExitState.Visible) 1f else 0f }
+    if (transition.currentState == transition.targetState && !transition.isRunning) return background
+    return remember(layer, visibility, sharedBackdrop, background) {
+        // Both directions use the same mapping. Reversing never inverts the shadow opacity.
+        val covered = { (1f - visibility.value).coerceIn(0f, 1f) }
+        if (layer == PageLayer.Front) {
+            Modifier.then(background).telegramLeadingEdgeShadow { (covered() * 5f).coerceAtMost(1f) }
+        } else {
+            val surface = Modifier.recedingPage(progress = covered).then(background)
+            if (sharedBackdrop) surface else surface.telegramParallaxScrim(covered)
+        }
+    }
+}
+
 // Material 3 emphasized decelerate / accelerate curves for responsive start and silkier settle.
 internal val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
 internal val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
 
 // Telegram-grade single-clock deceleration curve, critically damped slide spring, and parallax tuning.
 internal val TelegramDecelerate = CubicBezierEasing(0.199194729f, 0.010644531f, 0.27920937f, 0.9102539f)
-internal val pageElementTravel = BoundsTransform { _, _ -> tween(300, easing = TelegramDecelerate) }
+private const val TITLE_TRAVEL_MS = 300
+internal val pageElementTravel = BoundsTransform { _, _ -> tween(TITLE_TRAVEL_MS, easing = TelegramDecelerate) }
+
+internal fun isThreadListSlide(from: ShellRoute, to: ShellRoute): Boolean =
+    (from == ShellRoute.ThreadList && to == ShellRoute.Conversation) ||
+        (from == ShellRoute.Conversation && to == ShellRoute.ThreadList)
+
+/**
+ * The home list, parent conversation and child conversation all fill their viewport. Move their recorded layers on the
+ * shared title clock instead of placing two lazy lists on every slide frame. The back page
+ * retains its depth, without an animated clip, perspective transform or full-screen scrim.
+ */
+@Composable
+internal fun AnimatedVisibilityScope.threadSlideVisibility(): State<Float> = transition.animateFloat(
+    transitionSpec = { tween(TITLE_TRAVEL_MS, easing = TelegramDecelerate) },
+    label = "threadListSlide",
+) { if (it == EnterExitState.Visible) 1f else 0f }
+
+@Composable
+internal fun AnimatedVisibilityScope.threadPageSlide(
+    front: Boolean,
+    sharedBackdrop: Boolean,
+    background: Modifier,
+    visibility: State<Float> = threadSlideVisibility(),
+): Modifier {
+    if (transition.currentState == transition.targetState && !transition.isRunning) return background
+    val opacity = if (sharedBackdrop) transition.animateFloat(
+        transitionSpec = {
+            if (targetState == EnterExitState.Visible) {
+                tween(BACKDROP_FADE_IN_MS, delayMillis = BACKDROP_FADE_IN_DELAY_MS, easing = TelegramDecelerate)
+            } else tween(BACKDROP_FADE_OUT_MS, easing = EmphasizedAccelerate)
+        },
+        label = "threadListOpacity",
+    ) { if (it == EnterExitState.Visible) 1f else 0f } else null
+    return remember(front, sharedBackdrop, visibility, background, opacity) {
+        Modifier.graphicsLayer {
+            val hidden = (1f - visibility.value).coerceIn(0f, 1f)
+            if (front) {
+                translationX = size.width * hidden * (if (sharedBackdrop) BACKDROP_PUSH_SLIDE_IN_FRACTION else 1f)
+            } else {
+                translationX = -size.width * hidden * (if (sharedBackdrop) BACKDROP_PUSH_SLIDE_OUT_FRACTION else TelegramParallaxFraction)
+                scaleX = 1f - 0.04f * hidden
+                scaleY = scaleX
+                translationY = minOf(size.height * 0.012f, 8.dp.toPx()) * hidden
+            }
+            alpha = opacity?.value ?: 1f
+        }.then(background)
+    }
+}
+
 internal val TelegramSlideSpring: SpringSpec<IntOffset> = spring(
     dampingRatio = 0.96f,
     stiffness = 540f,
@@ -311,7 +380,7 @@ internal fun contentTransformFor(
     sharedBackdrop: Boolean = false,
 ): ContentTransform {
     if (animationsOff || motion == TransitionMotion.None) {
-        return ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
+        return ContentTransform(EnterTransition.None, ExitTransition.None, targetContentZIndex = targetZIndexOverride ?: 0f, sizeTransform = null)
     }
     val slideSpec = telegramSlideSpec(interactive)
     if (sharedBackdrop) {
@@ -378,64 +447,24 @@ internal fun sidePanelTabTransform(animationsOff: Boolean): ContentTransform {
     )
 }
 
-/** Single-clock horizontal push/pop transition for entering a subagent/side thread and returning to its parent. */
+/** Push and pop use [threadPageSlide] for movement. AnimatedContent only orders the surfaces. */
 internal fun threadTransitionTransform(
     motion: TransitionMotion,
     animationsOff: Boolean,
-    sharedBackdrop: Boolean = false,
 ): ContentTransform {
-    if (animationsOff || motion == TransitionMotion.None) {
-        return ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
-    }
-    val slideSpec = telegramSlideSpec(interactive = false)
-    if (sharedBackdrop) {
-        return when (motion) {
-            TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
-            TransitionMotion.Push -> ContentTransform(
-                targetContentEnter = slideInHorizontally(slideSpec) { (it * BACKDROP_PUSH_SLIDE_IN_FRACTION).roundToInt() } +
-                    fadeIn(tween(BACKDROP_FADE_IN_MS, delayMillis = BACKDROP_FADE_IN_DELAY_MS, easing = TelegramDecelerate)),
-                initialContentExit = slideOutHorizontally(slideSpec) { -(it * BACKDROP_PUSH_SLIDE_OUT_FRACTION).roundToInt() } +
-                    fadeOut(tween(BACKDROP_FADE_OUT_MS, easing = EmphasizedAccelerate)),
-                targetContentZIndex = 1f,
-                sizeTransform = null,
-            )
-            TransitionMotion.Pop -> ContentTransform(
-                targetContentEnter = slideInHorizontally(slideSpec) { -(it * BACKDROP_PUSH_SLIDE_OUT_FRACTION).roundToInt() } +
-                    fadeIn(tween(BACKDROP_FADE_IN_MS, delayMillis = BACKDROP_FADE_IN_DELAY_MS, easing = TelegramDecelerate)),
-                initialContentExit = slideOutHorizontally(slideSpec) { (it * BACKDROP_PUSH_SLIDE_IN_FRACTION).roundToInt() } +
-                    fadeOut(tween(BACKDROP_FADE_OUT_MS, easing = EmphasizedAccelerate)),
-                targetContentZIndex = 0f,
-                sizeTransform = null,
-            )
-            TransitionMotion.Lateral -> ContentTransform(
-                targetContentEnter = fadeIn(tween(TAB_FADE_IN_MS, easing = TelegramDecelerate)),
-                initialContentExit = fadeOut(tween(TAB_FADE_OUT_MS, easing = EmphasizedAccelerate)),
-                targetContentZIndex = 0f,
-                sizeTransform = null,
-            )
-        }
-    }
-    return when (motion) {
-        TransitionMotion.None -> ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
-        TransitionMotion.Push -> ContentTransform(
-            targetContentEnter = slideInHorizontally(slideSpec) { it },
-            initialContentExit = slideOutHorizontally(slideSpec) { -(it * TelegramParallaxFraction).roundToInt() },
-            targetContentZIndex = 1f,
-            sizeTransform = null,
-        )
-        TransitionMotion.Pop -> ContentTransform(
-            targetContentEnter = slideInHorizontally(slideSpec) { -(it * TelegramParallaxFraction).roundToInt() },
-            initialContentExit = slideOutHorizontally(slideSpec) { it },
-            targetContentZIndex = 0f,
-            sizeTransform = null,
-        )
-        TransitionMotion.Lateral -> ContentTransform(
+    if (!animationsOff && motion == TransitionMotion.Lateral) {
+        return ContentTransform(
             targetContentEnter = fadeIn(tween(TAB_FADE_IN_MS, easing = TelegramDecelerate)),
             initialContentExit = fadeOut(tween(TAB_FADE_OUT_MS, easing = EmphasizedAccelerate)),
-            targetContentZIndex = 0f,
             sizeTransform = null,
         )
     }
+    return ContentTransform(
+        EnterTransition.None,
+        ExitTransition.None,
+        targetContentZIndex = if (!animationsOff && motion == TransitionMotion.Push) 1f else 0f,
+        sizeTransform = null,
+    )
 }
 
 /** Horizontal reveal when docking the right-hand side panel beside the conversation. */

@@ -8,6 +8,14 @@ import java.util.Locale
 
 // ---------- Model catalog presentation (pure, unit-tested) ----------
 
+/** The backend a multiplexing provider (for example Pi) reports for this model. */
+internal val ModelOption.pickerSource: String?
+    get() = subProvider?.trim()?.takeIf { it.isNotEmpty() }
+
+/** Keep otherwise identical model and star actions distinguishable for screen readers. */
+internal fun ModelOption.pickerLabel(title: String = label): String =
+    pickerSource?.let { "$title · $it" } ?: title
+
 /** Versions of one model line, newest first (non-legacy before legacy); [latest] is the first. Size 1 is a plain model. */
 internal data class ModelFamily(val key: String, val name: String, val latest: ModelOption, val versions: List<ModelOption>)
 
@@ -122,6 +130,10 @@ private fun buildSearchBlob(option: ModelOption, parsed: ParsedName, header: Str
         append(option.label.lowercase(Locale.ROOT))
         append('\n')
         append(option.model.lowercase(Locale.ROOT))
+        option.pickerSource?.let {
+            append('\n')
+            append(it.lowercase(Locale.ROOT))
+        }
         option.shortName?.let {
             append('\n')
             append(it.lowercase(Locale.ROOT))
@@ -152,7 +164,13 @@ private fun sectionFamilies(
         val parsed = parseName(m)
         val blob = buildSearchBlob(m, parsed, header)
         searchBlobsOut[ModelKey.of(m)] = blob
-        val groupKey = if (parsed.version != null) "v:${parsed.key}" else "u:${m.model}"
+        // A version chip must never switch backends. Keep the existing keys for unsourced models.
+        val source = m.pickerSource
+        val groupKey = when {
+            parsed.version == null -> "u:${m.model}"
+            source != null -> "s:${source.length}:$source:${parsed.key}"
+            else -> "v:${parsed.key}"
+        }
         groups.getOrPut(groupKey) { mutableListOf() }.add(ParsedModel(m, parsed, blob))
     }
     val order = prefs.modelOrder[instanceId].orEmpty()
@@ -224,7 +242,7 @@ internal fun buildModelCatalog(models: List<ModelOption>, providers: List<Provid
 
 /**
  * Models matching every whitespace token of [query] (case-insensitive substring of label, slug, short name, family name or
- * provider name): favourites first, then catalog order (sections, families, newest version first). Empty query gives none.
+ * provider or backend name): favourites first, then catalog order (sections, families, newest version first). Empty query gives none.
  */
 @JvmOverloads
 internal fun searchModels(

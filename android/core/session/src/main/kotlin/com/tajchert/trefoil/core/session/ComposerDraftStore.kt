@@ -1,5 +1,7 @@
 package com.tajchert.trefoil.core.session
 
+import com.tajchert.trefoil.core.model.ModelOptionValues
+import kotlinx.serialization.json.JsonArray
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
@@ -43,12 +45,13 @@ data class ComposerDraft(
     val updatedAtMillis: Long,
     val fastMode: Boolean? = null,
     val envMode: String? = null,
+    val modelOptions: ModelOptionValues = emptyMap(),
 )
 
 /** Shown as a draft (row, preview) only when there is text to resume. */
 fun ComposerDraft.hasContent(): Boolean = text.isNotBlank()
 
-private fun ComposerDraft.hasSettings(): Boolean = modelInstanceId != null || model != null || runtimeMode != null || effort != null || fastMode != null || envMode != null
+private fun ComposerDraft.hasSettings(): Boolean = modelInstanceId != null || model != null || runtimeMode != null || effort != null || fastMode != null || envMode != null || modelOptions.isNotEmpty()
 
 /**
  * Opaque storage for the serialized drafts; null clears it. Implementations encrypt and must not log the content.
@@ -129,10 +132,10 @@ class ComposerDraftStore(
      * Writes the composer state for [key]. Blank text without settings removes the draft. Text is capped at
      * [MAX_TEXT]. A pending launch identity is kept.
      */
-    fun update(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null, envMode: String? = null): Unit = synchronized(lock) {
+    fun update(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null, envMode: String? = null, modelOptions: ModelOptionValues = emptyMap()): Unit = synchronized(lock) {
         val current = all[key]
         val next = if (key is ComposerDraftKey.Reply) ComposerDraft(key, text.take(MAX_TEXT), updatedAtMillis = clock())
-        else ComposerDraft(key, text.take(MAX_TEXT), modelInstanceId, model, runtimeMode, effort, current?.pendingLaunch, clock(), fastMode, envMode)
+        else ComposerDraft(key, text.take(MAX_TEXT), modelInstanceId, model, runtimeMode, effort, current?.pendingLaunch, clock(), fastMode, envMode, modelOptions.toMap())
         if (current != null && current.copy(updatedAtMillis = next.updatedAtMillis) == next) return
         if (!next.hasContent() && !next.hasSettings()) return clear(key)
         mutate(key) { it + (key to next) }
@@ -144,7 +147,7 @@ class ComposerDraftStore(
         if (key is ComposerDraftKey.NewThread && current == null && loadState != LoadState.Loaded) {
             textOnlyBeforeLoad += key
         }
-        if (key is ComposerDraftKey.NewThread && current != null) update(key, text, current.modelInstanceId, current.model, current.runtimeMode, current.effort, current.fastMode, current.envMode)
+        if (key is ComposerDraftKey.NewThread && current != null) update(key, text, current.modelInstanceId, current.model, current.runtimeMode, current.effort, current.fastMode, current.envMode, current.modelOptions)
         else update(key, text)
     }
 
@@ -323,6 +326,7 @@ class ComposerDraftStore(
                             effort = draft.effort ?: saved.effort,
                             fastMode = draft.fastMode ?: saved.fastMode,
                             envMode = draft.envMode ?: saved.envMode,
+                            modelOptions = draft.modelOptions.ifEmpty { saved.modelOptions },
                         )
                     } else draft
                 } else draft
@@ -418,6 +422,7 @@ private data class StoredDraft(
     /** Added later: absent in older blobs and omitted when null (`explicitNulls = false`). */
     val fastMode: Boolean? = null,
     val envMode: String? = null,
+    val modelOptions: JsonArray? = null,
 )
 
 @Serializable
@@ -427,7 +432,8 @@ private fun ComposerDraft.toStored(): StoredDraft = when (val k = key) {
     is ComposerDraftKey.Reply -> StoredDraft(REPLY, k.environmentId, threadId = k.threadId, text = text, updatedAtMillis = updatedAtMillis)
     is ComposerDraftKey.NewThread -> StoredDraft(NEW_THREAD, k.environmentId, projectId = k.projectId, text = text,
         modelInstanceId = modelInstanceId, model = model, runtimeMode = runtimeMode, effort = effort,
-        launch = pendingLaunch?.let { StoredLaunch(it.threadId, it.commandId, it.text) }, updatedAtMillis = updatedAtMillis, fastMode = fastMode, envMode = envMode)
+        launch = pendingLaunch?.let { StoredLaunch(it.threadId, it.commandId, it.text) }, updatedAtMillis = updatedAtMillis, fastMode = fastMode, envMode = envMode,
+        modelOptions = modelOptions.takeIf { it.isNotEmpty() }?.let(::modelOptionsJson))
 }
 
 private fun StoredDraft.toDraft(): ComposerDraft? {
@@ -438,7 +444,7 @@ private fun StoredDraft.toDraft(): ComposerDraft? {
     }
     val draft = if (key is ComposerDraftKey.Reply) ComposerDraft(key, text.take(ComposerDraftStore.MAX_TEXT), updatedAtMillis = updatedAtMillis)
     else ComposerDraft(key, text.take(ComposerDraftStore.MAX_TEXT), modelInstanceId, model, runtimeMode, effort,
-        launch?.let { PendingLaunch(it.threadId, it.commandId, it.text) }, updatedAtMillis, fastMode, envMode)
+        launch?.let { PendingLaunch(it.threadId, it.commandId, it.text) }, updatedAtMillis, fastMode, envMode, modelOptionValues(modelOptions))
     return draft.takeIf { it.hasContent() || it.hasSettings() }
 }
 

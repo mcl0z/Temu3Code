@@ -352,6 +352,11 @@ private class DesktopAppUpdatePrefsStore(
 }
 
 fun main() {
+    // Compose 1.13 synchronizes Direct3D and live window resize when content fills the window.
+    // Leave renderer selection, driver fallback and explicit JVM overrides to Skiko.
+    if (IS_WINDOWS) {
+        System.getProperties().putIfAbsent("skiko.rendering.windows.direct3DSynchronousLiveResize", "true")
+    }
     System.setProperty("awt.useSystemAAFontSettings", "on")
     System.setProperty("swing.aatext", "true")
     val model = DesktopAppModel()
@@ -915,7 +920,9 @@ fun main() {
                     }
                 }
                 val trafficLightInsetDp = if (IS_MAC_OS && !isWindowFullscreen) MAC_TRAFFIC_LIGHT_INSET_DP else 0f
+                val frameDiagnostics = remember(window, scope) { DesktopFrameDiagnostics(window, scope) }
                 val desktopChrome = remember(
+                    frameDiagnostics,
                     isWindowFullscreen,
                     isWindowMaximized,
                     trafficLightInsetDp,
@@ -924,6 +931,7 @@ fun main() {
                     persistedRightPanelWidthDp,
                 ) {
                     DesktopWindowChrome(
+                        renderDiagnostics = { frameDiagnostics.Card() },
                         isMacOs = IS_MAC_OS,
                         isWindows = IS_WINDOWS,
                         isFullscreen = isWindowFullscreen,
@@ -942,6 +950,9 @@ fun main() {
                     )
                 }
                 val hostAnimationsPaused = !isWindowVisible || isWindowIconified
+                LaunchedEffect(hostAnimationsPaused) {
+                    if (hostAnimationsPaused) frameDiagnostics.cancel()
+                }
                 CompositionLocalProvider(
                     LocalComposerFolderDrop provides folderDrop,
                     LocalDesktopWindowMetrics provides metrics,
@@ -1550,6 +1561,7 @@ private fun DesktopAppContent(
             onOpenDownload,
             imageLoader = model.fileDownloads.images,
             htmlLoader = model.fileDownloads.htmlRenders,
+            previewHostText = model.fileDownloads::previewHostText,
         )
     }
     val mergedState = remember(state, notice, working) {

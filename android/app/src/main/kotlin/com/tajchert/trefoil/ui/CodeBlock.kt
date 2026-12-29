@@ -920,12 +920,6 @@ internal fun CodeBlockBody(
         !highlightEnabled &&
         visibleText.length <= CODE_STREAMING_FADE_MAX_CHARS &&
         plan.totalLines <= CODE_STREAMING_FADE_MAX_LINES
-    val displayText = if (streamFadeEligible) {
-        rememberStreamingAnnotatedString(highlighted, active = tailFadeActive, textColor = c.text)
-    } else {
-        highlighted
-    }
-
     val expandLatch = remember { CodeExpandToggleLatch(expanded) }
     val userToggledExpand = expandLatch.toggled || expanded != expandLatch.initialExpanded
     SideEffect {
@@ -939,29 +933,21 @@ internal fun CodeBlockBody(
         Modifier.fillMaxWidth()
     }
     Box(bodyContainerModifier) {
-        if (wrapLines) {
-            Text(
-                text = displayText,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                style = TrefoilType.code,
-                color = c.text,
-                softWrap = true,
-            )
-        } else {
-            Text(
-                text = displayText,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(if (layout.wide) Modifier.scrollEdgeFades(codeScroll, c.s1, CodeBlockFadeWidth) else Modifier)
-                    .horizontalScroll(codeScroll)
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                style = TrefoilType.code,
-                color = c.text,
-                softWrap = false,
-            )
-        }
+        val horizontal = if (wrapLines) Modifier else Modifier
+            .then(if (layout.wide) Modifier.scrollEdgeFades(codeScroll, c.s1, CodeBlockFadeWidth) else Modifier)
+            .horizontalScroll(codeScroll)
+        // Animate the mask over the laid-out text. Updating spans on every animation
+        // frame would rebuild the whole paragraph, including lines that did not change.
+        InlineMarkdownText(
+            text = highlighted,
+            modifier = Modifier.fillMaxWidth().then(horizontal).padding(horizontal = 14.dp, vertical = 12.dp),
+            style = TrefoilType.code,
+            color = c.text,
+            softWrap = wrapLines,
+            trackTail = streamFadeEligible,
+            tailFadeActive = streamFadeEligible && tailFadeActive,
+            reducedMotion = animationsOff || !streamFadeEligible,
+        )
     }
 
     if (plan.collapsible) {

@@ -74,6 +74,7 @@ import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.backDescription
 import com.tajchert.trefoil.ui.color
 import com.tajchert.trefoil.ui.currentMachineUpdateCount
+import com.tajchert.trefoil.ui.desktopSidebarClickable
 import com.tajchert.trefoil.ui.limitArcsDescription
 import com.tajchert.trefoil.ui.machineStatus
 import com.tajchert.trefoil.ui.rememberAnimationsOff
@@ -1004,12 +1005,14 @@ internal fun DesktopSidebarFooter(
                         Box(
                             Modifier
                                 .size(30.dp)
-                                .tactileSpringPress(pressedScale = 0.92f)
                                 .clip(DesktopCompactButtonShape)
                                 .background(if (active) c.accentSoft else Color.Transparent)
                                 .focusRing(DesktopCompactButtonShape)
                                 .handPointer()
-                                .clickable(role = Role.Button, onClickLabel = tr("Switch machine", "切换设备")) {
+                                .desktopSidebarClickable(
+                                    hoverColor = if (active) Color.Transparent else c.s2,
+                                    onClickLabel = tr("Switch machine", "切换设备"),
+                                ) {
                                     machineMenuOpen = true
                                 }
                                 .semantics { contentDescription = environment.name },
@@ -1113,12 +1116,14 @@ internal fun DesktopSidebarFooter(
                         Box(
                             Modifier
                                 .size(28.dp)
-                                .tactileSpringPress(pressedScale = 0.92f)
                                 .clip(DesktopCompactButtonShape)
                                 .background(if (usageSelected) c.accentSoft else Color.Transparent)
                                 .focusRing(DesktopCompactButtonShape)
                                 .handPointer()
-                                .clickable(role = Role.Button, onClickLabel = usageTooltip) {
+                                .desktopSidebarClickable(
+                                    hoverColor = if (usageSelected) Color.Transparent else c.s2,
+                                    onClickLabel = usageTooltip,
+                                ) {
                                     model.actions.onUsage?.invoke()
                                 }
                                 .semantics {
@@ -1191,13 +1196,14 @@ private fun DesktopChromeMiniButton(
         Box(
             Modifier
                 .size(28.dp)
-                .tactileSpringPress(enabled = enabled, pressedScale = 0.92f)
                 .clip(DesktopCompactButtonShape)
                 .background(bg)
-                .hoverable(interaction, enabled = enabled)
                 .focusRing(DesktopCompactButtonShape)
                 .handPointer(enabled)
-                .clickable(enabled = enabled, role = Role.Button, onClickLabel = label, onClick = onClick)
+                .desktopSidebarClickable(
+                    enabled = enabled, onClickLabel = label, interactionSource = interaction,
+                    hoverColor = Color.Transparent, onClick = onClick,
+                )
                 .semantics {
                     contentDescription = label
                     if (!enabled) disabled()

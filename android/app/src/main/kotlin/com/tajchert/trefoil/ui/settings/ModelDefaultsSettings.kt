@@ -353,7 +353,7 @@ private fun ProjectDefaults(state: ClientState, actions: SettingsActions, enable
 }
 
 @Composable
-private fun runtimeLimitLabel(reason: RuntimeModeLimitReason): String = when (reason) {
+internal fun runtimeLimitLabel(reason: RuntimeModeLimitReason): String = when (reason) {
     RuntimeModeLimitReason.Managed -> tr("Unavailable under managed settings", "受管理员设置限制，当前不可用")
     RuntimeModeLimitReason.User -> tr("Unavailable under user settings", "受用户设置限制，当前不可用")
     RuntimeModeLimitReason.Project -> tr("Unavailable under project settings", "受项目设置限制，当前不可用")

@@ -1,13 +1,37 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.staticCompositionLocalOf
+import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConversationMessage
 import com.tajchert.trefoil.core.model.ConversationRun
 import com.tajchert.trefoil.core.model.Subagent
 import com.tajchert.trefoil.core.model.ToolActivity
+import com.tajchert.trefoil.core.session.sharesRowsExcept
+import com.tajchert.trefoil.core.session.withRowUpdate
+
+/**
+ * Compose compares remember keys structurally. A token usually changes only the last row, so
+ * comparing two snapshots walks the entire history at each call site. Session projections
+ * are immutable. Use their identity for pure, per-snapshot computations only.
+ */
+internal class TimelineSnapshotKey(private val snapshot: Any) {
+    override fun equals(other: Any?): Boolean = other is TimelineSnapshotKey && snapshot === other.snapshot
+    override fun hashCode(): Int = System.identityHashCode(snapshot)
+}
+
+/** Callback holders only need the latest immutable projection, including a replaced transcript. */
+@Composable
+internal fun rememberLatestClientState(state: ClientState): State<ClientState> =
+    remember { mutableStateOf(state, referentialEqualityPolicy()) }.also { it.value = state }
 
 /**
  * The folded timeline of each recently shown thread, one entry per thread, reused while its inputs are the same instances.
@@ -49,14 +73,11 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
             this.isChinese == isChinese &&
             this.hasMoreHistory == hasMoreHistory
 
-    /**
-     * Non-blocking O(1) lookup used during the slide-in transition before `suppressedTodoIds` is
-     * computed on the main thread: hits whenever this thread was previously folded or prewarmed
-     * with the same message/run snapshots.
-     */
+    /** Only reuse a fold when both messages and the visible tool activity snapshot still match. */
     fun peekForSlide(
         threadId: String?,
         messages: List<ConversationMessage>,
+        activities: List<ToolActivity>,
         activeRunId: String?,
         runs: List<ConversationRun>,
         subagents: List<Subagent>,
@@ -68,14 +89,8 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         val activeSubagentIds = if (subagents.isEmpty()) emptySet() else subagents.asSequence().filter { it.isActive }.map { it.id }.toSet()
         return synchronized(lock) {
             val existing = threads[threadId] ?: return@synchronized null
-            if (existing.messages === messages && existing.runs === runs &&
-                existing.activeRunId == activeRunId && existing.activeSubagentIds == activeSubagentIds &&
-                existing.groupUngroupedActivities == groupUngroupedActivities && existing.isChinese == isChinese &&
-                existing.hasMoreHistory == hasMoreHistory
-            ) {
-                existing.folded
-            } else {
-                null
+            existing.folded.takeIf {
+                existing.matches(messages, activities, activeRunId, runs, activeSubagentIds, groupUngroupedActivities, isChinese, hasMoreHistory)
             }
         }
     }
@@ -187,12 +202,12 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         if (prev.folded.isEmpty()) return null
         val prevFoldedLast = prev.folded.lastOrNull() as? ConversationEntry.Message ?: return null
         if (prevFoldedLast.message.id != nextLast.id) return null
-        for (i in 0 until lastIdx) {
-            if (prev.messages[i] !== messages[i]) return null
+        if (!messages.sharesRowsExcept(prev.messages, lastIdx)) {
+            for (i in 0 until lastIdx) {
+                if (prev.messages[i] !== messages[i]) return null
+            }
         }
-        return ArrayList(prev.folded).apply {
-            this[this.lastIndex] = prevFoldedLast.copy(message = nextLast)
-        }
+        return prev.folded.withRowUpdate(prev.folded.lastIndex, prevFoldedLast.copy(message = nextLast))
     }
 
     /**
@@ -273,9 +288,7 @@ internal class TimelineFoldMemo(private val maxThreads: Int = 12, private val ma
         val nextGroupActivities = ArrayList(targetEntry.activities).apply {
             this[targetInnerIdx] = nextAct
         }
-        return ArrayList(prev.folded).apply {
-            this[targetEntryIdx] = targetEntry.copy(activities = nextGroupActivities)
-        }
+        return prev.folded.withRowUpdate(targetEntryIdx, targetEntry.copy(activities = nextGroupActivities))
     }
 
     private fun ConversationEntry.Work.containsActivityId(id: String): Boolean =
@@ -297,43 +310,9 @@ private const val SLIDE_PREVIEW_SHORT_ACTIVITIES = 48
 private const val SLIDE_PREVIEW_MIN_TAIL_MESSAGES = 10
 private const val SLIDE_PREVIEW_FALLBACK_ACTIVITIES = 36
 
-/**
- * Ultra-fast (`< 0.2ms`) tail slice folder for the ~200ms page slide-in animation when [TimelineFoldMemo]
- * does not yet hold a full fold for [threadId]. Cuts cleanly on the 4th-from-last user turn boundary so
- * every bottom item visible in the viewport has the exact same `LazyColumn` key, folded work summary, and
- * height as the full timeline that replaces it off-screen once the slide settles.
- */
-internal fun foldSlidePreviewTimeline(
-    foldMemo: TimelineFoldMemo?,
-    threadId: String?,
-    messages: List<ConversationMessage>,
-    activities: List<ToolActivity>,
-    activeRunId: String?,
-    runs: List<ConversationRun>,
-    subagents: List<Subagent>,
-    groupUngroupedActivities: Boolean = false,
-    suppressTodoLists: Boolean = true,
-    isChinese: Boolean = isChineseLocale(),
-    hasMoreHistory: Boolean = false,
-): List<ConversationEntry> {
-    if (messages.isEmpty() && activities.isEmpty()) return emptyList()
-    foldMemo?.peekForSlide(threadId, messages, activeRunId, runs, subagents, groupUngroupedActivities, isChinese, hasMoreHistory)?.let {
-        return it
-    }
-    if (messages.size <= SLIDE_PREVIEW_SHORT_MESSAGES && activities.size <= SLIDE_PREVIEW_SHORT_ACTIVITIES) {
-        val filtered = if (suppressTodoLists && activities.any { it.kind == "todo_list" }) {
-            activities.filterNot { it.kind == "todo_list" }
-        } else {
-            activities
-        }
-        return foldConversationTimeline(
-            conversationTimeline(messages, filtered, groupUngroupedActivities),
-            activeRunId,
-            runs,
-            subagents,
-            hasMoreHistory,
-        )
-    }
+/** Keep complete turns for both the preview rows and their timestamps, ticks and attachments. */
+internal fun slidePreviewMessages(messages: List<ConversationMessage>): List<ConversationMessage> {
+    if (messages.size <= SLIDE_PREVIEW_SHORT_MESSAGES) return messages
     var userTurns = 0
     var msgStart = messages.size
     var idx = messages.lastIndex
@@ -352,7 +331,36 @@ internal fun foldSlidePreviewTimeline(
         msgStart = idx
         idx--
     }
-    val tailMessages = messages.subList(msgStart.coerceIn(0, messages.size), messages.size)
+    return if (msgStart == 0) messages else messages.subList(msgStart, messages.size)
+}
+
+/** Activities already use the same docked and superseded plan filtering as the settled timeline. */
+internal fun foldSlidePreviewTimeline(
+    foldMemo: TimelineFoldMemo?,
+    threadId: String?,
+    messages: List<ConversationMessage>,
+    activities: List<ToolActivity>,
+    activeRunId: String?,
+    runs: List<ConversationRun>,
+    subagents: List<Subagent>,
+    groupUngroupedActivities: Boolean = false,
+    tailMessages: List<ConversationMessage> = slidePreviewMessages(messages),
+    isChinese: Boolean = isChineseLocale(),
+    hasMoreHistory: Boolean = false,
+): List<ConversationEntry> {
+    if (messages.isEmpty() && activities.isEmpty()) return emptyList()
+    foldMemo?.peekForSlide(threadId, messages, activities, activeRunId, runs, subagents, groupUngroupedActivities, isChinese, hasMoreHistory)?.let {
+        return it
+    }
+    if (messages.size <= SLIDE_PREVIEW_SHORT_MESSAGES && activities.size <= SLIDE_PREVIEW_SHORT_ACTIVITIES) {
+        return foldConversationTimeline(
+            conversationTimeline(messages, activities, groupUngroupedActivities),
+            activeRunId,
+            runs,
+            subagents,
+            hasMoreHistory,
+        )
+    }
     val tailRunIds = HashSet<String>(8)
     var minOrdinal: Int? = null
     for (i in tailMessages.indices) {
@@ -368,15 +376,12 @@ internal fun foldSlidePreviewTimeline(
         emptyList()
     } else if (tailRunIds.isEmpty() && minOrdinal == null) {
         val start = (activities.size - SLIDE_PREVIEW_FALLBACK_ACTIVITIES).coerceAtLeast(0)
-        activities.subList(start, activities.size).let { slice ->
-            if (suppressTodoLists) slice.filterNot { it.kind == "todo_list" } else slice
-        }
+        activities.subList(start, activities.size)
     } else {
         val picked = ArrayList<ToolActivity>(32)
         val floorOrdinal = minOrdinal
         for (i in activities.indices) {
             val a = activities[i]
-            if (suppressTodoLists && a.kind == "todo_list") continue
             val inTailRun = a.runId != null && a.runId in tailRunIds
             val actOrd = a.ordinal
             val afterFloor = floorOrdinal != null && actOrd != null && actOrd >= floorOrdinal
@@ -396,6 +401,12 @@ internal fun foldSlidePreviewTimeline(
     )
 }
 
+// Markdown rows can span multiple screens. Bound prefetch by viewport distance, not a fixed row count.
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+internal fun timelineListState(index: Int, offset: Int): LazyListState = LazyListState(
+    LazyLayoutCacheWindow(aheadFraction = 0.25f, behindFraction = 0.15f), index, offset,
+)
+
 /**
  * Saves a conversation's scroll position with its thread. Restored while the conversation follows its end ([followEnd]
  * returns the end index), it starts at the end, since the turn window restarts at the latest turns and the saved index
@@ -403,7 +414,7 @@ internal fun foldSlidePreviewTimeline(
  */
 internal fun followingListSaver(followEnd: () -> Int?): Saver<LazyListState, *> = listSaver(
     save = { listOf(it.firstVisibleItemIndex, it.firstVisibleItemScrollOffset) },
-    restore = { saved -> followEnd()?.let { LazyListState(it, Int.MAX_VALUE / 2) } ?: LazyListState(saved[0], saved[1]) },
+    restore = { saved -> followEnd()?.let { timelineListState(it, Int.MAX_VALUE / 2) } ?: timelineListState(saved[0], saved[1]) },
 )
 
 /** Lets LazyColumn reuse a row's layout only for a row of the same kind. */

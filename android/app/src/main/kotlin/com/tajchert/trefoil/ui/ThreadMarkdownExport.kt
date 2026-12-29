@@ -151,7 +151,7 @@ internal fun rememberThreadMarkdownExporter(
 ): () -> Boolean {
     val saveMarkdown = rememberPlatformSaveMarkdown()
     val shareWithTitle = rememberPlatformShareTextWithTitle()
-    val latestState = rememberUpdatedState(state)
+    val latestState = rememberLatestClientState(state)
     val latestThread = rememberUpdatedState(thread)
     val latestChinese = rememberUpdatedState(isChineseLocale())
     val latestSave = rememberUpdatedState(saveMarkdown)

@@ -27,7 +27,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
@@ -39,7 +38,6 @@ import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
-import com.tajchert.trefoil.ui.adaptive.zoomedWindowSizeDp
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import kotlinx.coroutines.delay
 
@@ -404,8 +402,6 @@ private fun matchTextScore(value: String, query: String, exact: Int, prefix: Int
     return if (atBoundary) boundary else includes
 }
 
-private val SLASH_MENU_MAX_HEIGHT = 220.dp
-
 @Composable
 internal fun SlashCommandMenu(
     items: List<SlashMenuItem>,
@@ -421,25 +417,10 @@ internal fun SlashCommandMenu(
         PlatformBackHandler(enabled = true) { onDismiss() }
     }
     val c = Tf.colors
-    val density = LocalDensity.current
-    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
-    val availableHeight = (zoomedWindowSizeDp().height - imeBottomDp).coerceAtLeast(0.dp)
-    val maxMenuHeight = (availableHeight - 150.dp).coerceIn(96.dp, 250.dp)
     val shape = RoundedCornerShape(16.dp)
     val listState = rememberLazyListState()
     val safeSelected = if (items.isEmpty()) -1 else selectedIndex.coerceIn(0, items.lastIndex)
-    LaunchedEffect(safeSelected, items.size) {
-        if (safeSelected < 0) return@LaunchedEffect
-        val info = listState.layoutInfo
-        val isFullyVisible = info.visibleItemsInfo.any {
-            it.index == safeSelected &&
-                it.offset >= info.viewportStartOffset &&
-                it.offset + it.size <= info.viewportEndOffset
-        }
-        if (!isFullyVisible) {
-            listState.animateScrollToItem(safeSelected)
-        }
-    }
+    KeepMenuSelectionVisible(listState, safeSelected, items.size)
     Surface(
         Modifier
             .fillMaxWidth()
@@ -495,7 +476,7 @@ internal fun SlashCommandMenu(
                     state = listState,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = maxMenuHeight),
+                        .composerMenuHeight(),
                     contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
                     itemsIndexed(items, key = { _, item -> item.id }) { index, item ->

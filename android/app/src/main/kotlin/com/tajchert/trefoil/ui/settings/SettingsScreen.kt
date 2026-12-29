@@ -8,7 +8,10 @@ import com.tajchert.trefoil.core.session.UsagePriceStatus
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.core.updateTransition
 import com.tajchert.trefoil.ui.pageElementTravel
+import com.tajchert.trefoil.ui.pageLayer
+import com.tajchert.trefoil.ui.pageSurface
 import com.tajchert.trefoil.ui.sharedTitle
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -529,19 +532,20 @@ internal fun SettingsScreen(
             if (animationsOff) {
                 renderPage(mobileOpenSection, null)
             } else SharedTransitionLayout(Modifier.fillMaxSize()) {
-                AnimatedContent(
-                    targetState = mobileOpenSection,
+                val pages = updateTransition(mobileOpenSection, label = "settings_mobile_nav")
+                pages.AnimatedContent(
                     transitionSpec = {
-                        val motion = when {
-                            initialState == null -> TransitionMotion.Push
-                            targetState == null -> TransitionMotion.Pop
-                            else -> TransitionMotion.Lateral
-                        }
-                        contentTransformFor(motion, animationsOff = false, sharedBackdrop = c.hasBackdrop)
+                        contentTransformFor(settingsMotion(initialState, targetState), animationsOff = false, sharedBackdrop = c.hasBackdrop)
                     },
-                    label = "settings_mobile_nav",
                 ) { opened ->
-                    renderPage(opened, SectionLinks(this@SharedTransitionLayout, this))
+                    val from = pages.segment.initialState
+                    val to = pages.segment.targetState
+                    val layer = pageLayer(from, to, opened, settingsMotion(from, to))
+                    val shared = this@SharedTransitionLayout
+                    val links = remember(shared, this) { SectionLinks(shared, this) }
+                    Box(Modifier.fillMaxSize().then(pageSurface(layer, c.hasBackdrop))) {
+                        renderPage(opened, links)
+                    }
                 }
             }
         }
@@ -577,6 +581,13 @@ internal fun SettingsScreen(
             },
         )
     }
+}
+
+private fun settingsMotion(from: SettingsSection?, to: SettingsSection?): TransitionMotion = when {
+    from == to -> TransitionMotion.None
+    from == null -> TransitionMotion.Push
+    to == null -> TransitionMotion.Pop
+    else -> TransitionMotion.Lateral
 }
 
 private class SectionLinks(
@@ -1047,6 +1058,7 @@ private fun SettingsDetailPane(
                     SettingsSection.Advanced -> AdvancedHostSettings(state, actions, searchQuery)
                     SettingsSection.Registry, SettingsSection.History, SettingsSection.Host -> HostTools(state, actions, section)
                     SettingsSection.Diagnostics -> key(state.environment?.id) {
+                        com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome.current?.renderDiagnostics?.invoke()
                         ServerDiagnosticsSettings(state, actions)
                         ServerStorageSettings(state, actions)
                         UsageRetentionSettings(state, actions)
@@ -3889,7 +3901,7 @@ internal fun localizedRuntimeModeLabel(mode: RuntimeMode): String = when (mode) 
 }
 
 @Composable
-private fun localizedRuntimeModeDesc(mode: RuntimeMode): String = when (mode) {
+internal fun localizedRuntimeModeDesc(mode: RuntimeMode): String = when (mode) {
     RuntimeMode.ApprovalRequired -> tr("Ask before commands and file changes.", "执行命令与修改文件前均需确认。")
     RuntimeMode.AutoAcceptEdits -> tr("Auto-approve edits, ask before other actions.", "自动批准文件编辑，其余操作前询问。")
     RuntimeMode.Auto -> tr("Supported providers approve routine actions; others still ask.", "支持的供应商自动批准常规操作，其余仍会询问。")

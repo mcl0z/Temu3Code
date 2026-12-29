@@ -150,7 +150,9 @@ internal fun PromptTemplateChipsSlot(
     }
 
     if (!templatesUi.chipsVisible) return
-    if (fullText.isNotEmpty() || hasAttachments || !state.canWrite || waiting || slashMenuVisible || activeMentionTrigger != null) return
+    if (fullText.isNotEmpty() || hasAttachments || waiting || slashMenuVisible || activeMentionTrigger != null) return
+    // A cached thread becomes writable after sync. Keep the same row in the first layout.
+    if (!state.canWrite && !conversationSyncing(state, isDraft = draft != null)) return
 
     val imeOverride = LocalImeHeightOverride.current
     val density = LocalDensity.current
@@ -217,6 +219,7 @@ internal fun PromptTemplateChipsSlot(
             items(chipTemplates, key = { it.id }) { template ->
                 PromptTemplateChip(
                     template = template,
+                    enabled = state.canWrite,
                     onClick = {
                         val (project, branch) = resolveTemplateContext(state, draft)
                         val rendered = renderPromptTemplate(template.body, project, branch)
@@ -271,6 +274,7 @@ internal fun PromptTemplateChipsSlot(
 @Composable
 private fun PromptTemplateChip(
     template: PromptTemplate,
+    enabled: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -283,8 +287,9 @@ private fun PromptTemplateChip(
             .background(c.s2)
             .border(BorderStroke(1.dp, c.line), shape)
             .focusRing(shape)
-            .handPointer()
+            .handPointer(enabled)
             .combinedClickable(
+                enabled = enabled,
                 role = Role.Button,
                 onClick = onClick,
                 onLongClick = onLongClick,
@@ -297,7 +302,7 @@ private fun PromptTemplateChip(
         Text(
             template.title,
             style = TrefoilType.meta.copy(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-            color = c.text,
+            color = if (enabled) c.text else c.muted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -305,7 +310,7 @@ private fun PromptTemplateChip(
             Text(
                 tr("Send", "直发"),
                 style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                color = c.green,
+                color = if (enabled) c.green else c.muted,
                 maxLines = 1,
             )
         }

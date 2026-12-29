@@ -2,7 +2,7 @@ package com.tajchert.trefoil.ui.shell
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.draw.drawBehind
@@ -55,6 +55,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -72,6 +73,10 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
@@ -1618,46 +1623,63 @@ internal fun resolveContextDrawerTargetOpen(
 /** Interactive state holder for the phone right-edge [ThreadContextSideDrawerHost]. */
 @Stable
 internal class ThreadContextDrawerState {
-    val progress = Animatable(0f)
-    var isDragging: Boolean by mutableStateOf(false)
-        internal set
+    var progress by mutableFloatStateOf(0f)
+        private set
+    var isDragging by mutableStateOf(false)
+        private set
+    // The intended endpoint stays stable across the entire drag, including a reversal midway.
+    var isOpen by mutableStateOf(false)
+        private set
+    private var settling: Job? = null
 
-    val isOpen by androidx.compose.runtime.derivedStateOf {
-        progress.targetValue > 0.5f || progress.value > 0.5f
-    }
-
-    /** True only while dragging, animating, or open; keeps the drawer tree completely unmounted at rest. */
     val isVisible by androidx.compose.runtime.derivedStateOf {
-        isDragging || progress.value > 0.001f || progress.targetValue > 0.001f
+        isDragging || isOpen || progress > 0.001f
     }
 
-    suspend fun snapTo(fraction: Float) {
-        progress.snapTo(fraction.coerceIn(0f, 1f))
-    }
-
-    suspend fun open(animationsOff: Boolean, initialVelocityFractionPerSec: Float = 0f) {
+    fun reset() {
+        settling?.cancel()
+        settling = null
         isDragging = false
-        if (animationsOff) {
-            progress.snapTo(1f)
-        } else {
-            progress.animateTo(
-                targetValue = 1f,
-                animationSpec = TfMotion.TelegramSheetSpring,
-                initialVelocity = initialVelocityFractionPerSec,
-            )
+        isOpen = false
+        progress = 0f
+    }
+
+    fun cancelDrag() {
+        if (!isDragging) return
+        progress = if (isOpen) 1f else 0f
+        isDragging = false
+    }
+
+    // Pointer events run on the UI thread. Only the release needs a coroutine and an animation.
+    fun dragBy(delta: Float) {
+        if (!isDragging) {
+            settling?.cancel()
+            settling = null
+            isDragging = true
         }
+        progress = (progress + delta).coerceIn(0f, 1f)
     }
 
-    suspend fun close(animationsOff: Boolean, initialVelocityFractionPerSec: Float = 0f) {
+    suspend fun open(animationsOff: Boolean) = moveTo(true, animationsOff, 0f)
+
+    suspend fun close(animationsOff: Boolean) = moveTo(false, animationsOff, 0f)
+
+    private suspend fun moveTo(open: Boolean, animationsOff: Boolean, velocity: Float) = coroutineScope {
+        settling?.cancel()
+        val job = coroutineContext.job
+        settling = job
         isDragging = false
-        if (animationsOff) {
-            progress.snapTo(0f)
-        } else {
-            progress.animateTo(
-                targetValue = 0f,
-                animationSpec = TfMotion.TelegramSheetSpring,
-                initialVelocity = initialVelocityFractionPerSec,
-            )
+        isOpen = open
+        val target = if (open) 1f else 0f
+        try {
+            if (!animationsOff && progress != target) {
+                animate(progress, target, initialVelocity = velocity, animationSpec = TfMotion.TelegramSheetSpring) { value, _ ->
+                    progress = value.coerceIn(0f, 1f)
+                }
+            }
+            progress = target
+        } finally {
+            if (settling === job) settling = null
         }
     }
 
@@ -1669,14 +1691,14 @@ internal class ThreadContextDrawerState {
         animationsOff: Boolean,
     ) {
         val targetOpen = resolveContextDrawerTargetOpen(
-            currentProgress = progress.value,
+            currentProgress = progress,
             startedOpen = startedOpen,
             velocityXPxPerSec = velocityXPxPerSec,
             flingThresholdPxPerSec = flingThresholdPxPerSec,
         )
         // Progress increases as pointer moves left (-X), so invert sign for normalized velocity.
         val normalizedVelocity = if (drawerWidthPx > 1f) (-velocityXPxPerSec / drawerWidthPx).coerceIn(-12f, 12f) else 0f
-        if (targetOpen) open(animationsOff, normalizedVelocity) else close(animationsOff, normalizedVelocity)
+        moveTo(targetOpen, animationsOff, normalizedVelocity)
     }
 }
 
@@ -1713,11 +1735,8 @@ internal fun ThreadContextSideDrawerHost(
     val touchSlop = LocalViewConfiguration.current.touchSlop
     val animationsOff = rememberAnimationsOff()
 
-    LaunchedEffect(enabled, resetKey) {
-        if (!enabled || drawerState.isVisible) {
-            drawerState.snapTo(0f)
-            drawerState.isDragging = false
-        }
+    androidx.compose.runtime.DisposableEffect(drawerState, enabled, resetKey) {
+        onDispose { drawerState.reset() }
     }
 
     PlatformBackHandler(enabled = enabled && drawerState.isOpen) {
@@ -1729,18 +1748,20 @@ internal fun ThreadContextSideDrawerHost(
         val drawerWidthPx = with(density) { drawerWidthDp.toPx() }.coerceAtLeast(1f)
         val flingThresholdPx = with(density) { CONTEXT_DRAWER_FLING_VELOCITY_DP_PER_SEC.dp.toPx() }
 
+        // Resizing or a motion preference change replaces the pointer handler before an up event.
+        androidx.compose.runtime.DisposableEffect(drawerState, drawerWidthPx, flingThresholdPx, touchSlop, animationsOff) {
+            onDispose { drawerState.cancelDrag() }
+        }
         val gestureMod = if (!enabled) {
             Modifier
         } else {
-            Modifier.pointerInput(drawerState, drawerWidthPx, flingThresholdPx, touchSlop, animationsOff) {
+            Modifier.pointerInput(drawerState, resetKey, drawerWidthPx, flingThresholdPx, touchSlop, animationsOff) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val startedOpen = drawerState.isOpen
-                    val startProgress = drawerState.progress.value
                     var totalDx = 0f
                     var totalDy = 0f
                     var locked = false
-                    var currentProgress = startProgress
                     val velocityTracker = VelocityTracker()
                     velocityTracker.addPosition(down.uptimeMillis, down.position)
 
@@ -1774,26 +1795,22 @@ internal fun ThreadContextSideDrawerHost(
                             }
                             if (wantsOpenDrag || wantsCloseDrag) {
                                 locked = true
-                                drawerState.isDragging = true
                                 val effectiveDx = if (wantsOpenDrag) totalDx + touchSlop else totalDx - touchSlop
-                                currentProgress = (drawerState.progress.value - effectiveDx / drawerWidthPx).coerceIn(0f, 1f)
+                                drawerState.dragBy(-effectiveDx / drawerWidthPx)
                                 change.consume()
                                 velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                val snap = currentProgress
-                                scope.launch { drawerState.snapTo(snap) }
                             }
                         } else {
+                            if (!drawerState.isDragging) break
                             change.consume()
                             velocityTracker.addPosition(change.uptimeMillis, change.position)
-                            currentProgress = (currentProgress - delta.x / drawerWidthPx).coerceIn(0f, 1f)
-                            val snap = currentProgress
-                            scope.launch { drawerState.snapTo(snap) }
+                            drawerState.dragBy(-delta.x / drawerWidthPx)
                         }
                     }
 
                     if (locked && drawerState.isDragging) {
                         val velocityX = runCatching { velocityTracker.calculateVelocity().x }.getOrDefault(0f)
-                        scope.launch {
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
                             drawerState.settle(
                                 startedOpen = startedOpen,
                                 velocityXPxPerSec = velocityX,
@@ -1811,7 +1828,7 @@ internal fun ThreadContextSideDrawerHost(
             val drawerVisible = enabled && drawerState.isVisible
             val contentParallaxMod = if (drawerVisible && !animationsOff) {
                 Modifier.recedingPage(-drawerWidthPx * CONTEXT_DRAWER_CONTENT_PARALLAX_FRACTION) {
-                    drawerState.progress.value
+                    drawerState.progress
                 }.background(c.screenBg)
             } else {
                 Modifier
@@ -1831,7 +1848,7 @@ internal fun ThreadContextSideDrawerHost(
                         .fillMaxSize()
                         .testTag("thread-context-drawer-scrim")
                         .drawBehind {
-                            val p = drawerState.progress.value.coerceIn(0f, 1f)
+                            val p = drawerState.progress.coerceIn(0f, 1f)
                             if (p > 0.001f) {
                                 drawRect(Color.Black.copy(alpha = CONTEXT_DRAWER_SCRIM_MAX_ALPHA * p))
                             }
@@ -1874,7 +1891,7 @@ internal fun ThreadContextSideDrawerHost(
                         .fillMaxHeight()
                         .testTag("thread-context-drawer")
                         .graphicsLayer {
-                            val p = drawerState.progress.value.coerceIn(0f, 1f)
+                            val p = drawerState.progress.coerceIn(0f, 1f)
                             translationX = drawerWidthPx * (1f - p)
                         },
                 ) {

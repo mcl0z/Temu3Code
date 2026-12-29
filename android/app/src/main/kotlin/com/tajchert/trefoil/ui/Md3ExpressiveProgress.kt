@@ -38,8 +38,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
@@ -108,11 +108,51 @@ private fun expressiveMorphEase(t: Float): Float {
     return (raw / norm).coerceIn(0f, 1.08f)
 }
 
-private class MorphPathCache {
-    var shapeIndex: Int = -1
-    var morphProgress: Float = Float.NaN
-    var canvasWidth: Float = Float.NaN
-    var canvasHeight: Float = Float.NaN
+// One outline per clock. Its coordinates are independent of each icon's size and
+// tint, so the list, live-turn rows and toolbar can all draw the same frame.
+internal class SharedSpinnerPhase(source: State<Float>) : State<Float> by source {
+    val outline = SpinnerOutline()
+}
+
+internal class SpinnerOutline {
+    val path = Path()
+    var rotation = 0f
+        private set
+    private var lastPhase = Float.NaN
+    private var shapeIndex = -1
+    private var morphProgress = Float.NaN
+
+    fun update(rawPhase: Float) {
+        if (rawPhase == lastPhase) return
+        lastPhase = rawPhase
+        val count = Md3MorphShapeCount
+        val phase = ((rawPhase % count) + count) % count
+        val index = phase.toInt().coerceIn(0, count - 1)
+        // Morph for 72% of each beat. The rotation continues even while the shape holds.
+        val progress = expressiveMorphEase((phase - index) / 0.72f)
+        rotation = (index + progress) * 90f + phase * (360f / count) * 0.4f
+        if (shapeIndex == index && morphProgress == progress) return
+        shapeIndex = index
+        morphProgress = progress
+
+        val from = PrecomputedMd3Shapes[index]
+        val to = PrecomputedMd3Shapes[(index + 1) % count]
+        fun coordinate(i: Int) = from[i] + (to[i] - from[i]) * progress
+        var x = coordinate(0)
+        var y = coordinate(1)
+        val last = (MORPH_SAMPLES - 1) * 2
+        path.rewind()
+        path.moveTo((coordinate(last) + x) * 0.5f, (coordinate(last + 1) + y) * 0.5f)
+        for (i in 1..MORPH_SAMPLES) {
+            val next = (i % MORPH_SAMPLES) * 2
+            val nextX = coordinate(next)
+            val nextY = coordinate(next + 1)
+            path.quadraticTo(x, y, (x + nextX) * 0.5f, (y + nextY) * 0.5f)
+            x = nextX
+            y = nextY
+        }
+        path.close()
+    }
 }
 
 private class MorphColorChangeTracker(val initialColor: Color) {
@@ -164,65 +204,19 @@ internal fun Md3MorphingLoadingIndicator(
         )
     }
 
-    val precomputed = PrecomputedMd3Shapes
-    val path = remember { Path() }
-    val pathCache = remember { MorphPathCache() }
-    val interpX = remember { FloatArray(MORPH_SAMPLES) }
-    val interpY = remember { FloatArray(MORPH_SAMPLES) }
-
+    val outline = remember(cycleState) {
+        (cycleState as? SharedSpinnerPhase)?.outline ?: SpinnerOutline()
+    }
     Canvas(modifier.size(size)) {
-        val rawPhase = cycleState?.value ?: 0f
-        val phase = ((rawPhase % shapeCount) + shapeCount) % shapeCount
-        val idx = phase.toInt().coerceIn(0, shapeCount - 1)
-        val localFraction = (phase - idx).coerceIn(0f, 1f)
-        // Morph briskly during the first 72% of each beat, then briefly showcase the settled shape.
-        val morphProgress = expressiveMorphEase((localFraction / 0.72f).coerceIn(0f, 1f))
-
-        val canvasWidth = this.size.width
-        val canvasHeight = this.size.height
-        val cx = canvasWidth / 2f
-        val cy = canvasHeight / 2f
-
-        if (pathCache.shapeIndex != idx ||
-            pathCache.morphProgress != morphProgress ||
-            pathCache.canvasWidth != canvasWidth ||
-            pathCache.canvasHeight != canvasHeight
-        ) {
-            val nextIdx = (idx + 1) % shapeCount
-            val from = precomputed[idx]
-            val to = precomputed[nextIdx]
-            val radius = this.size.minDimension * 0.45f
-
-            for (i in 0 until MORPH_SAMPLES) {
-                val fx = from[i * 2]
-                val fy = from[i * 2 + 1]
-                val tx = to[i * 2]
-                val ty = to[i * 2 + 1]
-                interpX[i] = cx + (fx + (tx - fx) * morphProgress) * radius
-                interpY[i] = cy + (fy + (ty - fy) * morphProgress) * radius
-            }
-
-            path.reset()
-            val last = MORPH_SAMPLES - 1
-            path.moveTo((interpX[last] + interpX[0]) * 0.5f, (interpY[last] + interpY[0]) * 0.5f)
-            for (i in 0 until MORPH_SAMPLES) {
-                val next = (i + 1) % MORPH_SAMPLES
-                val midX = (interpX[i] + interpX[next]) * 0.5f
-                val midY = (interpY[i] + interpY[next]) * 0.5f
-                path.quadraticTo(interpX[i], interpY[i], midX, midY)
-            }
-            path.close()
-
-            pathCache.shapeIndex = idx
-            pathCache.morphProgress = morphProgress
-            pathCache.canvasWidth = canvasWidth
-            pathCache.canvasHeight = canvasHeight
-        }
-
-        // Signature MD3 Expressive motion: stepped +90 deg quarter-turn per morph plus gentle continuous drift.
-        val rotationDeg = if (animationsOff) 0f else (idx + morphProgress) * 90f + phase * (360f / shapeCount) * 0.4f
-        rotate(degrees = rotationDeg, pivot = Offset(cx, cy)) {
-            drawPath(path = path, color = colorAnim?.value ?: color)
+        outline.update(cycleState?.value ?: 0f)
+        val radius = this.size.minDimension * 0.45f
+        if (radius <= 0f) return@Canvas
+        withTransform({
+            translate(center.x, center.y)
+            rotate(outline.rotation, Offset.Zero)
+            scale(radius, radius, Offset.Zero)
+        }) {
+            drawPath(path = outline.path, color = colorAnim?.value ?: color)
         }
     }
 }

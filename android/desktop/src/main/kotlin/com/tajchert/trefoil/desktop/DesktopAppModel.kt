@@ -207,6 +207,7 @@ internal class DesktopAppModel(
     private var hostResourcesJob: Job? = null
     private var pendingOpen: OpenThreadRequest? = null
     private var pendingOpenJob: Job? = null
+    private val threadSelection = DesktopThreadSelection(scope)
     val inboxController = MultiMachineInboxController(
         scope = scope,
         shellCache = shellCache,
@@ -545,6 +546,7 @@ internal class DesktopAppModel(
 
     private fun openMachineThread(environmentId: String, threadId: String, trackInboxStatus: Boolean) {
         val request = OpenThreadRequest(environmentId, threadId)
+        threadSelection.cancel()
         dropPendingOpen()
         pendingOpen = request
         if (trackInboxStatus) {
@@ -1363,7 +1365,9 @@ internal class DesktopAppModel(
         scope.launch {
             clientSlot.threadSnapshotUpdated.collect { (envId, threadId) ->
                 if (_environments.value.none { it.id == envId }) return@collect
-                if (prefs.getLastThreadId(envId) != threadId) {
+                // A final frame from the previous stream can arrive after the user picked a new thread.
+                val current = client.state.value
+                if (!threadSelection.pending && current.environment?.id == envId && current.selectedThreadId == threadId) {
                     prefs.setLastThreadId(envId, threadId)
                 }
                 threadSnapshotSaveChannel.trySend(envId to threadId)
@@ -1897,6 +1901,7 @@ internal class DesktopAppModel(
     fun selectMachine(environment: SavedEnvironment) {
         if (pendingOpen?.environmentId != environment.id) dropPendingOpen()
         if (state.value.environment?.id == environment.id && state.value.connection == ConnectionStatus.Connected) return
+        threadSelection.cancel()
         if (tryHotSwapToPooled(environment)) return
         connectMachineInternal(environment)
     }
@@ -1958,21 +1963,25 @@ internal class DesktopAppModel(
     fun selectThread(id: String) {
         dropPendingOpen()
         drafts.clear()
+        _notice.value = null
+        val target = client
+        val envId = target.state.value.environment?.id
         // Synchronous in-memory cache fast path: populates selectedThreadId and cached messages on frame 0.
-        clientSlot.trySelectCachedThread(id)
-        val envId = state.value.environment?.id
+        val cached = clientSlot.trySelectCachedThread(id)
         if (envId != null) {
-            scope.launch(Dispatchers.IO) {
-                if (prefs.getLastThreadId(envId) != id) {
-                    prefs.setLastThreadId(envId, id)
-                }
-            }
-            restoreThreadSnapshotInBackground(envId, id)
+            // DesktopPrefs coalesces disk writes on its own executor. Keep the in-memory edits in tap order.
+            prefs.setLastThreadId(envId, id)
+            if (!cached) restoreThreadSnapshotInBackground(envId, id)
         }
-        action(l10n("Could not open the thread.", "无法打开该会话。")) { client.selectThread(id) }
+        threadSelection.start(
+            isCurrent = { client === target && target.state.value.environment?.id == envId },
+            open = { target.selectThread(id) },
+            onFailure = { _notice.value = l10n("Could not open the thread.", "无法打开该会话。") },
+        )
     }
 
     suspend fun openIssueThread(environmentId: String, threadId: String): Boolean {
+        threadSelection.cancel()
         dropPendingOpen()
         drafts.clear()
         return try {
@@ -1987,6 +1996,7 @@ internal class DesktopAppModel(
     fun openHandoffThread(environmentId: String, threadId: String) {
         val current = state.value
         if (current.environment?.id == environmentId && current.connection == ConnectionStatus.Connected && shellFresh(current)) {
+            threadSelection.cancel()
             dropPendingOpen()
             drafts.clear()
             action(l10n("Could not open thread.", "无法打开会话。")) {
@@ -2598,8 +2608,8 @@ internal class DesktopAppModel(
     fun composerDraft(key: ComposerDraftKey): ComposerDraft? = composerDraftStore.get(key)
     fun updateComposerDraft(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null) =
         composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode)
-    fun updateComposerDraftWithEnv(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null, envMode: String? = null) =
-        composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode, envMode)
+    fun updateComposerDraftWithEnv(key: ComposerDraftKey, text: String, modelInstanceId: String? = null, model: String? = null, runtimeMode: String? = null, effort: String? = null, fastMode: Boolean? = null, envMode: String? = null, options: Map<String, Any> = emptyMap()) =
+        composerDraftStore.update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode, envMode, options)
     fun updateComposerDraftText(key: ComposerDraftKey, text: String) = composerDraftStore.updateText(key, text)
     fun clearComposerDraft(key: ComposerDraftKey) = composerDraftStore.clear(key)
     fun moveComposerDraft(from: ComposerDraftKey, to: ComposerDraftKey, keepSource: Boolean): Boolean = composerDraftStore.move(from, to, keepSource)
@@ -2697,6 +2707,7 @@ internal class DesktopAppModel(
     }
 
     fun disconnect() {
+        threadSelection.cancel()
         alertDriver.cancelAll()
         state.value.environment?.id?.let { id ->
             pastedKeys.clear(id)
@@ -2777,6 +2788,7 @@ internal class DesktopAppModel(
     }
 
     fun close() {
+        threadSelection.cancel()
         alertDriver.cancelAll()
         alertSink.detachTrayIcon()
         runCatching { runBlocking { withTimeoutOrNull(1_500L) { composerDraftStore.flush() } } }

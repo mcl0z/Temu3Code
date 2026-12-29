@@ -543,8 +543,12 @@ data class ClientState(
     val selectedModel: ModelOption? = null,
     /** Selected thread's explicit `modelSelection.options` (id to String or Boolean); empty when none. */
     val selectedModelOptions: ModelOptionValues = emptyMap(),
+    /** Display-only defaults reported by the active provider thread for this exact selection. */
+    val reportedModelOptions: ModelOptionValues = emptyMap(),
     /** True when the selected thread has started and the server cannot hand it to another provider instance. */
     val selectedProviderLocked: Boolean = false,
+    /** Server `managedPolicy.limits.maxRuntimeMode`, when the environment enforces a ceiling. */
+    val maxRuntimeMode: RuntimeMode? = null,
     /** Server `settings.defaultRuntimeMode`; null when not reported. */
     val defaultRuntimeMode: RuntimeMode? = null,
     /** Server `settings.defaultThreadEnvMode`; null when not reported (T3 built-in default is local). */
@@ -701,6 +705,9 @@ data class ClientState(
     /** Session grants `filesystem:read` (folder browsing for add project). */
     val canReadFiles: Boolean = false,
 ) {
+    val displayedModelOptions: ModelOptionValues get() =
+        if (reportedModelOptions.isEmpty()) selectedModelOptions else reportedModelOptions + selectedModelOptions
+
     /** Projects can be added: connected, fresh, `orchestration:operate` (same as [canWriteThreads]). */
     val canCreateProjects: Boolean get() = canWriteThreads
     /** Repositories can be cloned into new projects: [canCreateProjects], `source-control:write` and `projectCloneTracking`. */

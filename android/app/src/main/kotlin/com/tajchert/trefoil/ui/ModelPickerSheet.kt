@@ -134,21 +134,19 @@ internal fun reasoningChoice(model: ModelOption?, explicit: ModelOptionValues, t
     return d.choices.firstOrNull { it.id == value } ?: ModelOptionChoice(value, value)
 }
 
-internal fun fastModeOn(model: ModelOption?, explicit: ModelOptionValues): Boolean {
-    val d = model?.fastMode ?: return false
-    return model.resolvedOptionValue(d, explicit) == true
-}
+internal fun fastModeOn(model: ModelOption?, explicit: ModelOptionValues): Boolean =
+    model?.activeSpeedLabel(explicit) != null
 
 /** Composer pill text: the [shortModelLabel] plus ` · Fast` when Fast mode is on; effort has its own icon pill. */
 internal fun modelPillLabel(model: ModelOption?, explicit: ModelOptionValues, loading: Boolean = false, empty: String = l10n("Model", "模型")): String {
     if (model == null) return if (loading) l10n("Loading models…", "正在加载模型…") else empty
-    val parts = listOfNotNull(shortModelLabel(model), if (fastModeOn(model, explicit)) l10n("Fast", "快速") else null)
+    val parts = listOfNotNull(shortModelLabel(model), model.activeSpeedLabel(explicit))
     return parts.joinToString(" · ")
 }
 
 /** Accessibility text for the model pill (full model name): `Model: loading` while the catalog is on its way, `not set` without a model. */
 internal fun modelPillDescription(model: ModelOption?, explicit: ModelOptionValues, loading: Boolean): String =
-    l10n("Model: ", "模型：") + if (model != null) listOfNotNull(model.label.ifBlank { model.model }, if (fastModeOn(model, explicit)) l10n("Fast", "快速") else null).joinToString(" · ")
+    l10n("Model: ", "模型：") + if (model != null) listOfNotNull(model.label.ifBlank { model.model }, model.activeSpeedLabel(explicit)).joinToString(" · ")
     else if (loading) l10n("loading", "加载中") else l10n("not set", "未设置")
 
 /**
@@ -164,9 +162,9 @@ internal fun ModelPillIcon(driver: String?, size: Dp) {
     if (driver != null) ProviderMark(driver, null, Modifier.size(size)) else Icon(TfIcons.Sparkle, null, Modifier.size(size))
 }
 
-/** Whether picking [model] leaves the sheet open for effort/Fast choices; [showFast] false means Fast mode has no control. */
+/** Keep the picker open for all provider controls, including models that only advertise a service tier. */
 internal fun hasModelOptions(model: ModelOption?, showFast: Boolean = true): Boolean =
-    model != null && (model.reasoning != null || (showFast && model.fastMode != null))
+    !model?.pickerDescriptors(showFast).isNullOrEmpty()
 
 /** Whether the picker should show its loading skeleton: no catalog yet, but one is on its way. */
 internal fun modelPickerLoading(models: List<ModelOption>, connection: ConnectionStatus): Boolean =
@@ -448,10 +446,15 @@ internal fun ModelPickerContent(
     // Above the width switch, so crossing 600 dp (a fold, a resized window) keeps the user's place in the list.
     val listState = rememberLazyListState()
 
+    val focus = LocalFocusManager.current
     fun pick(option: ModelOption) {
+        focus.clearFocus()
+        query = ""
+        tab = option.instanceId.takeUnless { activeTab == FAVOURITES_TAB && catalog.favorites.any { it.sameModelAs(option) } }
+            ?: FAVOURITES_TAB
         picked = option
         onSetModel(option)
-        if (!hasModelOptions(option, showFast)) closeSheet()
+        if (!hasModelOptions(option, showFast) && (runtimeMode == null || onSetRuntimeMode == null)) closeSheet()
     }
 
     val ui = PickerUi(
@@ -492,9 +495,9 @@ internal class PickerUi(
 
     fun providerFor(instanceId: String): ProviderInstance? = providers.firstOrNull { it.instanceId == instanceId }
 
-    fun favouriteRow(option: ModelOption, label: String = option.label): StarSpec {
+    fun favouriteRow(option: ModelOption): StarSpec {
         val starred = preferences.isFavorite(option)
-        return StarSpec(starred, starsEnabled, label) { onToggleFavorite(ModelKey.of(option), !starred) }
+        return StarSpec(starred, starsEnabled, option.pickerLabel()) { onToggleFavorite(ModelKey.of(option), !starred) }
     }
 }
 
@@ -535,15 +538,18 @@ private fun PhonePickerBody(ui: PickerUi, closeSheet: () -> Unit, loading: Boole
                         contentColor = c.text,
                         tonalElevation = 0.dp,
                     ) {
-                        Column(Modifier.fillMaxSize().navigationBarsPadding()) {
-                            PhoneSectionHeader(ui)
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
-                                AnimatedPickerLazyList(ui, cardSurfaceBg = panelBg, compact = false)
-                            }
-                            if (ui.hasAnyOptions) {
-                                PhoneOptionsCard(ui)
-                            } else {
-                                Spacer(Modifier.height(8.dp))
+                        BoxWithConstraints(Modifier.fillMaxSize().navigationBarsPadding()) {
+                            val maxOptionsHeight = maxHeight * 0.55f
+                            Column(Modifier.fillMaxSize()) {
+                                PhoneSectionHeader(ui)
+                                Box(Modifier.weight(1f).fillMaxWidth()) {
+                                    AnimatedPickerLazyList(ui, cardSurfaceBg = panelBg, compact = false)
+                                }
+                                if (ui.hasAnyOptions && !ui.searching) {
+                                    PhoneOptionsCard(ui, Modifier.heightIn(max = maxOptionsHeight))
+                                } else {
+                                    Spacer(Modifier.height(8.dp))
+                                }
                             }
                         }
                     }
@@ -777,232 +783,36 @@ private fun PhoneSectionHeader(ui: PickerUi) {
 }
 
 @Composable
-private fun PhoneOptionsCard(ui: PickerUi) {
+private fun PhoneOptionsCard(ui: PickerUi, modifier: Modifier) {
     val c = Tf.colors
-    val highlighted = ui.highlighted
-    val reasoning = highlighted?.reasoning
-    val fast = highlighted?.fastMode?.takeIf { ui.showFast }
-    val hasRuntime = ui.hasRuntimeOption
-    if (reasoning == null && fast == null && !hasRuntime) return
-
-    var reasoningExpanded by remember(highlighted?.instanceId, highlighted?.model) { mutableStateOf(false) }
-    var runtimeExpanded by remember { mutableStateOf(false) }
-    val cardBg = if (c.isDark) c.s2 else c.s2.copy(alpha = 0.85f)
-    val cardShape = RoundedCornerShape(16.dp)
-
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Text(
-            tr("Options", "选项"),
-            style = TrefoilType.meta.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium),
-            color = c.muted,
-            modifier = Modifier.padding(start = 4.dp),
-        )
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = cardShape,
-            color = cardBg,
-            contentColor = c.text,
-            tonalElevation = 0.dp,
+    val model = ui.highlighted
+    val controls = remember(model, ui.showFast) { model?.pickerDescriptors(ui.showFast).orEmpty() }
+    androidx.compose.runtime.key(model?.instanceId, model?.model) {
+        Column(
+            modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Column(Modifier.fillMaxWidth()) {
-                var itemCount = 0
-                if (reasoning != null) {
-                    val choices = reasoning.selectableChoices
-                    val currentChoice = reasoningChoice(highlighted, ui.values, ui.threadSelection)
-                    val reasoningTitle = if (reasoning.label.isBlank() || reasoning.label == "Reasoning") tr("Thinking", "思考") else reasoning.label
-                    val animationsOff = rememberAnimationsOff()
-                    val chevronRotState = animateFloatAsState(
-                        targetValue = if (reasoningExpanded) 180f else 0f,
-                        animationSpec = tween(if (animationsOff) 0 else 180),
-                        label = "phoneReasoningChevron",
-                    )
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable(enabled = ui.optionsEnabled, role = Role.Button) {
-                                reasoningExpanded = !reasoningExpanded
-                                if (reasoningExpanded) runtimeExpanded = false
-                            }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            reasoningTitle,
-                            Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
-                            color = if (ui.optionsEnabled) c.text else c.muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (!ui.applied) {
-                            WorkingSpinner(size = 12.dp)
-                        } else if (currentChoice != null) {
-                            Text(
-                                currentChoice.label,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
-                                color = c.muted,
-                                maxLines = 1,
-                            )
-                        }
-                        Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp).graphicsLayer { rotationZ = chevronRotState.value }, tint = c.muted)
-                    }
-                    AnimatedVisibility(
-                        visible = reasoningExpanded,
-                        enter = if (animationsOff) EnterTransition.None else expandVertically(tween(180)) + fadeIn(tween(140)),
-                        exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(160)) + fadeOut(tween(100)),
-                    ) {
-                        Column(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(start = 10.dp, end = 10.dp, bottom = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            choices.forEachIndexed { index, option ->
-                                val selected = option.id == currentChoice?.id
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 42.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (selected) c.accentSoft else Color.Transparent)
-                                        .selectable(selected, ui.optionsEnabled, Role.RadioButton) {
-                                            ui.onSetModelOption(reasoning.id, option.id)
-                                            reasoningExpanded = false
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                        .semantics { contentDescription = "$reasoningTitle ${option.label}" },
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(
-                                        TfIcons.effort(effortBarCount(index, choices.size)),
-                                        null,
-                                        Modifier.size(15.dp),
-                                        tint = if (selected) c.accent else c.muted,
-                                    )
-                                    Text(
-                                        option.label,
-                                        Modifier.weight(1f),
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
-                                        color = if (selected) c.accent else c.text,
-                                    )
-                                    if (selected) Icon(TfIcons.Check, null, Modifier.size(15.dp), tint = c.accent)
-                                }
-                            }
+            Text(tr("Options", "选项"), Modifier.padding(start = 4.dp), color = c.muted,
+                style = TrefoilType.meta.copy(fontSize = 12.5.sp, fontWeight = FontWeight.Medium))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = if (c.isDark) c.s2 else c.s2.copy(alpha = 0.85f),
+                contentColor = c.text,
+                tonalElevation = 0.dp,
+            ) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                    if (model != null) controls.forEachIndexed { index, descriptor ->
+                        androidx.compose.runtime.key(descriptor.id) {
+                            if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = c.line.copy(alpha = 0.6f))
+                            ProviderOptionControl(model, descriptor, ui.values, ui.threadSelection, ui.optionsEnabled, ui.onSetModelOption)
                         }
                     }
-                    itemCount++
-                }
-
-                if (fast != null) {
-                    if (itemCount > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = c.line.copy(alpha = 0.6f))
-                    val on = fastModeOn(highlighted, ui.values)
-                    val fastLabel = if (fast.label.isBlank() || fast.label == "Fast mode") tr("Fast mode", "快速模式") else fast.label
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .selectable(on, ui.optionsEnabled, Role.Switch) { ui.onSetModelOption(fast.id, !on) }
-                            .padding(horizontal = 14.dp, vertical = 6.dp)
-                            .semantics { contentDescription = fastLabel },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            fastLabel,
-                            Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
-                            color = if (ui.optionsEnabled) c.text else c.muted,
-                        )
-                        Switch(on, null, enabled = ui.optionsEnabled)
-                    }
-                    itemCount++
-                }
-
-                if (hasRuntime) {
                     val mode = ui.runtimeMode
-                    val onSetMode = ui.onSetRuntimeMode
-                    if (mode != null && onSetMode != null) {
-                        if (itemCount > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = c.line.copy(alpha = 0.6f))
-                        val allowedModes = remember(highlighted) { allowedRuntimeModes(highlighted) }
-                        val animationsOff = rememberAnimationsOff()
-                        val chevronRotState = animateFloatAsState(
-                            targetValue = if (runtimeExpanded) 180f else 0f,
-                            animationSpec = tween(if (animationsOff) 0 else 180),
-                            label = "phoneRuntimeChevron",
-                        )
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clickable(enabled = ui.enabled, role = Role.Button) {
-                                    runtimeExpanded = !runtimeExpanded
-                                    if (runtimeExpanded) reasoningExpanded = false
-                                }
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                tr("Runtime", "运行环境"),
-                                Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp),
-                                color = if (ui.enabled) c.text else c.muted,
-                            )
-                            Text(
-                                pickerRuntimeModeLabel(mode),
-                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
-                                color = c.muted,
-                                maxLines = 1,
-                            )
-                            Icon(TfIcons.ChevronDown, null, Modifier.size(16.dp).graphicsLayer { rotationZ = chevronRotState.value }, tint = c.muted)
-                        }
-                        AnimatedVisibility(
-                            visible = runtimeExpanded,
-                            enter = if (animationsOff) EnterTransition.None else expandVertically(tween(180)) + fadeIn(tween(140)),
-                            exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(160)) + fadeOut(tween(100)),
-                        ) {
-                            Column(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 10.dp, end = 10.dp, bottom = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                allowedModes.forEach { option ->
-                                    val selected = option == mode
-                                    Row(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 42.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(if (selected) c.accentSoft else Color.Transparent)
-                                            .selectable(selected, ui.enabled, Role.RadioButton) {
-                                                onSetMode(option)
-                                                runtimeExpanded = false
-                                            }
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Icon(option.icon, null, Modifier.size(15.dp), tint = if (selected) c.accent else c.muted)
-                                        Text(
-                                            pickerRuntimeModeLabel(option),
-                                            Modifier.weight(1f),
-                                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal),
-                                            color = if (selected) c.accent else c.text,
-                                        )
-                                        if (selected) Icon(TfIcons.Check, null, Modifier.size(15.dp), tint = c.accent)
-                                    }
-                                }
-                            }
-                        }
+                    val change = ui.onSetRuntimeMode
+                    if (mode != null && change != null) {
+                        if (controls.isNotEmpty()) HorizontalDivider(Modifier.padding(horizontal = 14.dp), color = c.line.copy(alpha = 0.6f))
+                        RuntimeOptionControl(model, mode, ui.enabled && (model == null || ui.applied), change)
                     }
                 }
             }
@@ -1209,19 +1019,15 @@ internal fun PickerLazyList(
                     val driver = providerDriver(option.instanceId, ui.providers)
                     val provider = ui.providerFor(option.instanceId)
                     ModelRow(
-                        title = option.label,
-                        subtitle = instanceHeader(option.instanceId, ui.providers).takeIf { ui.multiProvider },
+                        option = option,
+                        accountLabel = instanceHeader(option.instanceId, ui.providers).takeIf { ui.multiProvider },
                         driver = driver,
                         provider = provider,
                         catalog = ui.providers,
-                        badge = option.badge,
-                        isDefault = option.isDefault,
                         selected = option.sameModelAs(highlighted),
                         enabled = enabled,
-                        description = tr("Model ${option.label}", "模型 ${option.label}"),
                         pill = null,
                         star = ui.favouriteRow(option),
-                        notice = option.notice,
                         cardSurfaceBg = cardSurfaceBg,
                         compact = compact,
                         onClick = { pick(option) },
@@ -1234,19 +1040,14 @@ internal fun PickerLazyList(
                     stickyHeader(key = "h:favourites") { PickerHeader(tr("Favourites", "收藏"), top = 6.dp, bg = cardSurfaceBg) }
                     itemsIndexed(ui.catalog.favorites, key = { _, m -> "f:${m.instanceId}\u0000${m.model}" }) { _, option ->
                         ModelRow(
-                            title = option.label,
-                            subtitle = null,
+                            option = option,
                             driver = null,
                             provider = null,
                             catalog = ui.providers,
-                            badge = option.badge,
-                            isDefault = option.isDefault,
                             selected = option.sameModelAs(highlighted),
                             enabled = enabled,
-                            description = tr("Model ${option.label}", "模型 ${option.label}"),
                             pill = null,
                             star = ui.favouriteRow(option),
-                            notice = option.notice,
                             cardSurfaceBg = cardSurfaceBg,
                             compact = compact,
                             onClick = { pick(option) },
@@ -1264,19 +1065,15 @@ internal fun PickerLazyList(
                 }
                 itemsIndexed(ui.catalog.favorites, key = { _, m -> "f:${m.instanceId}\u0000${m.model}" }) { _, option ->
                     ModelRow(
-                        title = option.label,
-                        subtitle = instanceHeader(option.instanceId, ui.providers),
+                        option = option,
+                        accountLabel = instanceHeader(option.instanceId, ui.providers),
                         driver = providerDriver(option.instanceId, ui.providers),
                         provider = ui.providerFor(option.instanceId),
                         catalog = ui.providers,
-                        badge = option.badge,
-                        isDefault = option.isDefault,
                         selected = option.sameModelAs(highlighted),
                         enabled = enabled,
-                        description = tr("Model ${option.label}", "模型 ${option.label}"),
                         pill = null,
                         star = ui.favouriteRow(option),
-                        notice = option.notice,
                         cardSurfaceBg = cardSurfaceBg,
                         compact = compact,
                         onClick = { pick(option) },
@@ -1323,7 +1120,7 @@ private class VersionPillSpec(val label: String, val expanded: Boolean, val desc
 @OptIn(ExperimentalLayoutApi::class)
 private fun LazyListScope.familyItems(
     section: ProviderSection, highlighted: ModelOption?, enabled: Boolean, expandedFamilies: MutableMap<String, Boolean>,
-    pick: (ModelOption) -> Unit, star: (ModelOption, String) -> StarSpec,
+    pick: (ModelOption) -> Unit, star: (ModelOption) -> StarSpec,
     providers: List<ProviderInstance>, cardSurfaceBg: Color, compact: Boolean,
 ) {
     val firstLegacy = section.families.indexOfFirst { f -> f.versions.all { it.isLegacy } }.takeIf { it > 0 }
@@ -1341,19 +1138,16 @@ private fun LazyListScope.familyItems(
             val pill = if (multi) VersionPillSpec(verText, expanded, tr("${family.name} versions, $verText", "${family.name} 版本，$verText")) { expandedFamilies[stateKey] = !expanded } else null
             Column {
                 ModelRow(
+                    option = shown,
                     title = title,
-                    subtitle = null,
-                    driver = section.driver,
+                    // The Pi tab already identifies the adapter. Give its backend names the full row.
+                    driver = section.driver.takeUnless { it == "pi" },
                     provider = provider,
                     catalog = providers,
-                    badge = shown.badge,
-                    isDefault = shown.isDefault,
                     selected = selectedMember != null,
                     enabled = enabled,
-                    description = tr("Model ${if (multi) family.name else family.latest.label}", "模型 ${if (multi) family.name else family.latest.label}"),
                     pill = pill,
-                    star = star(shown, shown.label),
-                    notice = shown.notice,
+                    star = star(shown),
                     cardSurfaceBg = cardSurfaceBg,
                     compact = compact,
                     onClick = { pick(shown) },
@@ -1365,7 +1159,7 @@ private fun LazyListScope.familyItems(
                     exit = if (animationsOff) ExitTransition.None else shrinkVertically(tween(180)) + fadeOut(tween(100)),
                 ) {
                     FlowRow(Modifier.padding(start = 34.dp, end = 12.dp, top = 2.dp, bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        family.versions.forEachIndexed { vi, v -> VersionChip(family, v, vi == 0 && selectedMember != null && selectedMember != family.latest, v.sameModelAs(selectedMember), enabled, star(v, v.label).starred) { pick(v) } }
+                        family.versions.forEachIndexed { vi, v -> VersionChip(family, v, vi == 0 && selectedMember != null && selectedMember != family.latest, v.sameModelAs(selectedMember), enabled, star(v).starred) { pick(v) } }
                     }
                 }
             }
@@ -1479,28 +1273,28 @@ private fun ModelRadioDot(selected: Boolean, enabled: Boolean, modifier: Modifie
 
 /**
  * A model or family row matching T3 Code's layout: radio indicator, provider mark (with multi-account badge),
- * bold model title (+ Default / NEW badges) and optional account subtitle, optional version pill, and star button.
+ * bold model title (+ Default / NEW badges) and optional backend or account subtitle, optional version pill, and star button.
  */
 @Composable
 private fun ModelRow(
-    title: String,
-    subtitle: String?,
+    option: ModelOption,
+    title: String = option.label,
+    accountLabel: String? = null,
     driver: String?,
     provider: ProviderInstance?,
     catalog: List<ProviderInstance>,
-    badge: String?,
-    isDefault: Boolean,
     selected: Boolean,
     enabled: Boolean,
-    description: String,
     pill: VersionPillSpec?,
     star: StarSpec,
-    notice: String? = null,
     cardSurfaceBg: Color,
     compact: Boolean,
     onClick: () -> Unit,
 ) {
     val c = Tf.colors
+    val subtitle = option.pickerSource ?: accountLabel
+    val label = option.pickerLabel(title)
+    val description = tr("Model $label", "模型 $label")
     val shape = RoundedCornerShape(if (compact) 10.dp else 14.dp)
     val rowBg = when {
         !selected -> Color.Transparent
@@ -1553,8 +1347,8 @@ private fun ModelRow(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (isDefault) DefaultBadge(enabled)
-                    if (badge != null) NewBadge(badge, selected, enabled)
+                    if (option.isDefault) DefaultBadge(enabled)
+                    option.badge?.let { NewBadge(it, selected, enabled) }
                 }
                 if (subtitle != null) {
                     Text(
@@ -1565,7 +1359,7 @@ private fun ModelRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (notice != null) {
+                option.notice?.let { notice ->
                     Text(
                         notice,
                         style = TrefoilType.meta.copy(fontSize = if (compact) 11.5.sp else 12.sp),

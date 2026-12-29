@@ -234,8 +234,12 @@ private fun OptionsPane(
 ) {
     val c = Tf.colors
     val paneBg = if (c.hasBackdrop) c.s1 else if (c.isDark) c.s1 else c.bg
-    val reasoning = model?.reasoning
+    val controlledId = LocalPromptOption.current?.id
+    val reasoning = model?.reasoning?.takeIf { it.selectableChoices.isNotEmpty() && it.id != controlledId }
     val fast = model?.fastMode?.takeIf { showFast }
+    val extra = remember(model, showFast, controlledId) {
+        model?.pickerDescriptors(showFast).orEmpty().filterNot { it == reasoning || it == fast }
+    }
     val driver = model?.let { providerDriver(it.instanceId, providers) }
     Column(Modifier.width(width).fillMaxHeight().background(paneBg)) {
         if (model != null && driver != null) {
@@ -299,11 +303,21 @@ private fun OptionsPane(
                     }
                 }
             }
+            if (model != null) androidx.compose.runtime.key(model.instanceId, model.model) {
+                extra.forEachIndexed { index, descriptor ->
+                    androidx.compose.runtime.key(descriptor.id) {
+                        if (reasoning != null || index > 0) HorizontalDivider(color = c.line)
+                        ProviderOptionControl(model, descriptor, values, threadSelection, optionsEnabled, onSetModelOption)
+                    }
+                }
+            }
             if (runtimeMode != null && onSetRuntimeMode != null) {
-                if (reasoning != null) HorizontalDivider(Modifier.padding(vertical = 6.dp), color = c.line)
+                if (reasoning != null || extra.isNotEmpty()) HorizontalDivider(Modifier.padding(vertical = 6.dp), color = c.line)
                 val allowedModes = remember(model) { allowedRuntimeModes(model) }
                 SectionLabel(tr("Runtime", "运行环境"), Modifier.padding(start = 6.dp, end = 6.dp, top = 2.dp, bottom = 4.dp))
                 allowedModes.forEach { option ->
+                    val reason = LocalModeRestrictions.current[option]
+                    val selectable = enabled && reason == null && (model == null || applied)
                     val selected = option == runtimeMode
                     val shape = RoundedCornerShape(10.dp)
                     Row(
@@ -313,18 +327,19 @@ private fun OptionsPane(
                             .clip(shape)
                             .background(if (selected) (if (enabled) c.accentSoft else c.s2) else Color.Transparent)
                             .focusRing(shape)
-                            .handPointer()
-                            .selectable(selected, enabled, Role.RadioButton) { onSetRuntimeMode(option) }
+                            .handPointer(selectable)
+                            .selectable(selected, selectable, Role.RadioButton) { onSetRuntimeMode(option) }
                             .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(option.icon, null, Modifier.size(14.dp), tint = if (selected && enabled) c.accent else c.muted)
                         Text(
-                            pickerRuntimeModeLabel(option),
+                            if (reason == null) pickerRuntimeModeLabel(option) else pickerRuntimeModeLabel(option) + " · " +
+                                com.tajchert.trefoil.ui.settings.runtimeLimitLabel(reason),
                             Modifier.weight(1f).padding(start = 8.dp),
                             style = MaterialTheme.typography.bodyMedium.copy(fontSize = if (compact) 12.5.sp else 13.5.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
-                            color = if (!enabled) c.muted else if (selected) c.accent else c.text,
-                            maxLines = 1,
+                            color = if (!selectable) c.muted else if (selected) c.accent else c.text,
+                            maxLines = if (reason == null) 1 else 4,
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (selected) Icon(TfIcons.Check, null, Modifier.padding(start = 4.dp).size(14.dp), tint = if (enabled) c.accent else c.muted)

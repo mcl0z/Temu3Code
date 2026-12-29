@@ -116,8 +116,7 @@ internal fun ComposerAttachButton(
     onMenuOpenChange: (Boolean) -> Unit = {},
 ) {
     val c = Tf.colors
-    val defaultPickFiles = rememberPlatformMultiFilePicker(onAddUris)
-    val pickFiles = onPickFiles ?: defaultPickFiles
+    val pickFiles = onPickFiles ?: rememberPlatformMultiFilePicker(onAddUris)
     val cameraCapture = rememberPlatformCameraCapture { uri -> onAddUris(listOf(uri)) }
     var menuExpanded by remember { mutableStateOf(false) }
     val latestOnMenuOpenChange by rememberUpdatedState(onMenuOpenChange)

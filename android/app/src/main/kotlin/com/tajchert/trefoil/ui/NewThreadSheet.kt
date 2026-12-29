@@ -130,8 +130,8 @@ class ComposerDraftUi(
     val move: (from: ComposerDraftKey, to: ComposerDraftKey, keepSource: Boolean) -> Boolean = { _, _, _ -> false },
     val updateText: (ComposerDraftKey, String) -> Unit = { _, _ -> },
     val loaded: Boolean = true,
-    /** Optional 8-arg update that also persists `envMode` (`ThreadEnvMode.wire`); falls back to [update] when unset. */
-    val updateWithEnv: ((key: ComposerDraftKey, text: String, modelInstanceId: String?, model: String?, runtimeMode: String?, effort: String?, fastMode: Boolean?, envMode: String?) -> Unit)? = null,
+    /** Optional writer for runtime, worktree and provider options; falls back to [update] when unset. */
+    val updateWithEnv: ((key: ComposerDraftKey, text: String, modelInstanceId: String?, model: String?, runtimeMode: String?, effort: String?, fastMode: Boolean?, envMode: String?, options: ModelOptionValues) -> Unit)? = null,
 ) {
     internal fun updateDraft(
         key: ComposerDraftKey,
@@ -142,9 +142,10 @@ class ComposerDraftUi(
         effort: String?,
         fastMode: Boolean?,
         envMode: String?,
+        options: ModelOptionValues,
     ) {
         val envWriter = updateWithEnv
-        if (envWriter != null) envWriter(key, text, modelInstanceId, model, runtimeMode, effort, fastMode, envMode)
+        if (envWriter != null) envWriter(key, text, modelInstanceId, model, runtimeMode, effort, fastMode, envMode, options)
         else update(key, text, modelInstanceId, model, runtimeMode, effort, fastMode)
     }
 }
@@ -347,8 +348,8 @@ internal fun NewThreadSheetContent(
         }
     }
     fun collapsePicker() { pickerCollapsed = true }
-    var chosenEffort by rememberSaveable { mutableStateOf<String?>(null) }
-    var chosenFast by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var chosenOptions by rememberSaveable { mutableStateOf<ModelOptionValues>(emptyMap()) }
+    val optionMemory = remember(environmentId, effectiveProjectId) { mutableMapOf<ModelKey, ModelOptionValues>() }
     var chosenEnv by rememberSaveable { mutableStateOf<String?>(null) }
     var envMenu by rememberSaveable { mutableStateOf(false) }
     var modelMenu by rememberSaveable { mutableStateOf(false) }
@@ -361,8 +362,7 @@ internal fun NewThreadSheetContent(
         chosenModelInstanceId = null
         chosenModelId = null
         chosenMode = null
-        chosenEffort = null
-        chosenFast = null
+        chosenOptions = emptyMap()
         chosenEnv = null
         modelMenu = false
         envMenu = false
@@ -406,15 +406,11 @@ internal fun NewThreadSheetContent(
     val sheetSlashTrigger = if (!state.busy && !launchingProject && loaded) detectSlashTrigger(prompt, prompt.length) else null
     val sheetSlashScanning = rememberProviderWorkspaceCommands(state, model?.instanceId, selectedDirectory, slashMenuOpen = sheetSlashTrigger != null)
     val reasoning = model?.reasoning?.takeIf { it.selectableChoices.isNotEmpty() }
-    // The configured default's options (effort, Fast mode, ...) ride along while its model is used; an effort or Fast
-    // mode the user picked replaces the default's.
+    // Keep only explicit edits in the saved draft so later project defaults still apply.
     val baseOptions = if (model != null && model.sameModelAs(defaults.model)) defaults.options else emptyMap()
-    val explicitOptions: ModelOptionValues = model?.validOptions(baseOptions + listOfNotNull(
-        reasoning?.id?.let { id -> chosenEffort?.let { id to it } },
-        chosenFast?.let { FAST_MODE_OPTION_ID to it },
-    )).orEmpty()
-    LaunchedEffect(model, reasoning) { if (chosenEffort != null && (reasoning == null || model.validOptions(mapOf(reasoning.id to chosenEffort!!)).isEmpty())) chosenEffort = null }
-    LaunchedEffect(model) { if (chosenFast != null && (model == null || model.validOptions(mapOf(FAST_MODE_OPTION_ID to chosenFast!!)).isEmpty())) chosenFast = null }
+    val explicitOptions = remember(model, baseOptions, chosenOptions) {
+        model?.validOptions(baseOptions + chosenOptions).orEmpty()
+    }
     // When switching project/directory changes the available models, fall back to the new project default
     // if the explicitly picked model is no longer in the catalog.
     LaunchedEffect(state.models, matchedProject?.id, effectiveProjectId) {
@@ -423,8 +419,7 @@ internal fun NewThreadSheetContent(
         if (cid != null && mid != null && state.models.none { it.instanceId == cid && it.model == mid }) {
             chosenModelInstanceId = null
             chosenModelId = null
-            chosenEffort = null
-            chosenFast = null
+            chosenOptions = emptyMap()
         }
     }
     // Restore the stored draft only when explicitly opened for a specific project (never auto-select a project otherwise).
@@ -438,10 +433,7 @@ internal fun NewThreadSheetContent(
         chosenModelId = savedModel?.model
         saved.runtimeMode?.let { chosenMode = it }
         saved.envMode?.let { chosenEnv = it }
-        if (state.isHiddenModel(saved.modelInstanceId, saved.model)) { chosenEffort = null; chosenFast = null; return@LaunchedEffect }
-        val restored = savedModel ?: resolveChosenModel(fallbackProjectId = effectiveProjectId)
-        restored.offeredEffort(saved.effort)?.let { chosenEffort = it }
-        restored.offeredFast(saved.fastMode)?.let { chosenFast = it }
+        chosenOptions = saved.restoredOptions(savedModel ?: model.takeIf { saved.model == null })
     }
     val allowedModes = allowedRuntimeModes(model)
     val mode = resolveRuntimeMode(RuntimeMode.fromWire(chosenMode) ?: defaults.runtimeMode, allowedModes)
@@ -453,8 +445,7 @@ internal fun NewThreadSheetContent(
         modelInstanceId: String? = chosenModelInstanceId,
         modelId: String? = chosenModelId,
         modeWire: String = chosenMode ?: mode.wire,
-        effort: String? = chosenEffort,
-        fast: Boolean? = chosenFast,
+        options: ModelOptionValues = chosenOptions,
         envWire: String = chosenEnv ?: envMode.wire,
         id: String = effectiveProjectId,
     ) {
@@ -462,7 +453,18 @@ internal fun NewThreadSheetContent(
         if (id.isEmpty() || !loaded) return
         val chosen = resolveChosenModel(modelInstanceId, modelId, id)
         if (composerDrafts.get(ComposerDraftKey.NewThread(env, id)) == null && id !in createdHere) createdHere = createdHere + id
-        composerDrafts.updateDraft(ComposerDraftKey.NewThread(env, id), text, chosen?.instanceId, chosen?.model, modeWire.takeIf { chosen != null }, chosen.offeredEffort(effort), chosen.offeredFast(fast), envWire)
+        val valid = chosen?.validOptions(options).orEmpty()
+        composerDrafts.updateDraft(
+            ComposerDraftKey.NewThread(env, id), text, chosen?.instanceId, chosen?.model, modeWire.takeIf { chosen != null },
+            chosen?.reasoning?.let { valid[it.id] as? String }, valid[FAST_MODE_OPTION_ID] as? Boolean, envWire, valid,
+        )
+    }
+    fun pickOption(id: String, value: Any) {
+        if (!loaded || model == null || !model.offersOptionValue(id, value)) return
+        chosenOptions = model.validOptions(chosenOptions + (id to value))
+        optionMemory[ModelKey.of(model)] = chosenOptions
+        touched = true
+        persist(options = chosenOptions)
     }
     /**
      * Picks a working directory (matching an existing project when one already owns that path).
@@ -475,6 +477,9 @@ internal fun NewThreadSheetContent(
         launchError = null
         val prevProjectId = effectiveProjectId
         selectedDirectory = cleanPath
+        if (matchedId != prevProjectId && model?.sameModelAs(resolveChosenModel(fallbackProjectId = matchedId)) != true) {
+            chosenOptions = emptyMap()
+        }
         if (matchedId == null) {
             projectId = ""
             return
@@ -496,9 +501,8 @@ internal fun NewThreadSheetContent(
             }
             target.runtimeMode?.let { chosenMode = it }
             chosenEnv = target.envMode
-            val hiddenTarget = state.isHiddenModel(target.modelInstanceId, target.model)
-            chosenEffort = target.effort.takeUnless { hiddenTarget }
-            chosenFast = target.fastMode.takeUnless { hiddenTarget }
+            chosenOptions = target.restoredOptions(if (target.model == null) resolveChosenModel(fallbackProjectId = matchedId)
+                else state.models.getOrNull(state.rememberedModelIndex(target.modelInstanceId, target.model)))
             if (!target.hasContent() && prompt.isNotBlank()) {
                 persist(id = matchedId)
                 if (prevProjectId.isNotEmpty()) {
@@ -863,50 +867,58 @@ internal fun NewThreadSheetContent(
                         }
                     },
                 ) { modelMenu = true }
-                if (modelMenu) ModelPickerSheet(
-                    models = state.models, providers = state.providers, current = model, explicit = explicitOptions, enabled = loaded, dismiss = { modelMenu = false },
-                    onSetModel = { option ->
-                        val matched = state.models.firstOrNull { it.sameModelAs(option) }
-                        if (matched != null && loaded) {
-                            chosenModelInstanceId = matched.instanceId
-                            chosenModelId = matched.model
-                            touched = true
-                            persist(modelInstanceId = matched.instanceId, modelId = matched.model)
-                        }
+                if (modelMenu) PickerContext(
+                    state, model, effectiveProjectId, null, prompt, { next ->
+                        prompt = next
+                        touched = true
+                        persist(text = next)
                     },
-                    // An effort pick takes the chosenEffort path, the Fast switch the chosenFast one; both persist with the draft.
-                    onSetModelOption = { id, value ->
-                        val effortId = model?.reasoning?.id
-                        if (loaded && id == effortId && value is String) { chosenEffort = value; touched = true; persist(effort = value) }
-                        else if (loaded && id == FAST_MODE_OPTION_ID && value is Boolean && model?.fastMode != null) { chosenFast = value; touched = true; persist(fast = value) }
-                    },
-                    preferences = state.modelPreferences, canWriteSettings = state.canWriteSettings, onToggleFavorite = onSetModelFavorite, showFast = true,
-                    loading = modelsLoading,
-                    runtimeMode = mode,
-                    onSetRuntimeMode = { option ->
-                        if (loaded) {
-                            chosenMode = option.wire
-                            touched = true
-                            persist(modeWire = option.wire)
-                        }
-                    },
-                )
+                ) {
+                    ModelPickerSheet(
+                        models = state.models, providers = state.providers, current = model, explicit = explicitOptions, enabled = loaded, dismiss = { modelMenu = false },
+                        onSetModel = { option ->
+                            val matched = state.models.firstOrNull { it.sameModelAs(option) }
+                            if (matched != null && loaded) {
+                                if (model != null) optionMemory[ModelKey.of(model)] = chosenOptions
+                                chosenOptions = matched.validOptions(optionMemory[ModelKey.of(matched)].orEmpty())
+                                chosenModelInstanceId = matched.instanceId
+                                chosenModelId = matched.model
+                                touched = true
+                                persist(modelInstanceId = matched.instanceId, modelId = matched.model)
+                            }
+                        },
+                        onSetModelOption = ::pickOption,
+                        preferences = state.modelPreferences, canWriteSettings = state.canWriteSettings, onToggleFavorite = onSetModelFavorite, showFast = true,
+                        loading = modelsLoading,
+                        runtimeMode = mode,
+                        onSetRuntimeMode = { option ->
+                            if (loaded) {
+                                chosenMode = option.wire
+                                touched = true
+                                persist(modeWire = option.wire)
+                            }
+                        },
+                    )
+                }
             }
             if (model != null && reasoning != null) {
                 val choices = reasoning.selectableChoices
+                val controlled = remember(model, prompt) {
+                    promptOption(model, prompt) { next -> prompt = next }?.takeIf { it.id == reasoning.id }
+                }
                 val current = reasoningChoice(model, explicitOptions)
                 val currentIndex = choices.indexOfFirst { it.id == current?.id }
-                val currentLabel = current?.label ?: tr("Default", "默认")
+                val currentLabel = if (controlled != null) "Ultrathink" else current?.label ?: tr("Default", "默认")
                 val reasoningTitle = if (reasoning.label.isBlank() || reasoning.label == "Reasoning") tr("Reasoning", "推理深度") else reasoning.label
                 Box {
-                    SheetPill(null, TfIcons.effort(effortBarCount(currentIndex, choices.size)), tr("$reasoningTitle: $currentLabel", "$reasoningTitle：$currentLabel")) { effortMenu = true }
+                    SheetPill(null, TfIcons.effort(effortBarCount(currentIndex, choices.size)), tr("$reasoningTitle: $currentLabel", "$reasoningTitle：$currentLabel")) { if (controlled != null) modelMenu = true else effortMenu = true }
                     DropdownMenu(effortMenu, { effortMenu = false }, containerColor = c.sheet, shape = RoundedCornerShape(16.dp)) {
                         choices.forEachIndexed { index, option ->
                             DropdownMenuItem(
                                 text = { Column { Text(option.label); option.description?.let { Text(it, style = TrefoilType.meta, color = c.muted) } } },
                                 leadingIcon = { Icon(TfIcons.effort(effortBarCount(index, choices.size)), null, Modifier.size(18.dp), tint = c.muted) },
                                 trailingIcon = { if (option.id == current?.id) Icon(TfIcons.Check, null, Modifier.size(18.dp), tint = c.accent) },
-                                onClick = { if (loaded) { chosenEffort = option.id; touched = true; persist(effort = option.id) }; effortMenu = false })
+                                onClick = { pickOption(reasoning.id, option.id); effortMenu = false })
                         }
                     }
                 }
@@ -914,9 +926,16 @@ internal fun NewThreadSheetContent(
             Box {
                 SheetPill(null, mode.icon, tr("Access: ${mode.label}", "权限：${mode.label}")) { modeMenu = true }
                 DropdownMenu(modeMenu, { modeMenu = false }, containerColor = c.sheet, shape = RoundedCornerShape(16.dp)) {
+                    val limits = rememberPickerLimits(state, state.pickerRuntimeTarget(effectiveProjectId, model?.instanceId, null))
                     allowedModes.forEach { option ->
+                        val reason = limits[option]
                         DropdownMenuItem(
-                            text = { Column { Text(option.label); Text(option.description, style = TrefoilType.meta, color = c.muted) } },
+                            enabled = reason == null,
+                            text = { Column {
+                                Text(option.label)
+                                Text(if (reason == null) option.description else com.tajchert.trefoil.ui.settings.runtimeLimitLabel(reason),
+                                    style = TrefoilType.meta, color = c.muted)
+                            } },
                             leadingIcon = { Icon(option.icon, null, Modifier.size(18.dp), tint = c.muted) },
                             trailingIcon = { if (option == mode) Icon(TfIcons.Check, null, Modifier.size(18.dp), tint = c.accent) },
                             onClick = { if (loaded) { chosenMode = option.wire; touched = true; persist(modeWire = option.wire) }; modeMenu = false })
@@ -1275,9 +1294,13 @@ private fun SheetPill(label: String?, icon: ImageVector, description: String, en
     }
 }
 
-/** [effort] when [this] model offers it, so a pick made for another model is never stored or restored. */
-private fun ModelOption?.offeredEffort(effort: String?): String? =
-    effort?.takeIf { e -> this?.reasoning?.id?.let { offersOptionValue(it, e) } == true }
-
-/** [fast] when [this] model has the Fast mode switch. */
-private fun ModelOption?.offeredFast(fast: Boolean?): Boolean? = fast?.takeIf { this?.offersOptionValue(FAST_MODE_OPTION_ID, it) == true }
+/** Read both the original two-field drafts and current provider selections. */
+internal fun ComposerDraft.restoredOptions(target: ModelOption?): ModelOptionValues {
+    if (target == null || (modelInstanceId != null && target.instanceId != modelInstanceId)) return emptyMap()
+    if (model != null && model != target.model && model !in target.aliases) return emptyMap()
+    return target.validOptions(buildMap {
+        target.reasoning?.let { descriptor -> effort?.let { put(descriptor.id, it) } }
+        fastMode?.let { put(FAST_MODE_OPTION_ID, it) }
+        putAll(modelOptions)
+    })
+}

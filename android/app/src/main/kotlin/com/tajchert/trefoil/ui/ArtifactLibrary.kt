@@ -93,6 +93,9 @@ internal class ThreadArtifactIndex {
         val groups = ArrayList<ThreadArtifactGroup>()
         for (message in messages.asReversed()) {
             if (message.role != "assistant" || message.streaming) continue
+            // Plain replies have neither attachments nor possible path delimiters. Avoid
+            // hashing and caching each such message when rebuilding the badge on entry.
+            if (message.attachments.isEmpty() && '/' !in message.text && '%' !in message.text) continue
             liveIds += message.id
             val cached = cache[message.id]
             val files = if (cached != null &&
@@ -109,6 +112,7 @@ internal class ThreadArtifactIndex {
                     )
                 }
             }
+            if (files.isEmpty()) continue
             val fresh = files.filter { seen.add(it.identity) }
             if (fresh.isNotEmpty()) groups += ThreadArtifactGroup(message.id, message.createdAt, fresh)
         }
@@ -211,7 +215,7 @@ internal fun rememberThreadArtifactGroups(
     if (!enabled) return emptyList()
     val drawsInline = LocalFileDownloadUi.current.imageLoader != null
     val index = remember(environmentId, threadId) { ThreadArtifactIndex() }
-    return remember(index, messages, drawsInline) { index.collect(messages, drawsInline) }
+    return remember(index, TimelineSnapshotKey(messages), drawsInline) { index.collect(messages, drawsInline) }
 }
 
 /** Self-contained header action and modal sheet host for a thread's deliverables. */

@@ -15,7 +15,7 @@ on:
         type: boolean
         default: false
       build_windows:
-        description: "Build Windows x64 and ARM64 (portable ZIP and MSI)"
+        description: "Build Windows x64 (portable ZIP and MSI)"
         type: boolean
         default: true
 
@@ -24,7 +24,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_android }}
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -53,12 +53,9 @@ jobs:
           - arch: x64
             runner: windows-latest
             distribution: temurin
-          - arch: arm64
-            runner: windows-11-arm
-            distribution: microsoft
     runs-on: ${{ matrix.runner }}
     permissions:
-      contents: write
+      contents: read
     env:
       WINDOWS_ARCH: ${{ matrix.arch }}
     steps:
@@ -89,19 +86,3 @@ jobs:
           path: |
             Temu3Code-windows-${{ matrix.arch }}-portable.zip
             Temu3Code-windows-${{ matrix.arch }}.msi
-      - name: Attach Windows builds to Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ inputs.release_tag }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-        shell: pwsh
-        run: |
-          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:REF_TYPE -eq "tag") { $env:REF_NAME } else { "" }
-          if (-not $tag) {
-            Write-Host "No release tag resolved; skipping release upload."
-            exit 0
-          }
-          Write-Host "Attaching Windows builds to release $tag..."
-          $prefix = "Temu3Code-windows-$env:WINDOWS_ARCH"
-          gh release upload "$tag" "$prefix-portable.zip" "$prefix.msi" --clobber

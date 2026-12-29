@@ -39,6 +39,7 @@ class ThreadDraftController(
     private val client: TrefoilClient,
     private val notice: (String?) -> Unit,
 ) {
+    private val modelOptionsByKey = mutableMapOf<ModelKey, ModelOptionValues>()
     private val _draft = MutableStateFlow<ThreadDraft?>(null)
     val draft: StateFlow<ThreadDraft?> = _draft.asStateFlow()
     private val _sendFailed = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
@@ -63,9 +64,10 @@ class ThreadDraftController(
 
     /** Opens a local draft; no server mutation until the first send. */
     fun start(draft: ThreadDraft) {
+        modelOptionsByKey.clear()
         notice(null); environmentId = client.state.value.environment?.id; _draft.value = draft
     }
-    fun clear() { _draft.value = null; environmentId = null }
+    fun clear() { modelOptionsByKey.clear(); _draft.value = null; environmentId = null }
     private fun clearIf(expected: ThreadDraft) { if (_draft.value?.threadId == expected.threadId) clear() }
 
     /**
@@ -132,7 +134,14 @@ class ThreadDraftController(
      */
     fun setModel(model: ModelOption) {
         val current = _draft.value
-        if (current != null) _draft.value = current.copy(model = model, runtimeMode = compatibleRuntimeMode(current.runtimeMode, model), modelOptions = catalogEntry(model).validOptions(current.modelOptions))
+        if (current != null) {
+            modelOptionsByKey[ModelKey.of(current.model)] = current.modelOptions
+            val target = catalogEntry(model)
+            // Only compatible reasoning carries over to a new model. Never inherit a paid tier or an access option.
+            val effort = target.reasoning?.id
+            val restored = modelOptionsByKey[ModelKey.of(model)] ?: current.modelOptions.filterKeys { it == effort }
+            _draft.value = current.copy(model = model, runtimeMode = compatibleRuntimeMode(current.runtimeMode, model), modelOptions = target.validOptions(restored))
+        }
         else mutate("Model change outcome is uncertain. Reconnect and check the thread.") { client.setModel(model) }
     }
     /**

@@ -6,8 +6,36 @@ package com.tajchert.trefoil.core.model
 /** T3 Fast mode: the boolean descriptor with this id. */
 const val FAST_MODE_OPTION_ID = "fastMode"
 
+const val SERVICE_TIER_OPTION_ID = "serviceTier"
+
+// Adapted from T3 Code (MIT), shared/model.ts and client-runtime/modelTraits.ts.
+// A tier is a provider choice, not a boolean. Never manufacture an unsupported tier.
+fun ModelOptionChoice.speedTier(): String? = when {
+    id == "default" -> null
+    id == "ultrafast" || label == "Ultrafast" -> "ultrafast"
+    id == "fast" || id == "priority" || label == "Fast" -> "fast"
+    else -> null
+}
+
+private fun ModelOption.migrateOptions(options: ModelOptionValues): ModelOptionValues {
+    if (options.isEmpty()) return options
+    var result = options
+    val tier = descriptor(SERVICE_TIER_OPTION_ID) as? ModelOptionDescriptor.Select
+    val saved = options[SERVICE_TIER_OPTION_ID]
+    if (tier != null && (saved == "fast" || saved == "priority" || (saved == null && options[FAST_MODE_OPTION_ID] == true)) &&
+        tier.choices.none { it.id == saved }
+    ) {
+        val fast = tier.selectableChoices.firstOrNull { it.speedTier() == "fast" }
+        if (fast != null) result = result + (tier.id to fast.id)
+    }
+    if (options["effort"] == "ultracode" && descriptor("ultracode") is ModelOptionDescriptor.Toggle) {
+        result = result + ("effort" to "xhigh") + ("ultracode" to (options["ultracode"] ?: true))
+    }
+    return result
+}
+
 /** T3 `REASONING_EFFORT_OPTION_IDS` plus `thinking`: a select with one of these ids is the reasoning control. */
-val REASONING_OPTION_IDS: Set<String> = setOf("reasoningEffort", "effort", "reasoning", "variant", "reasoning_effort", "thinking_level", "thinking")
+val REASONING_OPTION_IDS: Set<String> = setOf("reasoningEffort", "effort", "reasoning", "variant", "reasoning_effort", "thinking_level", "thought_level", "thinking")
 
 /** T3 `variant`: a thread selection without an explicit variant has no known current value. */
 const val VARIANT_OPTION_ID = "variant"
@@ -19,10 +47,14 @@ const val VARIANT_OPTION_ID = "variant"
  * [threadSelection] true resolves a thread's stored selection, where a `variant` without an explicit
  * value is null, like upstream. Drafts keep the default resolution.
  */
-fun ModelOption.resolvedOptionValue(d: ModelOptionDescriptor, explicit: ModelOptionValues, threadSelection: Boolean = false): Any? = when (d) {
-    is ModelOptionDescriptor.Select -> (explicit[d.id] as? String)
-        ?: if (threadSelection && d.id == VARIANT_OPTION_ID) null else d.currentValue ?: d.choices.firstOrNull { it.isDefault }?.id
-    is ModelOptionDescriptor.Toggle -> (explicit[d.id] as? Boolean) ?: d.currentValue
+fun ModelOption.resolvedOptionValue(d: ModelOptionDescriptor, explicit: ModelOptionValues, threadSelection: Boolean = false): Any? {
+    val value = migrateOptions(explicit)[d.id]
+    return when (d) {
+        is ModelOptionDescriptor.Select -> value as? String
+            ?: if (threadSelection && d.id == VARIANT_OPTION_ID) d.choices.find { it.id == "t3:default" }?.id
+            else d.currentValue ?: d.choices.firstOrNull { it.isDefault }?.id
+        is ModelOptionDescriptor.Toggle -> value as? Boolean ?: d.currentValue
+    }
 }
 
 /**
@@ -45,4 +77,4 @@ fun ModelOption.requireOptionValue(id: String, value: Any) {
 }
 
 /** The entries of [options] this model offers; the rest are dropped (for example after a model change). */
-fun ModelOption.validOptions(options: ModelOptionValues): ModelOptionValues = options.filter { (id, value) -> offersOptionValue(id, value) }
+fun ModelOption.validOptions(options: ModelOptionValues): ModelOptionValues = migrateOptions(options).filter { (id, value) -> offersOptionValue(id, value) }

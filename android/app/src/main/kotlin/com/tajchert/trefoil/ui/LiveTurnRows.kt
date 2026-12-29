@@ -213,7 +213,7 @@ internal fun WorkingTurnHeader(
 private fun WorkingTurnHeaderLabel(startedAt: Long?, startingLabel: String?, lowPower: Boolean = false) {
     val c = Tf.colors
     val disableEffects = lowPower || LocalWatchConversationChrome.current != null
-    val now = rememberThreadWorkClock(startedAt != null)
+    val now = rememberThreadWorkClock(startedAt != null, startedAt)
     val enLabel = when {
         startedAt != null -> "Working for ${workingTimerLabel(now - startedAt)}"
         !startingLabel.isNullOrBlank() -> startingLabel
@@ -338,7 +338,7 @@ internal fun ComposerWorkTimerPill(
 @Composable
 private fun ComposerWorkTimerLeaf(startedAt: Long) {
     val c = Tf.colors
-    val now = rememberThreadWorkClock(true)
+    val now = rememberThreadWorkClock(true, startedAt)
     val elapsed = workingTimerLabel(now - startedAt)
     val accessibility = tr("Working for $elapsed", "已工作 $elapsed")
     RollingNumericText(
@@ -361,8 +361,7 @@ private fun SubagentGroupElapsedLeaf(
 ) {
     if (earliestStartMs == null) return
     val c = Tf.colors
-    val now = rememberThreadWorkClock(live)
-    val latest = if (live) now else settledEndMs ?: return
+    val latest = if (live) rememberThreadWorkClock(true, earliestStartMs) else settledEndMs ?: return
     val text = (latest - earliestStartMs).coerceAtLeast(0L).takeIf { it > 0L }?.let(::formatSubagentDuration) ?: return
     RollingNumericText(
         text = text,
@@ -381,8 +380,7 @@ private fun SubagentElapsedLeaf(
     val startMs = remember(agent.startedAt) { validThreadInstant(agent.startedAt) } ?: return
     val endMs = remember(agent.completedAt, agent.updatedAt) { validThreadInstant(agent.completedAt ?: agent.updatedAt) }
     val ticking = live && agent.isActive
-    val now = rememberThreadWorkClock(ticking)
-    val end = if (ticking) now else endMs ?: return
+    val end = if (ticking) rememberThreadWorkClock(true, startMs) else endMs ?: return
     val text = (end - startMs).coerceAtLeast(0L).takeIf { it > 0L }?.let(::formatSubagentDuration) ?: return
     RollingNumericText(text = text, style = style, color = c.muted)
 }

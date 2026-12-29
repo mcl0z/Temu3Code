@@ -442,18 +442,11 @@ internal fun activeComposerProjectId(state: com.tajchert.trefoil.core.model.Clie
 @Composable
 internal fun ConversationHeaderWorkLabel(workStartedAt: Long?, startingLabel: String? = null) {
     val c = Tf.colors
-    val label = when {
-        !startingLabel.isNullOrBlank() && workStartedAt != null -> {
-            val clock = rememberThreadWorkClock(true)
-            "$startingLabel ${formatWorkDuration(clock - workStartedAt)}"
-        }
-        !startingLabel.isNullOrBlank() -> startingLabel
-        workStartedAt != null -> {
-            val clock = rememberThreadWorkClock(true)
-            tr("Working", "处理中") + " ${formatWorkDuration(clock - workStartedAt)}"
-        }
-        else -> tr("Working", "处理中")
-    }
+    val prefix = startingLabel?.takeIf { it.isNotBlank() } ?: tr("Working", "处理中")
+    val label = if (workStartedAt != null) {
+        val clock = rememberThreadWorkClock(true, workStartedAt)
+        "$prefix ${formatWorkDuration(clock - workStartedAt)}"
+    } else prefix
     RollingNumericText(
         text = label,
         style = TrefoilType.meta,
@@ -473,12 +466,7 @@ internal fun ReadOnlySubagentStatusText(
     hasModelLine: Boolean = false,
 ) {
     val c = Tf.colors
-    val now = fixedNow ?: run {
-        val kind = threadIndicator(thread).kind
-        val needsTick = (kind == "working" && threadWorkStartedAt(thread) != null) ||
-            (kind == "waiting" && validThreadInstant(thread.latestRunCompletedAt) != null)
-        if (needsTick) rememberThreadWorkClock(true) else 0L
-    }
+    val now = fixedNow ?: rememberThreadStatusClock(thread)
     val status = threadStatusLabel(thread, now)
     val info = if (hasModelLine) "$status \u00B7 ${tr("Runs on its own", "独立运行中")}" else status
     Text(

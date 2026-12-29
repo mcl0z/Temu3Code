@@ -58,6 +58,7 @@ data class FileDownloadUi(
     val onInstall: (CompletedDownload) -> Unit = {},
     val imageLoader: InlineImageLoader? = null,
     val htmlLoader: HtmlRenderLoader? = null,
+    val previewHostText: (suspend (String, String, String) -> String?)? = null,
 )
 internal val LocalFileDownloadUi = compositionLocalOf { FileDownloadUi() }
 

@@ -1249,3 +1249,6 @@ internal fun platformOpenLocalHtml(title: String, html: String): Boolean = runCa
     temp.writeText(html, Charsets.UTF_8)
     platformOpenExternalUrl(temp.toURI().toString())
 }.getOrDefault(false)
+
+@Composable
+internal fun rememberImeOpening(): (() -> Boolean)? = null
