@@ -37,7 +37,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -85,7 +85,7 @@ internal data class ServerUpdateUi(
 )
 
 /** Provided by the app; null (previews, tests) hides every "T3 Code" version entry. */
-internal val LocalServerUpdate = staticCompositionLocalOf<ServerUpdateUi?> { null }
+internal val LocalServerUpdate = compositionLocalOf<ServerUpdateUi?> { null }
 
 internal val DESKTOP_UPDATE_TEXT: String
     get() = l10n(

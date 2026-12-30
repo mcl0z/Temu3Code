@@ -41,7 +41,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -77,7 +77,7 @@ internal class ProviderUpdateActions(
 internal data class ProviderUpdateUi(val view: ProviderUpdateViewState, val actions: ProviderUpdateActions)
 
 /** Provided by the app; null (previews, tests) hides the agent update card. */
-internal val LocalProviderUpdate = staticCompositionLocalOf<ProviderUpdateUi?> { null }
+internal val LocalProviderUpdate = compositionLocalOf<ProviderUpdateUi?> { null }
 
 internal val AGENT_PERMISSION_TEXT: String
     get() = l10n(

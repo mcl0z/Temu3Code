@@ -4323,9 +4323,9 @@ class T3Client(
             val threadId = state.value.selectedThreadId ?: error("Select a thread")
             val environmentId = state.value.environment?.id ?: error("Select a thread")
             val checkpoint = state.value.checkpoints.firstOrNull { it.turnCount == turnCount } ?: error("This turn has no diff")
-            DiffRead(generation, threadGeneration, environmentId, threadId, turnCount, checkpoint.status == CheckpointStatus.Ready)
+            DiffRead(generation, threadGeneration, environmentId, threadId, checkpoint)
         }
-        turnDiffs.get(captured.environmentId, captured.threadId, turnCount)?.let { return it }
+        turnDiffs.get(captured.environmentId, captured.threadId, turnCount, captured.checkpoint)?.let { return it }
         val request = turnDiffRequest(captured.threadId, turnCount)
         val reply = try {
             rpc(request.tag, request.payload, captured.generation, guard = { captured.current() }) as? JsonObject
@@ -4334,12 +4334,14 @@ class T3Client(
         catch (_: Exception) { throw TurnDiffException(if (synchronized(lifecycleLock) { captured.current() }) TurnDiffException.UNAVAILABLE else TurnDiffException.THREAD_CHANGED) }
         reply ?: throw TurnDiffException(TurnDiffException.UNAVAILABLE)
         if (!synchronized(lifecycleLock) { captured.current() }) throw TurnDiffException(TurnDiffException.THREAD_CHANGED)
-        val document = try { withContext(Dispatchers.Default) { diffParser.parse(turnDiffParts(reply)) } }
+        val document = try { withContext(Dispatchers.Default) { parseTurnDiff(reply, diffParser) } }
         catch (error: CancellationException) { throw error }
         catch (_: Exception) { throw TurnDiffException(TurnDiffException.UNAVAILABLE) }
         synchronized(lifecycleLock) {
             if (!captured.current()) throw TurnDiffException(TurnDiffException.THREAD_CHANGED)
-            if (captured.cacheable) turnDiffs.put(captured.environmentId, captured.threadId, turnCount, document)
+            if (captured.checkpoint.hasReadyDiff) {
+                turnDiffs.put(captured.environmentId, captured.threadId, turnCount, document, captured.checkpoint)
+            }
         }
         return document
     }
@@ -4348,7 +4350,7 @@ class T3Client(
         state.value.environment?.id == environmentId && state.value.selectedThreadId == threadId &&
         state.value.connection == ConnectionStatus.Connected
     private data class DiffRead(
-        val generation: Long, val selection: Long, val environmentId: String, val threadId: String, val turnCount: Int, val cacheable: Boolean,
+        val generation: Long, val selection: Long, val environmentId: String, val threadId: String, val checkpoint: ThreadCheckpoint,
     )
     private fun resetScreens(interrupt: Boolean = false) {
         screenRefreshJob?.cancel(); screenRefreshJob = null

@@ -1,7 +1,7 @@
 package com.tajchert.trefoil.ui
 
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import java.io.IOException
 import java.time.Instant
 import java.time.ZoneId
@@ -467,4 +467,5 @@ data class AppUpdateUi(
     val onSkipVersion: (String) -> Unit,
 )
 
-val LocalAppUpdateUi = staticCompositionLocalOf<AppUpdateUi?> { null }
+// Status checks can finish during an interaction. Invalidate only consumers of the update state.
+val LocalAppUpdateUi = compositionLocalOf<AppUpdateUi?> { null }

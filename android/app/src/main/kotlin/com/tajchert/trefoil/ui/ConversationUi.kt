@@ -281,20 +281,39 @@ internal fun Modifier.timelineBottomFade(background: Color): Modifier = drawWith
  * inset change. Keep its last full viewport clipped to the available space during the rise.
  * Measure normally at the target, when reading history, and for short top-aligned threads.
  */
+internal fun alignLazyListToShrinkBottom(list: LazyListState, shrinkPx: Int) {
+    if (shrinkPx <= 0) return
+    Snapshot.withoutReadObservation {
+        val visible = list.layoutInfo.visibleItemsInfo
+        if (visible.isEmpty()) return@withoutReadObservation
+        val anchor = visible.lastOrNull { it.offset <= shrinkPx } ?: visible.first()
+        val scrollOffset = (shrinkPx - anchor.offset).coerceAtLeast(0)
+        list.requestScrollToItem(anchor.index, scrollOffset)
+    }
+}
+
 internal fun Modifier.followOpeningKeyboard(
     opening: () -> Boolean,
     pinned: () -> Boolean,
+    onSettleShrink: ((shrinkPx: Int) -> Unit)? = null,
 ): Modifier {
     var measuredHeight = 0
     var measuredWidth = 0
+    var wasReusing = false
     return clipToBounds().layout { measurable, constraints ->
         val height = constraints.maxHeight
         val reuse = constraints.hasFixedHeight && constraints.maxWidth == measuredWidth &&
             height < measuredHeight && opening() && pinned()
         if (!reuse) {
+            if (wasReusing && constraints.hasFixedHeight && constraints.maxWidth == measuredWidth &&
+                height < measuredHeight
+            ) {
+                onSettleShrink?.invoke(measuredHeight - height)
+            }
             measuredHeight = height
             measuredWidth = constraints.maxWidth
         }
+        wasReusing = reuse
         val child = measurable.measure(
             if (reuse) constraints.copy(minHeight = measuredHeight, maxHeight = measuredHeight) else constraints,
         )
@@ -470,8 +489,8 @@ internal fun Conversation(
      * segmented header pill are not duplicated in the overflow menu.
      */
     moreMenuItems: (@Composable ColumnScope.(visibleActionIds: Set<String>, close: () -> Unit) -> Unit)? = null,
-    /** Monotonic trigger from the Files browser's "Deliverables" tab to reopen the thread artifacts sheet. */
-    openArtifactsSignal: Int = 0,
+    /** The Files browser and header open the same per-thread library. */
+    threadLibrary: MutableState<ThreadLibraryPage?>? = null,
     enteringChildTransition: Boolean = false,
 ) {
     val c = Tf.colors
@@ -1436,16 +1455,9 @@ internal fun Conversation(
     // The count also determines which header actions fit. Keep it stable throughout the slide.
     val artifactGroups = rememberThreadArtifactGroups(draft == null, state.environment?.id, activeThreadId, state.messages)
     val artifactCount = remember(artifactGroups) { artifactGroups.sumOf { it.files.size } }
-    var artifactsSheetOpen by rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf(false) }
-    var lastHandledArtifactsSignal by rememberSaveable(currentEnvId, activeThreadId) { mutableIntStateOf(openArtifactsSignal) }
-    LaunchedEffect(openArtifactsSignal) {
-        if (openArtifactsSignal > lastHandledArtifactsSignal) {
-            lastHandledArtifactsSignal = openArtifactsSignal
-            if (draft == null && artifactCount > 0) {
-                artifactsSheetOpen = true
-            }
-        }
-    }
+    val hasChangeHistory = draft == null && !readOnly && rememberHasFileEdits(state)
+    val hasLibrary = draft == null && (artifactCount > 0 || hasChangeHistory)
+    var libraryPage by (threadLibrary ?: rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf<ThreadLibraryPage?>(null) })
     var rewindMessage by remember(currentEnvId, composerKey) { mutableStateOf<ConversationMessage?>(null) }
     var rewindTarget by remember(currentEnvId, composerKey) { mutableStateOf<RollbackTarget?>(null) }
     val canRewind = !readOnly && draft == null && canSend && state.activeRunId == null && extras.onRollbackCheckpoint != null
@@ -1619,13 +1631,20 @@ internal fun Conversation(
                     onDismiss = { headerIconEditorOpen = false },
                 )
             }
-            if (artifactsSheetOpen && draft == null && artifactCount > 0) {
+            val page = libraryPage
+            if (page != null && hasLibrary) {
+                val changes = com.tajchert.trefoil.ui.diff.LocalChangesEntry.current
                 ThreadArtifactsSheet(
                     groups = artifactGroups,
-                    onDismiss = { artifactsSheetOpen = false },
+                    page = page,
+                    onPageChange = { libraryPage = it },
+                    onDismiss = { libraryPage = null },
                     onSwitchToFiles = if (onOpenFiles != null) ({
-                        artifactsSheetOpen = false
+                        libraryPage = null
                         onOpenFiles()
+                    }) else null,
+                    changeHistory = if (hasChangeHistory) ({
+                        ThreadChangeHistory(state, changes, onOpenFileDiff, canLoadActivity, onLoadActivity) { libraryPage = null }
                     }) else null,
                 )
             }
@@ -1669,7 +1688,9 @@ internal fun Conversation(
                                 moreMenuItems = moreMenuItems,
                                 isDraft = draft != null,
                                 artifactCount = artifactCount,
-                                onOpenArtifacts = if (draft == null && artifactCount > 0) ({ artifactsSheetOpen = true }) else null,
+                                onOpenArtifacts = if (hasLibrary) ({
+                                    libraryPage = if (artifactCount > 0) ThreadLibraryPage.Deliverables else ThreadLibraryPage.Changes
+                                }) else null,
                                 onOpenFiles = if (draft == null) onOpenFiles else null,
                                 onToggleFind = if (draft == null && state.messages.isNotEmpty()) findUi::toggle else null,
                                 findOpen = findUi.open,
@@ -1771,10 +1792,14 @@ internal fun Conversation(
                     }
                     val imeOpening = if (isWatchMode) null else com.tajchert.trefoil.ui.platform.rememberImeOpening()
                     val keyboardViewport = remember(list, followingState, imeOpening) {
-                        if (imeOpening == null) Modifier else Modifier.followOpeningKeyboard(imeOpening) {
-                            followingState.value && !list.isScrollInProgress &&
-                                Snapshot.withoutReadObservation { list.canScrollBackward && !list.canScrollForward }
-                        }
+                        if (imeOpening == null) Modifier else Modifier.followOpeningKeyboard(
+                            opening = imeOpening,
+                            pinned = {
+                                followingState.value && !list.isScrollInProgress &&
+                                    Snapshot.withoutReadObservation { list.canScrollBackward && !list.canScrollForward }
+                            },
+                            onSettleShrink = { shrinkPx -> alignLazyListToShrinkBottom(list, shrinkPx) },
+                        )
                     }
                     val showTimelineBottomFade by remember(list, isWatchMode) {
                         derivedStateOf { !isWatchMode && list.canScrollForward }
@@ -2715,10 +2740,12 @@ private fun ConversationHeader(
         if (!showContextRing && contextSheetOpen) contextSheetOpen = false
     }
 
-    val artifactsLabel = tr("Deliverables ($artifactCount)", "本轮产物（$artifactCount）")
+    val changesOnly = artifactCount == 0 && onOpenArtifacts != null
+    val artifactsLabel = if (changesOnly) tr("File changes", "文件修改记录") else tr("Deliverables ($artifactCount)", "本轮产物（$artifactCount）")
+    val libraryIcon = if (changesOnly) TfIcons.Changes else TfIcons.Layers
     val filesLabel = tr("Files", "工作区文件")
     val findLabel = tr("Find in thread", "在对话中查找")
-    val hasArtifactsAction = !isDraft && artifactCount > 0 && onOpenArtifacts != null
+    val hasArtifactsAction = !isDraft && onOpenArtifacts != null
     val hasFilesAction = !isDraft && onOpenFiles != null
     val hasFindAction = !isDraft && onToggleFind != null
 
@@ -2729,11 +2756,11 @@ private fun ConversationHeader(
             add(
                 HeaderQuickAction(
                     id = "artifacts",
-                    icon = TfIcons.Layers,
+                    icon = libraryIcon,
                     label = artifactsLabel,
                     priority = 10,
                     displayOrder = 70,
-                    badgeCount = artifactCount,
+                    badgeCount = artifactCount.takeIf { it > 0 },
                     testTag = "conversation-artifacts-button",
                     onClick = { onOpenArtifacts?.invoke() },
                 ),
@@ -2778,7 +2805,7 @@ private fun ConversationHeader(
                 ),
             )
         }
-        addAll(headerQuickActions)
+        addAll(if (changesOnly) headerQuickActions.filterNot { it.id == "changes" } else headerQuickActions)
     }
 
     fun segmentShape(index: Int, total: Int): Shape = when {
@@ -2856,6 +2883,7 @@ private fun ConversationHeader(
         allCandidates.filter { it.priority <= 10 }.take(1)
     }
     val visibleActionIds = visibleQuickActions.mapTo(HashSet()) { it.id }
+    if (changesOnly) visibleActionIds.add("changes")
 
     HeaderLayout(
             Modifier
@@ -3274,7 +3302,7 @@ private fun ConversationHeader(
                                 if (showArtifactsInMenu) {
                                     DropdownMenuItem(
                                         text = { Text(artifactsLabel) },
-                                        leadingIcon = { Icon(TfIcons.Layers, null, Modifier.size(18.dp), tint = c.muted) },
+                                        leadingIcon = { Icon(libraryIcon, null, Modifier.size(18.dp), tint = c.muted) },
                                         onClick = {
                                             moreMenuOpen = false
                                             onOpenArtifacts?.invoke()
@@ -3419,11 +3447,11 @@ internal fun ConversationComposer(
     latestState: () -> ClientState = { state },
     /** Full thread list provider read lazily only while the `@` mention menu is open so streaming triggers 0 extra recompositions. */
     mentionThreadsProvider: () -> List<ThreadSummary> = { state.threads },
+    wide: Boolean = LocalConversationLayout.current.wide,
 ) {
     LocalRecompositionProbe.current?.invoke("ConversationComposer")
     val c = Tf.colors
     val compactHeight = LocalCompactHeight.current
-    val layout = LocalConversationLayout.current
     val noticeStyle = TrefoilType.meta.copy(fontSize = 12.sp, color = c.muted)
     val pickAttachments = rememberPlatformMultiFilePicker { paths -> onAddAttachmentUris(paths) }
     val envId = state.environment?.id
@@ -4290,10 +4318,10 @@ internal fun ConversationComposer(
                                 .fillMaxWidth()
                                 .onFocusChanged { toolbarHasFocus = it.hasFocus }
                                 .then(expandedToolbarPressGuard)
-                                .padding(start = 10.dp, end = 6.dp, top = if (layout.wide) 2.dp else 4.dp, bottom = if (layout.wide) 4.dp else 6.dp),
+                                .padding(start = 10.dp, end = 6.dp, top = if (wide) 2.dp else 4.dp, bottom = if (wide) 4.dp else 6.dp),
                         ) {
                             val toolbarWidth = maxWidth
-                            val wantsFollowUpInline = layout.wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments)
+                            val wantsFollowUpInline = wide && button.offersAlternate && (fullText.isNotBlank() || hasAttachments)
                             val showFollowUpInline = wantsFollowUpInline && toolbarWidth >= 360.dp
                             val compactFollowUp = showFollowUpInline && toolbarWidth < 450.dp
                             val showAuxStopExpanded = showsAuxiliaryStopButton(state, draft != null, button.action)
@@ -4312,7 +4340,7 @@ internal fun ConversationComposer(
                                 ComposerAttachButton(
                                     onAddUris = onAddAttachmentUris,
                                     enabled = state.canWrite && !state.busy && !waiting,
-                                    modifier = Modifier.size(if (layout.wide) 40.dp else 36.dp),
+                                    modifier = Modifier.size(if (wide) 40.dp else 36.dp),
                                     onPickFiles = pickAttachments,
                                     onMenuOpenChange = { attachMenuOpen = it },
                                 )
@@ -4348,7 +4376,7 @@ internal fun ConversationComposer(
                                 ) {
                                     AuxiliaryStopButton(
                                         enabled = state.canWrite && !stopPending,
-                                        buttonSize = if (layout.wide) 48.dp else 44.dp,
+                                        buttonSize = if (wide) 48.dp else 44.dp,
                                         stop = stop,
                                     )
                                 }
@@ -6506,6 +6534,7 @@ private fun ConversationBottomDock(
                             ConversationComposer(
                                 composerState, draft, currentText, onComposerText, waiting, stopPending, onSetRuntimeMode, onSetModel, onSetModelOption, onSetModelFavorite,
                                 stop = onComposerStop, onSend = onComposerSend, canWriteNow = rawState.canWrite,
+                                wide = LocalConversationLayout.current.wide,
                                 queueBusy = stopKey(state.environment?.id, state.selectedThreadId) in queueOperationKeys,
                                 onCancelQueued = onCancelQueued, onSteerQueued = onSteerQueued, onReorderQueued = onReorderQueued, onResumeQueue = onResumeQueue,
                                 promptSuggestions = promptSuggestions, sideInFlight = sideChat.inFlight, sideNotice = sideNotice,

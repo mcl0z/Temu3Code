@@ -7,7 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.TextRange
@@ -75,7 +75,7 @@ internal fun conversationLayoutFor(
 }
 
 /** Set by [Conversation] from its own container; standalone pieces (previews, tests) read the phone layout. */
-internal val LocalConversationLayout = staticCompositionLocalOf { ConversationLayout.Phone }
+internal val LocalConversationLayout = compositionLocalOf { ConversationLayout.Phone }
 
 /** Caps the block at the prose width, start-aligned. A no-op for the phone layout, so phone UI trees stay unchanged. */
 internal fun Modifier.proseWidth(layout: ConversationLayout): Modifier = if (layout.wide) widthIn(max = layout.proseMax.dp) else this

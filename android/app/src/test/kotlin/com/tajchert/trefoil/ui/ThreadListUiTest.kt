@@ -128,9 +128,9 @@ class ThreadListUiTest {
             ThreadSummary("bad", "trefoil", "Broken thread", "failed"))
         compose.setContent { TrefoilTheme { ThreadList(fixture.copy(threads = threads), {}, {}) } }
         compose.onNodeWithText("Needs approval").assertExists()
-        compose.onNodeWithText(" · Run ./gradlew test?").assertExists()
+        compose.onNodeWithText("· Run ./gradlew test?").assertExists()
         compose.onNodeWithText("Needs input").assertExists()
-        compose.onNodeWithText("All green.").assertExists()
+        compose.onNodeWithText("All green.", substring = true).assertExists()
         compose.onNodeWithText("Failed").assertExists()
     }
     @Test fun snackbarAnnouncesOnlyThreadsThatEnterNeedsYouAndOpensThem() {
@@ -216,6 +216,8 @@ class ThreadListUiTest {
         compose.onNodeWithText("Hidden fixture child").assertDoesNotExist()
         compose.onNodeWithContentDescription("Search").performClick()
         compose.onNodeWithText("Search threads").performTextInput("Hidden fixture child")
+        // Wait for the debounced query to be applied.
+        compose.mainClock.advanceTimeBy(150)
         compose.onNodeWithText("No matching threads").assertExists()
     }
     @Test fun aMachineWithoutAShellSnapshotShowsPlaceholdersInsteadOfTheEmptyState() {

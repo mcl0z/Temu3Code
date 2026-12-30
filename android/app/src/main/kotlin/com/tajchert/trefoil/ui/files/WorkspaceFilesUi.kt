@@ -154,6 +154,7 @@ internal fun WorkspaceFilesHost(
     onClose: () -> Unit,
     artifactCount: Int = 0,
     onSwitchToArtifacts: (() -> Unit)? = null,
+    onSwitchToChanges: (() -> Unit)? = null,
 ) {
     DisposableEffect(controller) {
         controller.start()
@@ -186,6 +187,7 @@ internal fun WorkspaceFilesHost(
                         onOpenFile = controller::openFile,
                         artifactCount = artifactCount,
                         onSwitchToArtifacts = onSwitchToArtifacts,
+                        onSwitchToChanges = onSwitchToChanges,
                     )
                 } else {
                     FilePreviewScreen(
@@ -217,6 +219,7 @@ internal fun ColumnScope.FilesTreeScreen(
     onOpenFile: (String) -> Unit,
     artifactCount: Int = 0,
     onSwitchToArtifacts: (() -> Unit)? = null,
+    onSwitchToChanges: (() -> Unit)? = null,
 ) {
     val c = Tf.colors
     val barBg = if (c.hasBackdrop) c.s1.copy(alpha = 0.88f) else c.s1
@@ -238,11 +241,12 @@ internal fun ColumnScope.FilesTreeScreen(
         TfIconButton(TfIcons.Refresh, tr("Refresh files", "刷新文件"), onRefresh, enabled = connected, tint = if (connected) c.text else c.muted)
     }
     HorizontalDivider(color = c.line.copy(alpha = 0.65f))
-    if (artifactCount > 0 && onSwitchToArtifacts != null) {
+    if ((artifactCount > 0 && onSwitchToArtifacts != null) || onSwitchToChanges != null) {
         ArtifactsFilesSegmentedBar(
             filesSelected = true,
             artifactCount = artifactCount,
             onSelectArtifacts = onSwitchToArtifacts,
+            onSelectChanges = onSwitchToChanges,
             onSelectFiles = {},
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 2.dp),
         )

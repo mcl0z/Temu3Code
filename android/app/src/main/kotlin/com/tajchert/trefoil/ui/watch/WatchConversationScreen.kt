@@ -64,6 +64,7 @@ import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.platform.PlatformBackHandler
 import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
+import com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -216,8 +217,11 @@ internal fun ConversationChromeScaffold(
         if (trailingSidebar != null) {
             lastSidebar.content = trailingSidebar
         }
-        Row(Modifier.fillMaxSize()) {
-            Column(Modifier.weight(1f).fillMaxHeight()) {
+        // The reading column already uses the destination width for its typography and padding.
+        // Animate the sidebar over the trailing edge without reflowing the transcript on every frame.
+        val reservedWidth = if (trailingSidebar == null) 0.dp else ThreadContextSidebarWidth
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().padding(end = reservedWidth)) {
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     timeline(Modifier.fillMaxSize())
                     Box(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
@@ -228,20 +232,21 @@ internal fun ConversationChromeScaffold(
             }
             if (animationsOff) {
                 if (trailingSidebar != null) {
-                    Box(Modifier.width(com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth).fillMaxHeight()) {
+                    Box(Modifier.align(Alignment.CenterEnd).width(ThreadContextSidebarWidth).fillMaxHeight()) {
                         trailingSidebar()
                     }
                 }
             } else {
                 AnimatedVisibility(
                     visible = trailingSidebar != null,
+                    modifier = Modifier.align(Alignment.CenterEnd),
                     enter = sidePanelExpandEnter(animationsOff),
                     exit = sidePanelShrinkExit(animationsOff),
                     label = "conversationTrailingSidebar",
                 ) {
                     val content = trailingSidebar ?: lastSidebar.content
                     if (content != null) {
-                        Box(Modifier.width(com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth).fillMaxHeight()) {
+                        Box(Modifier.width(ThreadContextSidebarWidth).fillMaxHeight()) {
                             content()
                         }
                     }

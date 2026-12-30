@@ -100,8 +100,8 @@ class ChangesUi(
 /** Lets a conversation row open the Changes screen: provided only while the selected thread has checkpoints. */
 @Immutable
 class ChangesEntry(
-    /** Opens Changes at the turn of the run [runId], or at the newest turn when the run has no checkpoint (or is null). */
-    val open: (runId: String?) -> Unit,
+    val turnsByRun: Map<String, Int>,
+    val openTurn: (Int) -> Unit,
 )
 
 val LocalChangesEntry = compositionLocalOf<ChangesEntry?> { null }
@@ -122,8 +122,9 @@ internal fun ChangesScreen(
     DisposableEffect(loader) { onDispose { loader.cancelAll() } }
     val turns = remember(state.checkpoints) { state.checkpoints.newestFirst() }
     val current = resolveChangesTurn(turns, selectedTurn)
+    val checkpoint = turns.firstOrNull { it.turnCount == current }
     val live = state.connection == ConnectionStatus.Connected
-    LaunchedEffect(loader, current, live) { if (current != null && live) loader.ensure(current) }
+    LaunchedEffect(loader, checkpoint, live) { if (checkpoint != null && live) loader.ensure(checkpoint.turnCount, checkpoint) }
     var wrap by rememberSaveable { mutableStateOf(false) }
     ChangesContent(
         turns = turns, selectedTurn = current, onSelectTurn = onSelectTurn,
@@ -302,7 +303,7 @@ private fun TurnRow(turn: ThreadCheckpoint, selected: Boolean, onClick: () -> Un
 @Composable
 private fun TurnStats(turn: ThreadCheckpoint) {
     val c = Tf.colors
-    if (turn.status != CheckpointStatus.Ready) {
+    if (!turn.hasReadyDiff) {
         Text(checkpointStatusLabelTr(turn.status), style = TrefoilType.meta, color = c.amber, maxLines = 1)
     } else {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -326,7 +327,7 @@ private fun checkpointStatusLabelTr(status: CheckpointStatus): String = when (st
 
 @Composable
 private fun turnDescriptionTr(turn: ThreadCheckpoint): String {
-    val statusSuffix = if (turn.status != CheckpointStatus.Ready) {
+    val statusSuffix = if (!turn.hasReadyDiff) {
         tr(", ${turn.status.name.lowercase()}", "，${checkpointStatusLabelTr(turn.status)}")
     } else ""
     return tr(

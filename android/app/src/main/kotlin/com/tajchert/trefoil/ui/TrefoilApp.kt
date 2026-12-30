@@ -134,6 +134,7 @@ import com.tajchert.trefoil.ui.pr.PullRequestSheet
 import com.tajchert.trefoil.ui.pr.PullRequestUi
 import com.tajchert.trefoil.ui.shell.HeaderChipsBelow
 import com.tajchert.trefoil.ui.diff.LocalChangesEntry
+import com.tajchert.trefoil.ui.diff.changedTurnsByRun
 import com.tajchert.trefoil.ui.shell.effectiveSidePanelMode
 import com.tajchert.trefoil.ui.shell.sidePanelTabs
 import com.tajchert.trefoil.ui.shell.BrandPanel
@@ -411,7 +412,7 @@ private class ShellMutableVars(
     val showAgents: MutableState<Boolean>,
     val showIssueLinks: MutableState<Boolean>,
     val showFiles: MutableState<Boolean>,
-    val openArtifactsSignal: MutableIntState,
+    val threadLibrary: MutableState<ThreadLibraryPage?>,
     val showPullRequestList: MutableState<Boolean>,
     val contextSidebarOpen: MutableState<Boolean>,
     val contextSidebarPopoverOpen: MutableState<Boolean>,
@@ -928,8 +929,9 @@ fun TrefoilApp(
         var showIssueLinks by showIssueLinksState
         val showFilesState = rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
         var showFiles by showFilesState
-        val openArtifactsSignalState = rememberSaveable(state.selectedThreadId) { mutableIntStateOf(0) }
-        var openArtifactsSignal by openArtifactsSignalState
+        val threadLibrary = rememberSaveable(state.environment?.id, state.selectedThreadId) {
+            mutableStateOf<ThreadLibraryPage?>(null)
+        }
         val menuDialogs = remember(state.environment?.id, state.selectedThreadId) { ThreadMenuDialogState() }
         // Keyed by machine: a switch closes the list instead of reopening it against the new machine.
         val showPullRequestListState = rememberSaveable(state.environment?.id) { mutableStateOf(false) }
@@ -1495,7 +1497,7 @@ fun TrefoilApp(
             showAgents = showAgentsState,
             showIssueLinks = showIssueLinksState,
             showFiles = showFilesState,
-            openArtifactsSignal = openArtifactsSignalState,
+            threadLibrary = threadLibrary,
             showPullRequestList = showPullRequestListState,
             contextSidebarOpen = contextSidebarOpenState,
             contextSidebarPopoverOpen = contextSidebarPopoverOpenState,
@@ -1753,7 +1755,6 @@ private fun BoxScope.TrefoilWindowShell(
     var showAgents by vars.showAgents
     var showIssueLinks by vars.showIssueLinks
     var showFiles by vars.showFiles
-    var openArtifactsSignal by vars.openArtifactsSignal
     var showPullRequestList by vars.showPullRequestList
     var contextSidebarOpen by vars.contextSidebarOpen
     var contextSidebarPopoverOpen by vars.contextSidebarPopoverOpen
@@ -2046,8 +2047,8 @@ private fun BoxScope.TrefoilWindowShell(
     val openServers: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Preview) }) else ({ navigate(ShellDestination.Servers) })
     val openScreens: () -> Unit = if (canDock) ({ openPanelTab(SidePanelTab.Screens) }) else ({ navigate(ShellDestination.Screens) })
     // Changes: docked beside the conversation where a panel fits, otherwise a full-screen route. A run opens its own turn when it has a checkpoint.
-    val openChanges: (String?) -> Unit = { runId ->
-        changesTurn = runId?.let { id -> latestState.runs.firstOrNull { it.id == id }?.ordinal }
+    val openChanges: (Int?) -> Unit = { turn ->
+        changesTurn = turn
         changesFocus = null
         if (canDock) openPanelTab(SidePanelTab.Changes) else openPanel(SidePanelTab.Changes)
     }
@@ -2084,7 +2085,10 @@ private fun BoxScope.TrefoilWindowShell(
             hasPullRequests && !compactPhoneHeader && panesState.value.conversation >= HeaderChipsBelow
         }
     }
-    val changesEntry = remember(hasCheckpoints) { if (hasCheckpoints) ChangesEntry { runId -> latestOpenChanges(runId) } else null }
+    val changedRuns = remember(state.checkpoints, state.runs) { changedTurnsByRun(state.checkpoints, state.runs) }
+    val changesEntry = remember(hasCheckpoints, changedRuns) {
+        if (hasCheckpoints) ChangesEntry(changedRuns) { turn -> latestOpenChanges(turn) } else null
+    }
     val changesSurface: @Composable (Modifier, (() -> Unit)?) -> Unit = { modifier, onClose ->
         ChangesScreen(state, changes, changesTurn, { changesTurn = it; changesFocus = null }, onClose, modifier, focus = changesFocus)
     }
@@ -2332,7 +2336,7 @@ private fun BoxScope.TrefoilWindowShell(
     } else {
         listBanner.also { frozenListBannerRef[0] = it }
     }
-    val listSelectedId = if (twoPane) openingConversationId else null
+    val listSelectedId = rememberUpdatedState(if (twoPane) openingConversationId else null)
     val list: @Composable (Modifier) -> Unit = { modifier ->
         val listModifier = modifier.statusBarsPadding().then(if (twoPane) Modifier.paneGroup(tr("Thread list", "对话列表"), PaneOrder.List).then(trackFocus(PaneFocus.List)) else Modifier)
         val listBody: @Composable (Modifier) -> Unit = { bodyMod ->
@@ -2345,7 +2349,7 @@ private fun BoxScope.TrefoilWindowShell(
                             select = stableListSelect,
                             create = onNavNewThread,
                             onAction = conversationBundle.onThreadAction,
-                            selectedId = listSelectedId,
+                            selection = listSelectedId,
                             shell = shell,
                             isRefreshing = isRefreshing,
                             onRefresh = onRefresh,
@@ -2460,7 +2464,7 @@ private fun BoxScope.TrefoilWindowShell(
             onClearFileInsert = { fileInsert = null },
             seedPrompt = seedPrompt,
             onConsumeSeedPrompt = { seedPrompt = null },
-            openArtifactsSignal = openArtifactsSignal,
+            threadLibrary = vars.threadLibrary,
             onReconnect = onReconnect,
             signInRejection = signInRejection,
             pairAgain = pairAgain,
@@ -2733,7 +2737,7 @@ private fun BoxScope.TrefoilWindowShell(
         onShowFilesChange = { showFiles = it },
         pendingLinkedFile = pendingLinkedFile,
         onClearPendingLinkedFile = { pendingLinkedFile = null },
-        onOpenArtifacts = { openArtifactsSignal++ },
+        onOpenLibrary = { vars.threadLibrary.value = it },
         onInsertFileMention = { fileInsert = it },
         menuDialogs = conversationBundle.menuDialogs,
         onThreadAction = conversationBundle.onThreadAction,
@@ -3131,7 +3135,7 @@ private fun rememberThreadContextSidebarActions(
     targetState: ClientState,
     targetThread: ThreadSummary?,
     hasCheckpoints: Boolean,
-    openChanges: (String?) -> Unit,
+    openChanges: (Int?) -> Unit,
     openCurrentFiles: (() -> Unit)?,
     hasPullRequests: Boolean,
     openPullRequest: () -> Unit,
@@ -3463,7 +3467,7 @@ private fun ConversationMoreMenuItems(
     openServers: () -> Unit,
     openPullRequest: () -> Unit,
     onShowIssueLinks: () -> Unit,
-    openChanges: (String?) -> Unit,
+    openChanges: (Int?) -> Unit,
     goFullScreen: () -> Unit,
     toggleOpen: () -> Unit,
     uiScope: kotlinx.coroutines.CoroutineScope,
@@ -3818,7 +3822,7 @@ private fun TrefoilDetailPane(
     phoneContextDrawerEnabled: Boolean,
     phoneContextDrawerState: com.tajchert.trefoil.ui.shell.ThreadContextDrawerState,
     hasCheckpoints: Boolean,
-    openChanges: (String?) -> Unit,
+    openChanges: (Int?) -> Unit,
     openFileDiff: (TurnFile) -> Unit,
     openWorkspaceFile: ((String) -> Unit)?,
     workspaceFilesAvailable: Boolean,
@@ -3847,7 +3851,7 @@ private fun TrefoilDetailPane(
     onClearFileInsert: () -> Unit,
     seedPrompt: String?,
     onConsumeSeedPrompt: () -> Unit,
-    openArtifactsSignal: Int,
+    threadLibrary: MutableState<ThreadLibraryPage?>,
     onReconnect: () -> Unit,
     signInRejection: String?,
     pairAgain: (() -> Unit)?,
@@ -4004,6 +4008,9 @@ private fun TrefoilDetailPane(
                         transitionSpec = { threadTransitionTransform(threadMotion, animationsOff) },
                     ) { target ->
                         val isCurrent = target == routeKey
+                        // AnimatedContent retains the outgoing slot for one frame even for ExitTransition.None.
+                        // Don't rebuild its timeline, composer and effects when there is no exit to draw.
+                        if (!isCurrent && threadMotion == TransitionMotion.None) return@AnimatedContent
                         val sliding = threadMotion == TransitionMotion.Push || threadMotion == TransitionMotion.Pop
                         val front = if (threadMotion == TransitionMotion.Push) destination else source
                         val threadSurface = if (sliding) {
@@ -4156,7 +4163,7 @@ private fun TrefoilDetailPane(
                                     onOpenThread = stableOpenSideThread,
                                     otherNeedsYou = otherNeedsYou,
                                     subtitle = targetSubtitle,
-                                    openArtifactsSignal = if (isCurrent) openArtifactsSignal else 0,
+                                    threadLibrary = if (isCurrent && pendingOpenId == null) threadLibrary else null,
                                     headerQuickActions = if (!isCurrent) emptyList() else currentHeaderQuickActions,
                                     moreMenuItems = if (!isCurrent) null else ({ visibleActionIds, close ->
                                         ConversationMoreMenuItems(
@@ -4559,7 +4566,7 @@ private fun TrefoilOverlaysAndSheets(
     onShowFilesChange: (Boolean) -> Unit,
     pendingLinkedFile: String?,
     onClearPendingLinkedFile: () -> Unit,
-    onOpenArtifacts: () -> Unit,
+    onOpenLibrary: (ThreadLibraryPage) -> Unit,
     onInsertFileMention: (com.tajchert.trefoil.ui.files.FileMentionInsert) -> Unit,
     menuDialogs: ThreadMenuDialogState,
     onThreadAction: (ThreadTarget, ThreadAction, String?) -> Unit,
@@ -4578,7 +4585,7 @@ private fun TrefoilOverlaysAndSheets(
     onDismissCommandPalette: () -> Unit,
     sideChat: SideChatUi,
     conversationTriggers: ConversationCommandTriggers,
-    openChanges: (String?) -> Unit,
+    openChanges: (Int?) -> Unit,
     openPullRequest: () -> Unit,
     navModel: ShellNavModel,
     entries: com.tajchert.trefoil.ui.shell.NavEntries,
@@ -4634,7 +4641,11 @@ private fun TrefoilOverlaysAndSheets(
             artifactCount = filesArtifactCount,
             onSwitchToArtifacts = if (filesArtifactCount > 0) ({
                 onShowFilesChange(false)
-                onOpenArtifacts()
+                onOpenLibrary(ThreadLibraryPage.Deliverables)
+            }) else null,
+            onSwitchToChanges = if (rememberHasFileEdits(state)) ({
+                onShowFilesChange(false)
+                onOpenLibrary(ThreadLibraryPage.Changes)
             }) else null,
             onAddToDraft = { mention ->
                 onInsertFileMention(com.tajchert.trefoil.ui.files.FileMentionInsert(filesEnvironment, filesThread.id, mention))

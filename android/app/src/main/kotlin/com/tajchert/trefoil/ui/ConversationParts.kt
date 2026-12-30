@@ -1764,7 +1764,9 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
     val activeThreadId = LocalActiveThreadId.current ?: activity.sourceThreadId
     val canStreamCommand = running && activity.kind == "command_execution" &&
         LocalConversationExtras.current.observeCommandOutput != null && activeThreadId != null
-    val hasDetail = !notice && (streams || canStreamCommand || activity.hasExpandableDetail())
+    val changes = if (activity.hasFileChange) LocalChangesEntry.current else null
+    val changeTurn = activity.runId?.let { changes?.turnsByRun?.get(it) }
+    val hasDetail = !notice && (changeTurn != null || streams || canStreamCommand || activity.hasExpandableDetail())
     var expanded by rememberSaveable(activity.id) { mutableStateOf(initiallyExpanded) }
     val presentation = remember(activity, running, single, isChineseLocale()) {
         resolveWorkEntryPresentation(activity, running, single)
@@ -1773,7 +1775,7 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
     val failed = presentation.failed
     val icon = presentation.icon
     val stats = remember(activity, failed, icon) {
-        if (icon == WorkIcon.Edit || activity.kind == "file_change") fileChangeStats(activity) else null
+        if (icon == WorkIcon.Edit || activity.hasFileChange) fileChangeStats(activity) else null
     }
     // T3 `mcpSignIn` notice: with `providers:manage`, the row opens the sign-in until it is signed in, then reads "Signed in".
     val mcp = LocalMcpSignIn.current
@@ -1814,12 +1816,11 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
         }
         DisclosureAnimatedContent(visible = expanded && hasDetail) {
             // With checkpoints the turn's diff has its own screen: the row keeps its +/- and opens Changes instead of dumping the raw diff.
-            val changes = LocalChangesEntry.current
             val watchMode = com.tajchert.trefoil.ui.watch.LocalWatchEnv.current.isWatchHardware
             if (watchMode) {
-                if (changes != null && activity.kind == "file_change") {
+                if (changes != null && changeTurn != null) {
                     Column(Modifier.padding(start = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OpenInChangesButton({ changes.open(activity.runId) })
+                        OpenInChangesButton({ changes.openTurn(changeTurn) })
                         activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
@@ -1847,9 +1848,9 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
                     bottomPadding = 6.dp,
                     endOffsetFromBottom = 14.dp,
                 ) {
-                    if (changes != null && activity.kind == "file_change") {
+                    if (changes != null && changeTurn != null) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OpenInChangesButton({ changes.open(activity.runId) })
+                            OpenInChangesButton({ changes.openTurn(changeTurn) })
                             activity.failure?.takeIf { it.isNotBlank() }?.let { err ->
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
@@ -1884,6 +1885,10 @@ internal fun entryDescription(label: String, failed: Boolean, stale: Boolean, st
     )
     return if (parts.isEmpty()) null else (listOf(label) + parts).joinToString(l10n(", ", "，"))
 }
+
+/** Some providers return a patch or a before/after pair on a generic tool call. */
+internal val ToolActivity.hasFileChange: Boolean get() =
+    kind == "file_change" || !diffStr.isNullOrBlank() || (oldStr != null && newStr != null && oldStr != newStr)
 
 /** Detail worth expanding an entry for. Images are not part of it: they render once under the group. */
 internal fun ToolActivity.hasExpandableDetail(): Boolean {

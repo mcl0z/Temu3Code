@@ -23,7 +23,7 @@ import com.tajchert.trefoil.ui.settings.runtimeLimitLabel
 import kotlinx.coroutines.CancellationException
 
 internal typealias PickerLimits = Map<RuntimeMode, RuntimeModeLimitReason>
-internal val LocalPickerRuntimeLimits = staticCompositionLocalOf<suspend (ProjectRuntimeTarget) -> PickerLimits> { { emptyMap() } }
+internal val LocalPickerRuntimeLimits = compositionLocalOf<suspend (ProjectRuntimeTarget) -> PickerLimits> { { emptyMap() } }
 internal val LocalModeRestrictions = compositionLocalOf<PickerLimits> { emptyMap() }
 
 // Only mounted while a picker is open. A provider or folder change discards the previous result.

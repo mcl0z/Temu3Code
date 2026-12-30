@@ -2,6 +2,7 @@ package com.tajchert.trefoil.ui.diff
 
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableStateMapOf
+import com.tajchert.trefoil.core.model.ConversationRun
 import com.tajchert.trefoil.core.model.DiffDocument
 import com.tajchert.trefoil.core.model.DiffFile
 import com.tajchert.trefoil.core.model.DiffRow
@@ -20,9 +21,23 @@ import kotlinx.coroutines.launch
 /** The turns of [this], newest first; the Changes screen lists them in that order. */
 internal fun List<ThreadCheckpoint>.newestFirst(): List<ThreadCheckpoint> = sortedByDescending { it.turnCount }
 
-/** The turn the screen shows: [requested] while it still exists, otherwise the newest one; null without checkpoints. */
+/** A later conversation-only reply must not hide the last edit. Explicit selections still win. */
 internal fun resolveChangesTurn(turns: List<ThreadCheckpoint>, requested: Int?): Int? =
-    requested?.takeIf { wanted -> turns.any { it.turnCount == wanted } } ?: turns.maxOfOrNull { it.turnCount }
+    requested?.takeIf { wanted -> turns.any { it.turnCount == wanted } }
+        ?: turns.asSequence().filter { it.fileCount > 0 }.maxOfOrNull { it.turnCount }
+        ?: turns.maxOfOrNull { it.turnCount }
+
+/** A work row may link only to its own usable diff. Keep inline patches for all other runs. */
+internal fun changedTurnsByRun(turns: List<ThreadCheckpoint>, runs: List<ConversationRun>): Map<String, Int> {
+    val ready = turns.filter { it.hasReadyDiff && it.fileCount > 0 }.mapTo(HashSet()) { it.turnCount }
+    if (ready.isEmpty()) return emptyMap()
+    return buildMap {
+        for (run in runs) {
+            val turn = run.ordinal ?: continue
+            if (turn in ready) put(run.id, turn)
+        }
+    }
+}
 
 internal fun filesLabel(count: Int): String = if (count == 1) l10n("1 file", "1 个文件") else l10n("$count files", "$count 个文件")
 
@@ -90,15 +105,17 @@ internal class TurnDiffLoader(
 ) {
     private val _states = mutableStateMapOf<Int, TurnDiffState>()
     private val jobs = HashMap<Int, Job>()
+    private val snapshots = HashMap<Int, ThreadCheckpoint>()
     private val recency = ArrayDeque<Int>()
 
     /** What is known about [turnCount]: null when nothing was asked for yet. */
     fun stateOf(turnCount: Int): TurnDiffState? = _states[turnCount]
 
-    /** Starts loading [turnCount] unless it is loaded or loading. A failed turn is retried by [reload], not here. */
-    fun ensure(turnCount: Int) {
+    /** Re-read a turn if a later repository snapshot changes it. Repeated identical reads are coalesced. */
+    fun ensure(turnCount: Int, checkpoint: ThreadCheckpoint? = null) {
         touch(turnCount)
-        if (_states[turnCount] == null) start(turnCount)
+        val changed = checkpoint != null && snapshots.put(turnCount, checkpoint) != checkpoint
+        if (changed || _states[turnCount] == null) start(turnCount)
     }
 
     /** Reads [turnCount] again, dropping what was loaded; a request already running is replaced. */
@@ -141,7 +158,12 @@ internal class TurnDiffLoader(
         val iterator = recency.iterator()
         while (loaded > maxLoaded && iterator.hasNext()) {
             val turn = iterator.next()
-            if (_states[turn] is TurnDiffState.Loaded) { _states.remove(turn); iterator.remove(); loaded-- }
+            if (_states[turn] is TurnDiffState.Loaded) {
+                _states.remove(turn)
+                snapshots.remove(turn)
+                iterator.remove()
+                loaded--
+            }
         }
     }
 }

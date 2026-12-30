@@ -966,7 +966,7 @@ internal fun ThreadList(
         select = select,
         create = create,
         onAction = onAction,
-        selectedId = selectedId,
+        selection = rememberUpdatedState(selectedId),
         shell = shell,
         banner = banner,
         isRefreshing = isRefreshing,
@@ -1372,6 +1372,12 @@ private data class PendingExitReadAction(
 
 internal val LocalThreadListDerivedCache = staticCompositionLocalOf<ThreadListDerivedCache?> { null }
 
+// Keep selection out of the LazyColumn content lambda. Only the old and new rows
+// need to recompose when the detail pane changes to another conversation.
+@Composable
+private fun State<String?>.isSelectedThread(threadId: String): Boolean =
+    remember(this, threadId) { derivedStateOf { value == threadId } }.value
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ThreadList(
@@ -1380,7 +1386,7 @@ internal fun ThreadList(
     select: (String) -> Unit,
     create: () -> Unit,
     onAction: (ThreadTarget, ThreadAction, String?) -> Unit = { _, _, _ -> },
-    selectedId: String? = null,
+    selection: State<String?>,
     shell: ShellActions? = null,
     banner: @Composable () -> Unit = {},
     isRefreshing: Boolean = false,
@@ -1742,7 +1748,7 @@ internal fun ThreadList(
         val reconciled = bulkSelection.reconcile(selectableIdSet, canBulkSelect)
         if (reconciled != bulkSelection) bulkSelection = reconciled
     }
-    val listInteractable = isTabletChrome || selectedId == null
+    val listInteractable = isTabletChrome || selection.value == null
     PlatformBackHandler(enabled = listInteractable && bulkSelection.active) { bulkSelection = bulkSelection.exit() }
     PlatformBackHandler(
         enabled = listInteractable && !bulkSelection.active && !desktopSidebar && (searching || query.isNotEmpty()),
@@ -2608,8 +2614,8 @@ internal fun ThreadList(
                 }
             }
         }
-        val loading = if (multiModel != null) false else threadListLoading(slice)
-        val syncing = if (multiModel != null) multiModel.anyRefreshing else singleSyncing
+        // A loaded, empty snapshot is already usable while the live subscription catches up.
+        val loading = singleSyncing && slice.threads.isEmpty() && !threadListShowsEmpty(slice)
         val pullState = rememberPullToRefreshState()
         PullToRefreshBox(
             isRefreshing = isRefreshing,
@@ -2729,7 +2735,7 @@ internal fun ThreadList(
                                         thread = entry.thread,
                                         project = entry.project,
                                         minuteClock = sharedMinuteClock,
-                                        selected = isCurrent && entry.thread.id == selectedId,
+                                        selected = isCurrent && selection.isSelectedThread(entry.thread.id),
                                         onAction = onRowAction,
                                         readMenuState = readMenuState,
                                         replyDraft = if (isCurrent) replyDraftsByThreadId[entry.thread.id] else null,
@@ -2817,7 +2823,7 @@ internal fun ThreadList(
                                     thread = entry.thread,
                                     project = entry.project,
                                     minuteClock = sharedMinuteClock,
-                                    selected = isCurrent && entry.thread.id == selectedId,
+                                    selected = isCurrent && selection.isSelectedThread(entry.thread.id),
                                     onAction = onRowAction,
                                     readMenuState = readMenuState,
                                     replyDraft = if (isCurrent) replyDraftsByThreadId[entry.thread.id] else null,
@@ -2896,7 +2902,7 @@ internal fun ThreadList(
                                         thread = entry.thread,
                                         project = entry.project,
                                         minuteClock = sharedMinuteClock,
-                                        selected = isCurrent && entry.thread.id == selectedId,
+                                        selected = isCurrent && selection.isSelectedThread(entry.thread.id),
                                         onAction = onRowAction,
                                         readMenuState = readMenuState,
                                         replyDraft = null,
@@ -2929,7 +2935,7 @@ internal fun ThreadList(
                     }
                 } else {
                 if (sections.isEmpty() && draftRows.isEmpty()) {
-                    if (loading || (syncing && slice.threads.isEmpty())) {
+                    if (loading) {
                         item(key = "loading", contentType = "loading") { ThreadListLoading() }
                     } else if (slice.environment != null && slice.connection != ConnectionStatus.Connected && slice.threads.isEmpty()) {
                         item(key = "offline-empty", contentType = "offline-empty") {
@@ -3037,7 +3043,7 @@ internal fun ThreadList(
                                     thread = thread,
                                     project = proj,
                                     minuteClock = sharedMinuteClock,
-                                    selected = thread.id == selectedId,
+                                    selected = selection.isSelectedThread(thread.id),
                                     onAction = onRowAction,
                                     readMenuState = readMenuState,
                                     replyDraft = replyDraftsByThreadId[thread.id],
@@ -3172,7 +3178,7 @@ internal fun ThreadList(
                                 thread = thread,
                                 project = projects[thread.projectId],
                                 minuteClock = sharedMinuteClock,
-                                selected = thread.id == selectedId,
+                                selected = selection.isSelectedThread(thread.id),
                                 onAction = onRowAction,
                                 readMenuState = readMenuState,
                                 replyDraft = replyDraftsByThreadId[thread.id],
@@ -3261,7 +3267,7 @@ internal fun ThreadList(
                                     thread = thread,
                                     project = archivedProjectsMap[thread.projectId],
                                     minuteClock = sharedMinuteClock,
-                                    selected = thread.id == selectedId,
+                                    selected = selection.isSelectedThread(thread.id),
                                     onAction = onRowAction,
                                     readMenuState = readMenuState,
                                     replyDraft = null,

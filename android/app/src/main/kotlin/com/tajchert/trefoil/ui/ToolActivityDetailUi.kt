@@ -473,7 +473,7 @@ internal fun ToolActivityDetailCard(
                             ultraNarrow = ultraNarrow,
                         )
                     }
-                    activity.kind == "file_change" || !activity.diffStr.isNullOrBlank() || (!activity.oldStr.isNullOrBlank() && !activity.newStr.isNullOrBlank()) -> {
+                    activity.hasFileChange -> {
                         FileDiffDetailSection(
                             activity = activity,
                             copyText = copyText,

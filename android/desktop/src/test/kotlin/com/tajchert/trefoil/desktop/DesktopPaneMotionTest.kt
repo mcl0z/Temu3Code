@@ -30,6 +30,8 @@ import com.tajchert.trefoil.ui.recedingPage
 import com.tajchert.trefoil.ui.shell.DesktopWindowChrome
 import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import com.tajchert.trefoil.ui.shell.ShellPanes
+import com.tajchert.trefoil.ui.shell.ThreadContextSidebarWidth
+import com.tajchert.trefoil.ui.watch.ConversationChromeScaffold
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -217,6 +219,51 @@ class DesktopPaneMotionTest {
             assertTrue("Expected panel to slide out toward trailing edge, got ${panelLeftPositions.first()} -> ${panelLeftPositions.last()}", panelLeftPositions.first() < panelLeftPositions.last())
             assertEquals(closedDetailWidth, detailWidths.last())
             assertTrue("Expected detail measured <= 3 times during panel close, got $detailMeasureCount (frames=${closeDistinct.size})", detailMeasureCount <= 3)
+        } finally {
+            scene.close()
+        }
+    }
+
+    @Test
+    fun contextSidebarMovesWithoutReflowingTheTimelineAtIntermediateWidths() {
+        val open = mutableStateOf(false)
+        val widths = mutableListOf<Int>()
+        val positions = mutableListOf<Float>()
+        val scene = ImageComposeScene(width = 1200, height = 800, density = Density(1f)) {
+            TrefoilTheme {
+                ConversationChromeScaffold(
+                    watchChrome = null, title = "Fixture", working = false, startingLabel = null,
+                    forceShowBottomDock = false, phoneHeader = {}, bottomDock = { _, _ -> },
+                    timeline = { modifier ->
+                        Box(modifier.onGloballyPositioned { widths += it.size.width })
+                    },
+                    trailingSidebar = if (open.value) ({
+                        Box(Modifier.fillMaxSize().onGloballyPositioned { positions += it.positionInRoot().x })
+                    }) else null,
+                )
+            }
+        }
+        var time = 0L
+        fun frames(count: Int) = repeat(count) {
+            Snapshot.sendApplyNotifications()
+            time += frameStepNs
+            scene.render(time).close()
+        }
+        try {
+            frames(2)
+            open.value = true
+            frames(55)
+            val narrowed = 1200 - ThreadContextSidebarWidth.value.toInt()
+            assertEquals(narrowed, widths.last())
+            assertTrue("Sidebar should slide in", positions.distinct().size > 2)
+            open.value = false
+            frames(4)
+            open.value = true
+            frames(4)
+            open.value = false
+            frames(55)
+            assertEquals(1200, widths.last())
+            assertEquals(setOf(1200, narrowed), widths.toSet())
         } finally {
             scene.close()
         }

@@ -89,6 +89,9 @@ class ArtifactLibraryTest {
         assertEquals(setOf(ref("trefoil-0.28.0-custom36-release.apk").identity), superseded)
         assertEquals(versionlessName("App-1.2.apk"), versionlessName("app-1.30.apk"))
         assertNotEquals(versionlessName("part-1.zip"), versionlessName("part-2.zip"))
+        assertEquals(versionlessName("app-36-release.apk"), versionlessName("app-37-release.apk"))
+        assertNotEquals(versionlessName("app-36-debug.apk"), versionlessName("app-37-release.apk"))
+        assertNotEquals(versionlessName("part-1-release.zip"), versionlessName("part-2-release.zip"))
         assertNotEquals(versionlessName("app-1.2-custom3-release.apk"), versionlessName("app-1.2-custom3-debug.apk"))
     }
 

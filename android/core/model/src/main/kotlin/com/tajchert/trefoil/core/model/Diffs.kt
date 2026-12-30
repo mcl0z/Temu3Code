@@ -16,7 +16,8 @@ data class CheckpointFileTotals(val count: Int, val additions: Int, val deletion
 
 /**
  * A completed turn's checkpoint. [turnCount] is T3 `appRunOrdinal` (1-based); checkpoints without it are not shown.
- * [files] holds at most 200 entries; [filesTotal] is set when the wire truncated the list.
+ * [files] combines the root and repository summaries. [filesTotal] includes any truncated files.
+ * [status] describes the root only and remains authoritative for root rollback.
  */
 data class ThreadCheckpoint(
     val id: String,
@@ -25,7 +26,10 @@ data class ThreadCheckpoint(
     val files: List<CheckpointFile>,
     val filesTotal: CheckpointFileTotals? = null,
     val capturedAt: String? = null,
+    val hasRepositoryChanges: Boolean = false,
 ) {
+    val hasReadyDiff: Boolean get() = status == CheckpointStatus.Ready ||
+        (status == CheckpointStatus.Missing && hasRepositoryChanges)
     val additions: Int get() = filesTotal?.additions ?: files.sumOf { it.additions }
     val deletions: Int get() = filesTotal?.deletions ?: files.sumOf { it.deletions }
     val fileCount: Int get() = filesTotal?.count ?: files.size

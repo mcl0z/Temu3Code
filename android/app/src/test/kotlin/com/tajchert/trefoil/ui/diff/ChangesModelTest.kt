@@ -1,6 +1,9 @@
 package com.tajchert.trefoil.ui.diff
 
+import com.tajchert.trefoil.core.model.CheckpointFile
+import com.tajchert.trefoil.core.model.CheckpointFileTotals
 import com.tajchert.trefoil.core.model.CheckpointStatus
+import com.tajchert.trefoil.core.model.ConversationRun
 import com.tajchert.trefoil.core.model.DiffChange
 import com.tajchert.trefoil.core.model.DiffDocument
 import com.tajchert.trefoil.core.model.DiffFile
@@ -66,6 +69,23 @@ class ChangesModelTest {
         assertNull(resolveChangesTurn(emptyList(), 1))
     }
 
+    @Test fun aLaterChatOnlyTurnDoesNotHideEditsOrOverrideAnExplicitSelection() {
+        val edit = checkpoint(2).copy(filesTotal = CheckpointFileTotals(3, 4, 5))
+        val turns = listOf(edit, checkpoint(1), checkpoint(3))
+        assertEquals(2, resolveChangesTurn(turns, null))
+        assertEquals(2, resolveChangesTurn(turns, 99))
+        assertEquals(3, resolveChangesTurn(turns, 3))
+    }
+
+    @Test fun workLinksOnlyUseTheCheckpointOfTheirOwnRun() {
+        val edit = checkpoint(2).copy(files = listOf(CheckpointFile("x.kt", "modified", 1, 0)))
+        val runs = (1..4).map { ConversationRun("r$it", "completed", ordinal = it) }
+        val turns = listOf(checkpoint(1), edit, edit.copy(turnCount = 3, status = CheckpointStatus.Missing))
+        assertEquals(mapOf("r2" to 2), changedTurnsByRun(turns, runs))
+        val nested = turns.last().copy(hasRepositoryChanges = true)
+        assertEquals(mapOf("r3" to 3), changedTurnsByRun(listOf(nested), runs))
+    }
+
     @Test fun filesLabelIsSingularForOne() {
         assertEquals("1 file", filesLabel(1))
         assertEquals("0 files", filesLabel(0))
@@ -116,6 +136,19 @@ class ChangesModelTest {
         loader.ensure(1)
         assertEquals(1, reads)
         loader.reload(1)
+        assertEquals(2, reads)
+    }
+
+    @Test fun aRepositorySnapshotArrivingAfterTheRootReloadsItsTurnOnlyOnce() = runTest {
+        var reads = 0
+        val loader = TurnDiffLoader(TestScope(UnconfinedTestDispatcher(testScheduler)), load = { reads++; document("a.kt") })
+        val root = checkpoint(1)
+        val nested = root.copy(files = listOf(CheckpointFile("lib/a.kt", "modified", 1, 1)), hasRepositoryChanges = true)
+        loader.ensure(1, root)
+        loader.ensure(1, root.copy())
+        assertEquals(1, reads)
+        loader.ensure(1, nested)
+        loader.ensure(1, nested.copy())
         assertEquals(2, reads)
     }
 

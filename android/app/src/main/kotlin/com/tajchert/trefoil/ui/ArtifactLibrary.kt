@@ -155,6 +155,7 @@ internal class ThreadArtifactIndex {
 
 private val EXPLICIT_VERSION_SUFFIX_REGEX = Regex("""(?:[-_ ](?:v\d+(?:\.\d+)*|\d+(?:\.\d+)+)|\s+\(\d+\))$""")
 private val CUSTOM_BUILD_REGEX = Regex("""(?<=\d)-custom\d+(?=-(?:release|debug)$)""")
+private val ANDROID_BUILD_REGEX = Regex("""-\d+(?:\.\d+)*(?=-(?:release|debug)$)""")
 
 /**
  * Normalizes custom build numbers and strips version suffixes (`-v1.2`, `_v3`, ` v2`, ` (1)`) before the file extension so
@@ -167,6 +168,7 @@ internal fun versionlessName(fileName: String): String {
     val stem = if (hasExt) lower.substring(0, dot) else lower
     val ext = if (hasExt) lower.substring(dot) else ""
     var normalized = stem.replace(CUSTOM_BUILD_REGEX, "-custom")
+    if (ext == ".apk" || ext == ".aab") normalized = normalized.replace(ANDROID_BUILD_REGEX, "")
     while (true) {
         val stripped = normalized.replace(EXPLICIT_VERSION_SUFFIX_REGEX, "")
         if (stripped == normalized || stripped.isBlank()) break
@@ -272,15 +274,22 @@ private fun FilterPill(text: String, selected: Boolean, onClick: () -> Unit) {
     )
 }
 
-/** Shared segmented switcher between a thread's deliverables and workspace files. */
+internal enum class ThreadLibraryPage { Deliverables, Changes }
+
+/** Only offer tabs backed by content or a workspace browser. */
 @Composable
 internal fun ArtifactsFilesSegmentedBar(
     filesSelected: Boolean,
     artifactCount: Int,
-    onSelectArtifacts: () -> Unit,
-    onSelectFiles: () -> Unit,
+    onSelectArtifacts: (() -> Unit)?,
+    onSelectFiles: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    changesSelected: Boolean = false,
+    onSelectChanges: (() -> Unit)? = null,
 ) {
+    val showArtifacts = artifactCount > 0 && onSelectArtifacts != null
+    val compact = showArtifacts && onSelectFiles != null && onSelectChanges != null
+    if (listOf(showArtifacts, onSelectFiles != null, onSelectChanges != null).count { it } < 2) return
     val c = Tf.colors
     val trackShape = RoundedCornerShape(14.dp)
     val trackBg = if (c.hasBackdrop) c.s2.copy(alpha = 0.85f) else c.s2
@@ -296,19 +305,28 @@ internal fun ArtifactsFilesSegmentedBar(
             horizontalArrangement = Arrangement.spacedBy(3.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ArtifactsFilesSegmentedTab(
-                selected = !filesSelected,
+            if (showArtifacts) ArtifactsFilesSegmentedTab(
+                selected = !filesSelected && !changesSelected,
                 icon = TfIcons.Layers,
-                label = tr("Deliverables", "本轮产物"),
-                count = artifactCount,
+                label = if (compact) tr("Outputs", "产物") else tr("Deliverables", "本轮产物"),
+                count = artifactCount.takeUnless { compact },
                 selectedBg = selectedBg,
                 onClick = onSelectArtifacts,
                 modifier = Modifier.weight(1f).testTag("switcher-tab-artifacts"),
             )
-            ArtifactsFilesSegmentedTab(
+            if (onSelectChanges != null) ArtifactsFilesSegmentedTab(
+                selected = changesSelected,
+                icon = TfIcons.Changes,
+                label = tr("Changes", "修改记录"),
+                count = null,
+                selectedBg = selectedBg,
+                onClick = onSelectChanges,
+                modifier = Modifier.weight(1f).testTag("switcher-tab-changes"),
+            )
+            if (onSelectFiles != null) ArtifactsFilesSegmentedTab(
                 selected = filesSelected,
                 icon = TfIcons.Folder,
-                label = tr("Files", "工作区文件"),
+                label = if (compact) tr("Files", "文件") else tr("Files", "工作区文件"),
                 count = null,
                 selectedBg = selectedBg,
                 onClick = onSelectFiles,
@@ -348,7 +366,7 @@ private fun ArtifactsFilesSegmentedTab(
         shadowElevation = if (selected && !c.hasBackdrop) 1.dp else 0.dp,
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         ) {
@@ -389,6 +407,9 @@ internal fun ThreadArtifactsSheet(
     groups: List<ThreadArtifactGroup>,
     onDismiss: () -> Unit,
     onSwitchToFiles: (() -> Unit)? = null,
+    page: ThreadLibraryPage = ThreadLibraryPage.Deliverables,
+    onPageChange: (ThreadLibraryPage) -> Unit = {},
+    changeHistory: (@Composable () -> Unit)? = null,
 ) {
     val ui = LocalFileDownloadUi.current
     val c = Tf.colors
@@ -405,17 +426,19 @@ internal fun ThreadArtifactsSheet(
 
     TfAdaptiveSheet(onDismiss = onDismiss, dialogMaxWidth = ArtifactSheetDialogWidth) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 16.dp).testTag("thread-artifacts-sheet")) {
-            if (onSwitchToFiles != null) {
-                ArtifactsFilesSegmentedBar(
-                    filesSelected = false,
-                    artifactCount = allFiles.size,
-                    onSelectArtifacts = {},
-                    onSelectFiles = {
-                        onDismiss()
-                        onSwitchToFiles()
-                    },
-                    modifier = Modifier.padding(bottom = 14.dp),
-                )
+            val showChanges = changeHistory != null && (page == ThreadLibraryPage.Changes || allFiles.isEmpty())
+            ArtifactsFilesSegmentedBar(
+                filesSelected = false,
+                changesSelected = showChanges,
+                artifactCount = allFiles.size,
+                onSelectArtifacts = { onPageChange(ThreadLibraryPage.Deliverables) },
+                onSelectChanges = if (changeHistory != null) ({ onPageChange(ThreadLibraryPage.Changes) }) else null,
+                onSelectFiles = onSwitchToFiles,
+                modifier = Modifier.padding(bottom = 14.dp),
+            )
+            if (showChanges) {
+                changeHistory()
+                return@Column
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {

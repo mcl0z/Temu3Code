@@ -77,7 +77,72 @@ class CheckpointDiffsTest {
             """{"diff":"D","repositories":[{"name":"one","repositoryPath":"/r/one","relativePath":".","diff":"A"},{"name":"","relativePath":"sub/two","diff":"B"}]}""")))
     }
 
+    @Test fun aMissingRootStillListsItsRepositoriesAndIgnoresUnrelatedRunsAndBaselines() {
+        val projection = json("""{
+            "checkpointScopes":[
+                {"id":"root","cwd":"C:\\project"},
+                {"id":"ui","parentScopeId":"root","cwd":"c:\\project\\packages\\ui","repositoryPath":"packages/ui"},
+                {"id":"shared","parentScopeId":"root","cwd":"C:/shared","repositoryPath":"../shared"}
+            ],
+            "checkpoints":[
+                {"id":"before","scopeId":"ui","runId":null,"status":"ready","files":[{"path":"base.txt"}]},
+                {"id":"other","scopeId":"ui","runId":"other","status":"ready","files":[{"path":"other.txt"}]},
+                {"id":"c","scopeId":"ui","runId":"r","appRunOrdinal":null,"status":"ready",
+                 "files":[{"path":"same.kt","additions":2}],"filesTotal":{"count":5,"additions":6,"deletions":1}},
+                {"id":"main","scopeId":"root","runId":"r","appRunOrdinal":3,"status":"missing","files":[]},
+                {"id":"d","scopeId":"shared","runId":"r","appRunOrdinal":null,"status":"ready",
+                 "files":[{"path":"same.kt","deletions":4}]}
+            ]
+        }""")
+        val turn = threadCheckpoints(projection).single()
+        assertEquals("main", turn.id)
+        assertEquals(3, turn.turnCount)
+        assertEquals(CheckpointStatus.Missing, turn.status)
+        assertTrue(turn.hasReadyDiff)
+        assertEquals(listOf("packages/ui/same.kt", "../shared/same.kt"), turn.files.map { it.path })
+        assertEquals(CheckpointFileTotals(6, 6, 5), turn.filesTotal)
+    }
+
+    @Test fun aSingleRepositoryAndAnEmptyRootStillProduceADiff() {
+        val reply = json("""{"diff":"","repositories":[{"name":"ui","relativePath":"packages/ui",
+            "repositoryPath":"/root/packages/ui","diff":"diff --git a/old.kt b/new.kt\nrename from old.kt\nrename to new.kt\n"}]}""")
+        val file = parseTurnDiff(reply, UnifiedDiffParserAdapter).files.single()
+        assertEquals("packages/ui/old.kt", file.oldPath)
+        assertEquals("packages/ui/new.kt", file.path)
+        assertEquals("ui", file.repository)
+    }
+
+    @Test fun rootAndSameNamedRepositoriesKeepAllThreePatchesAndTheirOwnPaths() {
+        val patch = "diff --git a/f.kt b/f.kt\n--- a/f.kt\n+++ b/f.kt\n@@ -1 +1 @@\n-old\n+new\n"
+        val reply = buildJsonObject {
+            put("diff", patch)
+            putJsonArray("repositories") {
+                for (folder in listOf("a/lib", "b/lib")) addJsonObject {
+                    put("name", "lib")
+                    put("relativePath", folder)
+                    put("repositoryPath", "/root/$folder")
+                    put("diff", patch)
+                }
+            }
+        }
+        val document = parseTurnDiff(reply, UnifiedDiffParserAdapter)
+        assertEquals(listOf("f.kt", "a/lib/f.kt", "b/lib/f.kt"), document.files.map { it.path })
+        assertEquals(listOf(0, 1, 2), document.files.map { it.index })
+        assertTrue(document.files.all { it.additions == 1 && it.deletions == 1 })
+    }
+
     private fun doc(rows: Int) = DiffDocument(emptyList(), List(rows) { DiffRow.Notice(it.toLong(), -1, "") })
+
+    @Test fun anArrivingRepositorySnapshotInvalidatesTheEarlierRootOnlyDiff() {
+        val cache = TurnDiffCache()
+        val root = ThreadCheckpoint("c", 1, CheckpointStatus.Ready, emptyList())
+        val combined = root.copy(files = listOf(CheckpointFile("lib/a.kt", "added", 1, 0)), hasRepositoryChanges = true)
+        val initial = doc(1)
+        cache.put("e", "t", 1, initial, root)
+        assertSame(initial, cache.get("e", "t", 1, root.copy()))
+        assertNull(cache.get("e", "t", 1, combined))
+        assertEquals(0, cache.size("e"))
+    }
 
     @Test fun cacheEvictsLeastRecentlyUsedByCountAndRows() {
         val cache = TurnDiffCache(maxDocuments = 3, maxRows = 100)
