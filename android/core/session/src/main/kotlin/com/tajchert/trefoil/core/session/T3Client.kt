@@ -397,6 +397,10 @@ class T3Client(
     private var refreshJob: Job? = null
     private var projection = JsonObject(emptyMap())
     private var projectionRevision = 0L
+    private var cachedRewindProjection: JsonObject? = null
+    private var cachedRewindMessages: List<ConversationMessage>? = null
+    private var cachedRewindCheckpoints: List<com.tajchert.trefoil.core.model.ThreadCheckpoint>? = null
+    private var cachedRewindIds: Set<String> = emptySet()
     private var threadGeneration = 0L
     /** Last thread formally committed by [selectThreadNow]/[clearThreadSelection]/[connectThrough]. Guarded by [lifecycleLock]. */
     private var committedThreadId: String? = null
@@ -5991,6 +5995,39 @@ class T3Client(
             resolveRollbackTarget(snapshot, current.messages, userMessage)
         } else {
             resolveRollbackTarget(current.messages, current.checkpoints, userMessage)
+        }
+    }
+    fun rewindableUserMessageIds(): Set<String> {
+        val current: ClientState
+        val snapshot: JsonObject
+        synchronized(lifecycleLock) {
+            current = state.value
+            snapshot = projection
+            if (
+                snapshot === cachedRewindProjection &&
+                current.messages === cachedRewindMessages &&
+                current.checkpoints === cachedRewindCheckpoints
+            ) {
+                return cachedRewindIds
+            }
+        }
+        val computed = if (snapshot.isNotEmpty()) {
+            deriveRewindableUserMessageIds(snapshot, current.messages)
+        } else {
+            deriveRewindableUserMessageIds(current.messages, current.checkpoints)
+        }
+        return synchronized(lifecycleLock) {
+            val result = if (computed == cachedRewindIds) cachedRewindIds else computed
+            if (state.value.messages === current.messages &&
+                state.value.checkpoints === current.checkpoints &&
+                projection === snapshot
+            ) {
+                cachedRewindProjection = snapshot
+                cachedRewindMessages = current.messages
+                cachedRewindCheckpoints = current.checkpoints
+                cachedRewindIds = result
+            }
+            result
         }
     }
     suspend fun rollbackCheckpoint(target: RollbackTarget, restoreFiles: Boolean) {

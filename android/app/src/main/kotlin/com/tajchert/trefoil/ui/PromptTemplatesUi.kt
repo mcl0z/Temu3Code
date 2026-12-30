@@ -50,6 +50,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -152,7 +153,42 @@ internal fun PromptTemplateChipsSlot(
     if (!templatesUi.chipsVisible) return
     if (fullText.isNotEmpty() || hasAttachments || waiting || slashMenuVisible || activeMentionTrigger != null) return
     // A cached thread becomes writable after sync. Keep the same row in the first layout.
-    if (!state.canWrite && !conversationSyncing(state, isDraft = draft != null)) return
+    val steadyWrite = rememberSteadyCanWrite(state)
+    if (!steadyWrite && !conversationSyncing(state, isDraft = draft != null)) return
+
+    val chipTemplates = remember(templatesUi.templates) {
+        templatesUi.templates.filter { it.showInChips }
+    }
+    val latestState = rememberLatestClientState(state)
+    val latestDraft by rememberUpdatedState(draft)
+    val latestOnInsertText by rememberUpdatedState(onInsertText)
+    val latestOnSendImmediately by rememberUpdatedState(onSendImmediately)
+    val latestOnSetChipsVisible by rememberUpdatedState(templatesUi.onSetChipsVisible)
+    val onOpenNew = remember {
+        {
+            editorTarget = null
+            editorOpen = true
+        }
+    }
+    val onHide = remember { { latestOnSetChipsVisible(false) } }
+    val onEditTemplate = remember {
+        { template: PromptTemplate ->
+            editorTarget = template
+            editorOpen = true
+        }
+    }
+    val onClickTemplate = remember {
+        { template: PromptTemplate ->
+            if (!latestState.value.canWrite) return@remember
+            val (project, branch) = resolveTemplateContext(latestState.value, latestDraft)
+            val rendered = renderPromptTemplate(template.body, project, branch)
+            if (template.sendImmediately && rendered.isNotBlank()) {
+                latestOnSendImmediately(rendered)
+            } else {
+                latestOnInsertText(rendered)
+            }
+        }
+    }
 
     val imeOverride = LocalImeHeightOverride.current
     val density = LocalDensity.current
@@ -178,92 +214,93 @@ internal fun PromptTemplateChipsSlot(
         exit = exitTransition,
         label = "prompt-template-chips",
     ) {
-        val chipTemplates = remember(templatesUi.templates) {
-            templatesUi.templates.filter { it.showInChips }
-        }
+        PromptTemplateChipsRow(
+            chipTemplates = chipTemplates,
+            canWrite = steadyWrite,
+            onOpenNew = onOpenNew,
+            onClickTemplate = onClickTemplate,
+            onEditTemplate = onEditTemplate,
+            onHide = onHide,
+        )
+    }
+}
 
-        val c = Tf.colors
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 8.dp)
-                .testTag("prompt-template-chips-row"),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(horizontal = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            item(key = "prompt-template-add") {
-                val addLabel = tr("New prompt template", "新建快捷模板")
-                Surface(
-                    onClick = {
-                        editorTarget = null
-                        editorOpen = true
-                    },
-                    shape = CircleShape,
-                    color = c.s2,
-                    contentColor = c.text,
-                    border = BorderStroke(1.dp, c.line),
-                    modifier = Modifier
-                        .size(34.dp)
-                        .focusRing(CircleShape)
-                        .handPointer()
-                        .semantics { contentDescription = addLabel }
-                        .testTag("prompt-template-add-chip"),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(TfIcons.Plus, null, Modifier.size(16.dp), tint = c.muted)
-                    }
+@Composable
+private fun PromptTemplateChipsRow(
+    chipTemplates: List<PromptTemplate>,
+    canWrite: Boolean,
+    onOpenNew: () -> Unit,
+    onClickTemplate: (PromptTemplate) -> Unit,
+    onEditTemplate: (PromptTemplate) -> Unit,
+    onHide: () -> Unit,
+) {
+    val c = Tf.colors
+    LazyRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+            .testTag("prompt-template-chips-row"),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        item(key = "prompt-template-add") {
+            val addLabel = tr("New prompt template", "新建快捷模板")
+            Surface(
+                onClick = onOpenNew,
+                shape = CircleShape,
+                color = c.s2,
+                contentColor = c.text,
+                border = BorderStroke(1.dp, c.line),
+                modifier = Modifier
+                    .size(34.dp)
+                    .focusRing(CircleShape)
+                    .handPointer()
+                    .semantics { contentDescription = addLabel }
+                    .testTag("prompt-template-add-chip"),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(TfIcons.Plus, null, Modifier.size(16.dp), tint = c.muted)
                 }
             }
+        }
 
-            items(chipTemplates, key = { it.id }) { template ->
-                PromptTemplateChip(
-                    template = template,
-                    enabled = state.canWrite,
-                    onClick = {
-                        val (project, branch) = resolveTemplateContext(state, draft)
-                        val rendered = renderPromptTemplate(template.body, project, branch)
-                        if (template.sendImmediately && rendered.isNotBlank()) {
-                            onSendImmediately(rendered)
-                        } else {
-                            onInsertText(rendered)
-                        }
-                    },
-                    onLongClick = {
-                        editorTarget = template
-                        editorOpen = true
-                    },
-                )
-            }
+        items(chipTemplates, key = { it.id }) { template ->
+            PromptTemplateChip(
+                template = template,
+                enabled = canWrite,
+                onClick = { onClickTemplate(template) },
+                onLongClick = { onEditTemplate(template) },
+            )
+        }
 
-            item(key = "prompt-template-hide") {
-                val hideLabel = tr("Hide quick commands", "隐藏快捷命令")
-                Surface(
-                    onClick = { templatesUi.onSetChipsVisible(false) },
-                    shape = RoundedCornerShape(17.dp),
-                    color = Color.Transparent,
-                    contentColor = c.muted,
-                    border = BorderStroke(1.dp, c.line),
-                    modifier = Modifier
-                        .height(34.dp)
-                        .focusRing(RoundedCornerShape(17.dp))
-                        .handPointer()
-                        .semantics { contentDescription = hideLabel }
-                        .testTag("prompt-template-hide-chip"),
+        item(key = "prompt-template-hide") {
+            val hideLabel = tr("Hide quick commands", "隐藏快捷命令")
+            Surface(
+                onClick = onHide,
+                shape = RoundedCornerShape(17.dp),
+                color = Color.Transparent,
+                contentColor = c.muted,
+                border = BorderStroke(1.dp, c.line),
+                modifier = Modifier
+                    .height(34.dp)
+                    .focusRing(RoundedCornerShape(17.dp))
+                    .handPointer()
+                    .semantics { contentDescription = hideLabel }
+                    .testTag("prompt-template-hide-chip"),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Row(
-                        Modifier.padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(TfIcons.EyeOff, null, Modifier.size(14.dp), tint = c.muted)
-                        Text(
-                            tr("Hide", "隐藏"),
-                            style = TrefoilType.meta.copy(fontSize = 12.sp),
-                            color = c.muted,
-                            maxLines = 1,
-                        )
-                    }
+                    Icon(TfIcons.EyeOff, null, Modifier.size(14.dp), tint = c.muted)
+                    Text(
+                        tr("Hide", "隐藏"),
+                        style = TrefoilType.meta.copy(fontSize = 12.sp),
+                        color = c.muted,
+                        maxLines = 1,
+                    )
                 }
             }
         }

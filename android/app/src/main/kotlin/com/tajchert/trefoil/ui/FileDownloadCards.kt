@@ -628,22 +628,30 @@ internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardP
     val unsaved = remember(ui.downloads, ui.environmentId, ui.threadId, files) { ui.unsavedFiles(files) }
     val layout = remember(partition) { trayLayout(partition) }
     val orderedHeroes = remember(layout.heroes) { prioritizeDeliverables(layout.heroes) }
-    val trayKey = remember(files) { files.joinToString("\u0000") { it.identity } }
-    var heroesExpanded by rememberSaveable(trayKey) { mutableStateOf(false) }
+    val hasCollapsibleHeroes = orderedHeroes.size > HERO_COLLAPSE_LIMIT
+    val heroesExpandedState = if (hasCollapsibleHeroes) {
+        val trayKey = remember(files) { files.joinToString("\u0000") { it.identity } }
+        rememberSaveable(trayKey) { mutableStateOf(false) }
+    } else {
+        null
+    }
+    val heroesExpanded = heroesExpandedState?.value == true
 
-    val primaryHeroes = if (heroesExpanded || orderedHeroes.size <= HERO_COLLAPSE_LIMIT) {
+    val primaryHeroes = if (heroesExpanded || !hasCollapsibleHeroes) {
         orderedHeroes
     } else {
         orderedHeroes.take(HERO_COLLAPSE_LIMIT)
     }
     val hiddenHeroCount = (orderedHeroes.size - HERO_COLLAPSE_LIMIT).coerceAtLeast(0)
-    val heroChevronRotation = animateFloatAsState(
-        targetValue = if (heroesExpanded) 90f else 0f,
-        animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
-        label = "hero-overflow-chevron",
-    )
-
-    val hasCollapsibleHeroes = orderedHeroes.size > HERO_COLLAPSE_LIMIT
+    val heroChevronRotation = if (hasCollapsibleHeroes && !animationsOff) {
+        animateFloatAsState(
+            targetValue = if (heroesExpanded) 90f else 0f,
+            animationSpec = tween(durationMillis = 180, easing = ComposerEmphasizedDecelerate),
+            label = "hero-overflow-chevron",
+        ).value
+    } else {
+        if (heroesExpanded) 90f else 0f
+    }
     Surface(
         modifier.fillMaxWidth().testTag("file-tray"),
         shape = RoundedCornerShape(16.dp),
@@ -723,7 +731,7 @@ internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardP
                                 .fillMaxWidth()
                                 .testTag("file-tray-more-heroes")
                                 .handPointer()
-                                .clickable { heroesExpanded = !heroesExpanded }
+                                .clickable { heroesExpandedState?.let { it.value = !it.value } }
                                 .padding(horizontal = 12.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -741,7 +749,7 @@ internal fun ArtifactTray(files: List<RemoteFileReference>, partition: FileCardP
                             Icon(
                                 TfIcons.ChevronRight,
                                 null,
-                                Modifier.size(14.dp).graphicsLayer { rotationZ = heroChevronRotation.value },
+                                Modifier.size(14.dp).graphicsLayer { rotationZ = heroChevronRotation },
                                 tint = c.accent,
                             )
                         }

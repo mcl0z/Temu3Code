@@ -296,15 +296,17 @@ private object StreamingMarkdownCache {
 
 @Composable
 internal fun rememberStreamingMarkdownNodes(text: String, streaming: Boolean): List<MdNode> {
-    val parser = remember { IncrementalMarkdownParser() }
+    val parserHolder = remember { object { var instance: IncrementalMarkdownParser? = null } }
     return remember(text, streaming) {
         if (streaming) {
             StreamingMarkdownCache.get(text)?.let { return@remember it }
+            val parser = parserHolder.instance ?: IncrementalMarkdownParser().also { parserHolder.instance = it }
             val parsed = parser.parse(text, streaming = true)
             StreamingMarkdownCache.put(text, parsed)
             return@remember parsed
         }
         SettledMarkdownCache.get(text)?.let { return@remember it }
+        val parser = parserHolder.instance ?: IncrementalMarkdownParser().also { parserHolder.instance = it }
         val parsed = parser.parse(text, streaming = false)
         SettledMarkdownCache.put(text, parsed)
         parsed

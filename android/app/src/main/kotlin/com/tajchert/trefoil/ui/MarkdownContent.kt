@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
@@ -71,7 +70,9 @@ import com.tajchert.trefoil.core.model.RemoteFileReference
 import com.tajchert.trefoil.core.model.markdownDestination
 import com.tajchert.trefoil.core.model.markdownImageHostPath
 import com.tajchert.trefoil.downloads.isInlineImage
+import com.tajchert.trefoil.ui.adaptive.LazySelectionContainer
 import com.tajchert.trefoil.ui.adaptive.handPointer
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -1288,8 +1289,8 @@ internal fun MarkdownContent(
         !reducedMotion && !remounted && liveArmedAtMount && isFirstChunkMount &&
             (streaming || (freshEntrance && textAtMount.isNotEmpty()))
     }
-    LaunchedEffect(streaming, freshLiveMount, streamingId) {
-        if ((streaming || freshLiveMount) && streamingId != null) ShownStreamingIds.mark(streamingId)
+    if ((streaming || freshLiveMount) && streamingId != null) {
+        LaunchedEffect(streamingId) { ShownStreamingIds.mark(streamingId) }
     }
 
     val initialNodeCount = remember(streamingId) {
@@ -1303,8 +1304,11 @@ internal fun MarkdownContent(
         textAtMount = textAtMount,
     ) || freshLiveMount
 
-    SelectionContainer(modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(if (textColor != Color.Unspecified) 8.dp else 10.dp)) {
+    val body: @Composable (Modifier) -> Unit = { colModifier ->
+        Column(
+            modifier = colModifier,
+            verticalArrangement = Arrangement.spacedBy(if (textColor != Color.Unspecified) 8.dp else 10.dp),
+        ) {
             nodes.forEachIndexed { index, node ->
                 key(index) {
                     val isNewBlock = index >= initialNodeCount
@@ -1327,6 +1331,13 @@ internal fun MarkdownContent(
                 }
             }
         }
+    }
+    if (renderDepth == 0) {
+        LazySelectionContainer(modifier) {
+            body(Modifier)
+        }
+    } else {
+        body(modifier)
     }
 }
 
@@ -1595,14 +1606,15 @@ private fun MarkdownCodeBlockCard(
     val clipboard = LocalClipboardManager.current
     val plan = rememberCodeCollapsePlan(code, streaming = streaming)
     val canPreview = !streaming || closed
-    var previewMode by rememberSaveable { mutableStateOf(false) }
-    var sourceExpanded by rememberSaveable { mutableStateOf(false) }
+    val isDesktop = LocalDesktopWindowChrome.current != null
+    var previewMode by if (isDesktop) remember { mutableStateOf(false) } else rememberSaveable { mutableStateOf(false) }
+    var sourceExpanded by if (isDesktop) remember { mutableStateOf(false) } else rememberSaveable { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
 
     val showPreview = canPreview && previewMode
 
-    LaunchedEffect(copied) {
-        if (copied) {
+    if (copied) {
+        LaunchedEffect(Unit) {
             delay(1_500L)
             copied = false
         }
@@ -1750,21 +1762,36 @@ private fun MarkdownSegmentItem(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val shape = RoundedCornerShape(5.dp)
-    val colorSpec = tween<Color>(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate)
-    val bg by animateColorAsState(
-        targetValue = if (selected) c.s3 else Color.Transparent,
-        animationSpec = colorSpec,
-        label = "md-segment-bg",
-    )
-    val fg by animateColorAsState(
-        targetValue = when {
-            !enabled -> c.muted.copy(alpha = 0.45f)
-            selected -> c.text
-            else -> c.muted
-        },
-        animationSpec = colorSpec,
-        label = "md-segment-fg",
-    )
+    val targetBg = if (selected) c.s3 else Color.Transparent
+    val targetFg = when {
+        !enabled -> c.muted.copy(alpha = 0.45f)
+        selected -> c.text
+        else -> c.muted
+    }
+    val stateLatch = remember { object { var prevSelected = selected; var prevEnabled = enabled; var changed = false } }
+    if (stateLatch.prevSelected != selected || stateLatch.prevEnabled != enabled) {
+        stateLatch.changed = true
+        stateLatch.prevSelected = selected
+        stateLatch.prevEnabled = enabled
+    }
+    val bg: Color
+    val fg: Color
+    if (!animationsOff && stateLatch.changed) {
+        val colorSpec = tween<Color>(durationMillis = 160, easing = ComposerEmphasizedDecelerate)
+        bg = animateColorAsState(
+            targetValue = targetBg,
+            animationSpec = colorSpec,
+            label = "md-segment-bg",
+        ).value
+        fg = animateColorAsState(
+            targetValue = targetFg,
+            animationSpec = colorSpec,
+            label = "md-segment-fg",
+        ).value
+    } else {
+        bg = targetBg
+        fg = targetFg
+    }
     Text(
         text = label,
         style = TrefoilType.meta.copy(fontSize = 11.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal),
@@ -1901,8 +1928,8 @@ private fun MdTable(
     val animationsOff = rememberAnimationsOff()
     var copiedKind by remember(tableKey) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(copiedKind) {
-        if (copiedKind != null) {
+    if (copiedKind != null) {
+        LaunchedEffect(copiedKind) {
             delay(1_500L)
             copiedKind = null
         }

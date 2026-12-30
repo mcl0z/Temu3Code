@@ -3,7 +3,6 @@ package com.tajchert.trefoil.ui.shell
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -41,7 +40,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -69,6 +68,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
@@ -111,8 +111,8 @@ import com.tajchert.trefoil.ui.Tf
 import com.tajchert.trefoil.ui.TfDropdownMenu
 import com.tajchert.trefoil.ui.TfIcons
 import com.tajchert.trefoil.ui.TrefoilType
+import com.tajchert.trefoil.ui.adaptive.LocalCompactHeight
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
-import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.zoomedWindowSizeDp
 import com.tajchert.trefoil.ui.contextWindowCompactAvailable
@@ -128,6 +128,7 @@ import com.tajchert.trefoil.ui.threadProviderDriver
 import com.tajchert.trefoil.ui.threadShortModelLine
 import com.tajchert.trefoil.ui.tr
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.delay
 
 /** Width of the desktop/wide-screen right-hand thread context sidebar, matching official T3 Code desktop proportions. */
@@ -481,12 +482,12 @@ private fun ThreadContextSidebarContent(
     var showAllPrs by remember(thread?.id) { mutableStateOf(false) }
     var showFinishedRelations by remember(thread?.id) { mutableStateOf(false) }
     var finishedVisibleCount by remember(thread?.id) { mutableStateOf(SIDEBAR_FINISHED_INITIAL_COUNT) }
-    var showRelationsMenu by remember { mutableStateOf(false) }
-    var showContextDialog by remember { mutableStateOf(false) }
+    var showRelationsMenu by remember(thread?.id) { mutableStateOf(false) }
+    var showContextDialog by remember(thread?.id) { mutableStateOf(false) }
     val animationsOff = rememberAnimationsOff()
 
-    LaunchedEffect(copiedPath) {
-        if (copiedPath) {
+    if (copiedPath) {
+        LaunchedEffect(Unit) {
             delay(1600)
             copiedPath = false
         }
@@ -604,31 +605,33 @@ private fun ThreadContextSidebarContent(
     val handoff: ThreadHandoff? = slice.handoff
     val cardBg = if (embeddedInPopover) Color.Transparent else if (c.hasBackdrop) c.s1.copy(alpha = 0.84f) else c.s1
 
-    BoxWithConstraints(
+    val compactVertical = LocalCompactHeight.current
+    val sectionVerticalPad = if (compactVertical) 8.dp else 12.dp
+    val sectionSpacing = if (compactVertical) 5.dp else 7.dp
+    val density = LocalDensity.current
+    val fontScale = density.fontScale
+    val narrowCardThresholdPx = remember(density) { with(density) { 236.dp.roundToPx() } }
+    var isNarrowCard by remember { mutableStateOf(false) }
+    val scrollState = remember(thread?.id) { ScrollState(0) }
+
+    Column(
         modifier = modifier
             .then(if (embeddedInPopover) Modifier.fillMaxWidth() else Modifier.fillMaxSize())
-            .background(Color.Transparent),
+            .background(Color.Transparent)
+            .onSizeChanged { size ->
+                val narrow = size.width in 1 until narrowCardThresholdPx
+                if (narrow != isNarrowCard) isNarrowCard = narrow
+            }
+            .verticalScroll(scrollState)
+            .padding(
+                start = if (embeddedInPopover) 0.dp else 4.dp,
+                end = if (embeddedInPopover) 0.dp else 14.dp,
+                top = if (embeddedInPopover) 0.dp else if (compactVertical) 8.dp else 12.dp,
+                bottom = if (embeddedInPopover) 4.dp else if (compactVertical) 8.dp else 12.dp,
+            )
+            .testTag("thread-context-sidebar"),
+        verticalArrangement = Arrangement.spacedBy(if (compactVertical) 6.dp else 10.dp),
     ) {
-        val compactVertical = maxHeight < 520.dp
-        val sectionVerticalPad = if (compactVertical) 8.dp else 12.dp
-        val sectionSpacing = if (compactVertical) 5.dp else 7.dp
-        val availableCardWidth = maxWidth
-        val fontScale = LocalDensity.current.fontScale
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .then(if (embeddedInPopover) Modifier else Modifier.fillMaxHeight())
-                .verticalScroll(rememberScrollState())
-                .padding(
-                    start = if (embeddedInPopover) 0.dp else 4.dp,
-                    end = if (embeddedInPopover) 0.dp else 14.dp,
-                    top = if (embeddedInPopover) 0.dp else if (compactVertical) 8.dp else 12.dp,
-                    bottom = if (embeddedInPopover) 4.dp else if (compactVertical) 8.dp else 12.dp,
-                )
-                .testTag("thread-context-sidebar"),
-            verticalArrangement = Arrangement.spacedBy(if (compactVertical) 6.dp else 10.dp),
-        ) {
         Surface(
             shape = if (embeddedInPopover) RoundedCornerShape(0.dp) else RoundedCornerShape(14.dp),
             color = cardBg,
@@ -661,19 +664,18 @@ private fun ThreadContextSidebarContent(
                             modifier = Modifier.weight(1f),
                         )
                         if (workspacePath != null) {
-                            TfTooltip(if (copiedPath) tr("Copied path", "已复制路径") else tr("Copy workspace path", "复制工作区路径")) {
-                                TfIconButton(
-                                    icon = if (copiedPath) TfIcons.Check else TfIcons.Folder,
-                                    label = tr("Copy workspace path", "复制工作区路径"),
-                                    onClick = {
-                                        clipboard.setText(AnnotatedString(workspacePath))
-                                        copiedPath = true
-                                    },
-                                    modifier = Modifier.size(36.dp),
-                                    iconSize = 15.dp,
-                                    tint = if (copiedPath) c.green else c.muted,
-                                )
-                            }
+                            TfIconButton(
+                                icon = if (copiedPath) TfIcons.Check else TfIcons.Folder,
+                                label = tr("Copy workspace path", "复制工作区路径"),
+                                tooltip = if (copiedPath) tr("Copied path", "已复制路径") else tr("Copy workspace path", "复制工作区路径"),
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(workspacePath))
+                                    copiedPath = true
+                                },
+                                modifier = Modifier.size(36.dp),
+                                iconSize = 15.dp,
+                                tint = if (copiedPath) c.green else c.muted,
+                            )
                         }
                     }
 
@@ -1096,7 +1098,6 @@ private fun ThreadContextSidebarContent(
                 val usage = slice.contextWindow
                 val ratioText = remember(usage) { formatContextSidebarRatio(usage) }
                 val targetFraction = remember(usage) { contextSidebarFraction(usage) }
-                val animationsOff = rememberAnimationsOff()
                 val tone = contextWindowTone(usage?.usedPercentage)
                 val barColor = when (tone) {
                     ContextWindowTone.Normal -> if (c.isDark) c.text.copy(alpha = 0.72f) else c.accent
@@ -1104,7 +1105,7 @@ private fun ThreadContextSidebarContent(
                     ContextWindowTone.Critical -> c.red
                 }
                 val dialogUsage = slice.contextWindow
-                val stackContextMeter = fontScale >= 1.25f || availableCardWidth < 236.dp
+                val stackContextMeter = fontScale >= 1.25f || isNarrowCard
                 Box(Modifier.fillMaxWidth()) {
                     val meterMod = Modifier
                         .fillMaxWidth()
@@ -1190,7 +1191,6 @@ private fun ThreadContextSidebarContent(
                 }
             }
         }
-        }
     }
 }
 
@@ -1219,9 +1219,20 @@ internal data class PartitionedSidebarRelations(
     val finished: List<SidebarRelationEntry>,
 )
 
+private const val SIDEBAR_ISO_CACHE_MAX_SIZE = 256
+private const val SIDEBAR_ISO_INVALID = Long.MIN_VALUE
+private val sidebarIsoMillisCache = ConcurrentHashMap<String, Long>()
+
 private fun parseSidebarIsoMillis(iso: String?): Long? {
     if (iso.isNullOrBlank()) return null
-    return runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()
+    val cached = sidebarIsoMillisCache[iso]
+    if (cached != null) return cached.takeUnless { it == SIDEBAR_ISO_INVALID }
+    val parsed = runCatching { Instant.parse(iso).toEpochMilli() }.getOrNull()
+    if (sidebarIsoMillisCache.size >= SIDEBAR_ISO_CACHE_MAX_SIZE) {
+        sidebarIsoMillisCache.clear()
+    }
+    sidebarIsoMillisCache[iso] = parsed ?: SIDEBAR_ISO_INVALID
+    return parsed
 }
 
 /**
@@ -1309,14 +1320,26 @@ private fun ContextSidebarProgressBar(
     animationsOff: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val fractionState = if (animationsOff) {
-        null
-    } else {
-        animateFloatAsState(
-            targetValue = targetFraction,
-            animationSpec = tween(260),
-            label = "contextSidebarBar",
-        )
+    val displayedFraction = remember(animationsOff) { mutableFloatStateOf(targetFraction) }
+    val settledTarget = remember(animationsOff) { mutableFloatStateOf(targetFraction) }
+    var animating by remember(animationsOff) { mutableStateOf(false) }
+    if (animationsOff) {
+        displayedFraction.floatValue = targetFraction
+        settledTarget.floatValue = targetFraction
+        animating = false
+    } else if (animating || targetFraction != settledTarget.floatValue) {
+        LaunchedEffect(targetFraction) {
+            animating = true
+            animate(
+                initialValue = displayedFraction.floatValue,
+                targetValue = targetFraction,
+                animationSpec = tween(260),
+            ) { value, _ ->
+                displayedFraction.floatValue = value
+            }
+            settledTarget.floatValue = targetFraction
+            animating = false
+        }
     }
     Spacer(
         modifier
@@ -1324,7 +1347,7 @@ private fun ContextSidebarProgressBar(
             .drawBehind {
                 val radius = CornerRadius(2.dp.toPx())
                 drawRoundRect(color = trackColor, cornerRadius = radius)
-                val fraction = fractionState?.value ?: targetFraction
+                val fraction = displayedFraction.floatValue
                 if (fraction > 0f) {
                     val fillWidth = size.width * fraction.coerceIn(0.03f, 1f)
                     drawRoundRect(

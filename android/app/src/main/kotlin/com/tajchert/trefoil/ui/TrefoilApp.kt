@@ -925,9 +925,9 @@ fun TrefoilApp(
         val showAgentsState = rememberSaveable { mutableStateOf(false) }
         var showAgents by showAgentsState
         // Keyed by thread: another thread starts with the issue sheet closed.
-        val showIssueLinksState = rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
+        val showIssueLinksState = remember(state.selectedThreadId) { mutableStateOf(false) }
         var showIssueLinks by showIssueLinksState
-        val showFilesState = rememberSaveable(state.selectedThreadId) { mutableStateOf(false) }
+        val showFilesState = remember(state.selectedThreadId) { mutableStateOf(false) }
         var showFiles by showFilesState
         val threadLibrary = rememberSaveable(state.environment?.id, state.selectedThreadId) {
             mutableStateOf<ThreadLibraryPage?>(null)
@@ -964,8 +964,8 @@ fun TrefoilApp(
         val effectiveAgents = remember(state.subagents, state.threads, state.childApprovals) {
             effectiveSubagents(state.subagents, state.threads, state.childApprovals)
         }
-        val shellThreadIds = remember(state.threads, state.shellLive, state.connection, state.selectedThreadId, state.familiesRead) {
-            completeShellThreadIds(state)
+        val shellThreadIds = remember(effectiveAgents.isEmpty(), state.threads, state.shellLive, state.connection, state.selectedThreadId, state.familiesRead) {
+            if (effectiveAgents.isEmpty()) null else completeShellThreadIds(state)
         }
         val roster = remember(state.runs, effectiveAgents, shellThreadIds) {
             if (effectiveAgents.isEmpty()) null else subagentRoster(state.runs, effectiveAgents, shellThreadIds = shellThreadIds)
@@ -984,7 +984,9 @@ fun TrefoilApp(
             select(id)
         }
         // A roster that disappears (rollback, thread change) closes the sheet instead of leaving it armed to reopen.
-        LaunchedEffect(roster == null) { if (roster == null) showAgents = false }
+        if (roster == null && showAgents) {
+            LaunchedEffect(Unit) { showAgents = false }
+        }
         // Thread events briefly clear canWrite; the steady value keeps Stop and its dialog from flickering.
         val steadyWrite = rememberSteadyCanWrite(state)
         val connected = state.environment != null
@@ -1008,7 +1010,7 @@ fun TrefoilApp(
         val isDesktop = settingsActions.isDesktop
         val contextSidebarOpenState = rememberSaveable { mutableStateOf(true) }
         var contextSidebarOpen by contextSidebarOpenState
-        val contextSidebarPopoverOpenState = rememberSaveable(environmentId, state.selectedThreadId) { mutableStateOf(false) }
+        val contextSidebarPopoverOpenState = remember(environmentId, state.selectedThreadId) { mutableStateOf(false) }
         var contextSidebarPopoverOpen by contextSidebarPopoverOpenState
         var settingsSectionRequest by remember { mutableStateOf<Pair<Int, SettingsSection>?>(null) }
         val openPeerLinksSettings: () -> Unit = remember(handoff) {
@@ -2643,6 +2645,8 @@ private fun BoxScope.TrefoilWindowShell(
                 else -> state.environment?.name ?: "Temu3Code"
             }
             Column(Modifier.fillMaxSize()) {
+                val latestShowListForStrip by rememberUpdatedState(showList)
+                val expandSidebarAction = remember { { latestShowListForStrip() } }
                 DesktopWindowTopStrip(
                     chrome = enrichedDesktopChrome,
                     showExpandSidebar = connected && twoPane && !secondaryHosted && listHidden,
@@ -2650,9 +2654,9 @@ private fun BoxScope.TrefoilWindowShell(
                     showBackToThreads = connected && secondaryHosted,
                     needsYou = otherNeedsYou,
                     title = stripTitle,
-                    onExpandSidebar = showList,
+                    onExpandSidebar = expandSidebarAction,
                     onCollapseSidebar = collapseListAction,
-                    onBackToThreads = { navigate(ShellDestination.Threads); onClosePortBrowser() },
+                    onBackToThreads = onNavThreads,
                 )
                 content(Modifier.weight(1f).fillMaxWidth())
             }
@@ -3736,7 +3740,9 @@ private fun ConversationMoreMenuItems(
             enabled = writable,
             onClick = { act(ThreadAction.RegenerateTitle) },
         )
-        val sleeping = runCatching { Instant.parse(menuThread.snoozedUntil).isAfter(Instant.now()) }.getOrDefault(false)
+        val sleeping = remember(menuThread.snoozedUntil) {
+            runCatching { Instant.parse(menuThread.snoozedUntil).isAfter(Instant.now()) }.getOrDefault(false)
+        }
         DropdownMenuItem(
             text = { Text(if (sleeping) tr("Wake", "唤醒") else tr("Snooze…", "延后…")) },
             enabled = configured && (sleeping || canSnoozeThread(menuThread)),
@@ -3876,41 +3882,101 @@ private fun TrefoilDetailPane(
                 ?.takeIf { draft == null && state.selectedThreadId != it.selectedThreadId }
                 ?: state
             val pendingOpenId = if (draft == null && openingThreadId != null && effectiveBaseState.selectedThreadId != openingThreadId) openingThreadId else null
+            val snapshotCache = remember { LinkedHashMap<ConversationRouteKey, ClientState>(32, 0.75f, true) }
             val detailState = remember(effectiveBaseState, pendingOpenId) {
                 if (pendingOpenId == null) effectiveBaseState
-                else effectiveBaseState.copy(
-                    selectedThreadId = pendingOpenId,
-                    messages = emptyList(),
-                    activities = emptyList(),
-                    requests = emptyList(),
-                    runs = emptyList(),
-                    attempts = emptyList(),
-                    subagents = emptyList(),
-                    backgroundWork = emptyList(),
-                    queuedMessages = emptyList(),
-                    queueHeld = false,
-                    canSteer = false,
-                    canStop = false,
-                    activeRunId = null,
-                    canRead = false,
-                    canWrite = false,
-                    checkpoints = emptyList(),
-                    threadPullRequests = emptyList(),
-                    selectedThreadHandoff = null,
-                    contextWindow = null,
-                )
+                else {
+                    val pendingRoute = ConversationRouteKey(
+                        environmentId = effectiveBaseState.environment?.id,
+                        threadId = pendingOpenId,
+                        draftKey = null,
+                    )
+                    val cachedPending = snapshotCache[pendingRoute]
+                    if (cachedPending != null) {
+                        effectiveBaseState.copy(
+                            selectedThreadId = pendingOpenId,
+                            messages = cachedPending.messages,
+                            activities = cachedPending.activities,
+                            requests = cachedPending.requests,
+                            unansweredRequestIds = cachedPending.unansweredRequestIds,
+                            childApprovals = cachedPending.childApprovals,
+                            runs = cachedPending.runs,
+                            attempts = cachedPending.attempts,
+                            subagents = cachedPending.subagents,
+                            backgroundWork = cachedPending.backgroundWork,
+                            queuedMessages = cachedPending.queuedMessages,
+                            queueHeld = cachedPending.queueHeld,
+                            runResume = cachedPending.runResume,
+                            forkPoint = cachedPending.forkPoint,
+                            promptSuggestion = cachedPending.promptSuggestion,
+                            threadError = cachedPending.threadError,
+                            checkpoints = cachedPending.checkpoints,
+                            threadPullRequests = cachedPending.threadPullRequests,
+                            selectedThreadHandoff = cachedPending.selectedThreadHandoff,
+                            contextWindow = cachedPending.contextWindow,
+                            threadHistory = cachedPending.threadHistory,
+                            selectedModel = cachedPending.selectedModel,
+                            selectedModelOptions = cachedPending.selectedModelOptions,
+                            reportedModelOptions = cachedPending.reportedModelOptions,
+                            selectedRuntimeMode = cachedPending.selectedRuntimeMode,
+                            selectedProviderLocked = cachedPending.selectedProviderLocked,
+                            activeRunId = cachedPending.activeRunId,
+                            canRead = false,
+                            canWrite = false,
+                            canSteer = false,
+                            canStop = false,
+                        )
+                    } else {
+                        effectiveBaseState.copy(
+                            selectedThreadId = pendingOpenId,
+                            messages = emptyList(),
+                            activities = emptyList(),
+                            requests = emptyList(),
+                            unansweredRequestIds = emptySet(),
+                            childApprovals = emptyList(),
+                            runs = emptyList(),
+                            attempts = emptyList(),
+                            subagents = emptyList(),
+                            backgroundWork = emptyList(),
+                            queuedMessages = emptyList(),
+                            queueHeld = false,
+                            runResume = null,
+                            forkPoint = null,
+                            promptSuggestion = null,
+                            threadError = null,
+                            canSteer = false,
+                            canStop = false,
+                            activeRunId = null,
+                            canRead = false,
+                            canWrite = false,
+                            selectedRuntimeMode = null,
+                            selectedModel = null,
+                            selectedModelOptions = emptyMap(),
+                            reportedModelOptions = emptyMap(),
+                            selectedProviderLocked = false,
+                            checkpoints = emptyList(),
+                            threadPullRequests = emptyList(),
+                            selectedThreadHandoff = null,
+                            contextWindow = null,
+                            threadHistory = ThreadHistoryState(threadId = pendingOpenId),
+                        )
+                    }
+                }
             }
             val routeKey = ConversationRouteKey(
                 environmentId = detailState.environment?.id,
                 threadId = if (draft == null) detailState.selectedThreadId else null,
                 draftKey = draft?.let(::draftComposerKey),
             )
-            val snapshotCache = remember { LinkedHashMap<ConversationRouteKey, ClientState>(4) }
             SideEffect {
-                snapshotCache[routeKey] = detailState
-                if (snapshotCache.size > 3) {
-                    val oldest = snapshotCache.keys.firstOrNull { it != routeKey }
-                    if (oldest != null) snapshotCache.remove(oldest)
+                val shouldCache = (pendingOpenId == null && (detailState.messages.isNotEmpty() || detailState.activities.isNotEmpty() || detailState.canRead)) ||
+                    (detailState.selectedThreadId == null && draft != null)
+                if (shouldCache) {
+                    snapshotCache[routeKey] = detailState
+                    while (snapshotCache.size > 24) {
+                        val oldest = snapshotCache.keys.firstOrNull { it != routeKey } ?: break
+                        snapshotCache.remove(oldest)
+                    }
                 }
             }
             val latestSelect by rememberUpdatedState(select)
@@ -3981,20 +4047,56 @@ private fun TrefoilDetailPane(
                 uiScope = uiScope,
                 snackbar = snackbar,
             ) {
+                val useInPlaceSlot = LocalDesktopWindowChrome.current != null
+                val conversationSlotMemory = remember(useInPlaceSlot) {
+                    if (useInPlaceSlot) ConversationSlotMemory() else null
+                }
                 CompositionLocalProvider(
                     LocalTimelineFoldMemo provides bundle.timelineFolds,
                     LocalChangesEntry provides changesEntry,
                     LocalFileLinks provides fileLinks,
                     LocalKnownConversationWidthDp provides knownConversationWidthDp,
+                    LocalConversationSlotMemory provides conversationSlotMemory,
                 ) {
-                    val threadPages = updateTransition(routeKey, label = "conversationThreadTransition")
+                    val lastSlotRef = remember { arrayOf<ConversationPageSlot?>(null) }
+                    val lastMotionRef = remember { arrayOf(TransitionMotion.None) }
+                    val prevSlot = lastSlotRef[0]
+                    val currentMotion = if (prevSlot == null || prevSlot.route == routeKey) {
+                        if (prevSlot != null) lastMotionRef[0] else TransitionMotion.None
+                    } else if (animationsOff) {
+                        TransitionMotion.None
+                    } else {
+                        threadTransitionMotion(
+                            from = prevSlot.route,
+                            to = routeKey,
+                            parentOf = { tid ->
+                                currentThreads.firstOrNull { it.id == tid }
+                                    ?.takeIf { it.relationshipToParent == "subagent" || it.sideChat }
+                                    ?.parentThreadId
+                            },
+                            pushedChild = pushedChildPair,
+                        )
+                    }
+                    val nextGeneration = when {
+                        prevSlot == null -> 0
+                        prevSlot.route == routeKey -> prevSlot.generation
+                        !useInPlaceSlot || currentMotion != TransitionMotion.None -> prevSlot.generation + 1
+                        else -> prevSlot.generation
+                    }
+                    val pageSlot = ConversationPageSlot(routeKey, nextGeneration)
+                    if (prevSlot == null || prevSlot.route != routeKey) {
+                        lastSlotRef[0] = pageSlot
+                        lastMotionRef[0] = currentMotion
+                    }
+                    val threadPages = updateTransition(pageSlot, label = "conversationThreadTransition")
                     val source = threadPages.segment.initialState
                     val destination = threadPages.segment.targetState
                     // Keep the direction stable if the roster refreshes midway through a push or pop.
                     val threadMotion = remember(source, destination, animationsOff) {
-                        if (animationsOff) TransitionMotion.None else threadTransitionMotion(
-                            from = source,
-                            to = destination,
+                        if (animationsOff || source.generation == destination.generation) TransitionMotion.None
+                        else threadTransitionMotion(
+                            from = source.route,
+                            to = destination.route,
                             parentOf = { tid ->
                                 currentThreads.firstOrNull { it.id == tid }
                                     ?.takeIf { it.relationshipToParent == "subagent" || it.sideChat }
@@ -4006,15 +4108,17 @@ private fun TrefoilDetailPane(
                     threadPages.AnimatedContent(
                         modifier = Modifier.fillMaxSize(),
                         transitionSpec = { threadTransitionTransform(threadMotion, animationsOff) },
-                    ) { target ->
-                        val isCurrent = target == routeKey
+                        contentKey = { it.generation },
+                    ) { targetSlot ->
+                        val isCurrent = targetSlot.generation == pageSlot.generation
+                        val target = if (isCurrent) routeKey else targetSlot.route
                         // AnimatedContent retains the outgoing slot for one frame even for ExitTransition.None.
                         // Don't rebuild its timeline, composer and effects when there is no exit to draw.
                         if (!isCurrent && threadMotion == TransitionMotion.None) return@AnimatedContent
                         val sliding = threadMotion == TransitionMotion.Push || threadMotion == TransitionMotion.Pop
                         val front = if (threadMotion == TransitionMotion.Push) destination else source
                         val threadSurface = if (sliding) {
-                            threadPageSlide(target == front, c.hasBackdrop, Modifier.background(c.screenBg))
+                            threadPageSlide(targetSlot.generation == front.generation, c.hasBackdrop, Modifier.background(c.screenBg))
                         } else Modifier.background(c.screenBg)
                         val entering = sliding && isCurrent &&
                             transition.currentState == androidx.compose.animation.EnterExitState.PreEnter
@@ -4105,7 +4209,8 @@ private fun TrefoilDetailPane(
                             actions = phoneDrawerActions,
                             modifier = Modifier.fillMaxSize().then(threadSurface),
                         ) {
-                            bundle.conversationState.SaveableStateProvider(slotKey) {
+                            val saveableSlotKey = if (useInPlaceSlot) "conversation-slot-${targetSlot.generation}" else slotKey
+                            bundle.conversationState.SaveableStateProvider(saveableSlotKey) {
                                 if (twoPane && target.draftKey == null && target.threadId == null) EmptyDetail(
                                     needsYou = if (targetState.connection == ConnectionStatus.Connected) needsYouThreads else emptyList(),
                                     newThreadEnabled = newThreadEnabled,
@@ -5140,6 +5245,11 @@ private class ReferencedEnvIdsMemo {
         return stableCombined
     }
 }
+
+private data class ConversationPageSlot(
+    val route: ConversationRouteKey,
+    val generation: Int,
+)
 
 private fun handleMoveToNextNeedsYou(
     needsYouThreads: List<ThreadSummary>,

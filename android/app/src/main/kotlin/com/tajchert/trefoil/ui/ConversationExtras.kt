@@ -55,6 +55,8 @@ data class ConversationExtrasUi(
     val onForceStopThread: (suspend (threadId: String, runId: String?) -> Result<String>)? = null,
     val onSetTodoBarTucked: ((Boolean) -> Unit)? = null,
     val resolveRollbackTarget: ((ConversationMessage) -> RollbackTarget?)? = null,
+    val rewindableMessageIds: Set<String>? = null,
+    val resolveRewindableMessageIds: (() -> Set<String>)? = null,
     val onRollbackCheckpoint: (suspend (RollbackTarget, Boolean) -> Result<Unit>)? = null,
     val onEditQueuedMessage: ((runId: String, newText: String) -> Unit)? = null,
     val onSearchProjectEntries: (suspend (cwd: String, query: String) -> List<ProjectEntryMatch>)? = null,
@@ -67,6 +69,8 @@ data class ConversationExtrasUi(
 )
 
 internal val LocalConversationExtras = staticCompositionLocalOf { ConversationExtrasUi() }
+
+internal val LocalRewindableMessageIds = compositionLocalOf<Set<String>?> { null }
 
 /** Conversation-scoped fork trigger for completed assistant responses (`thread.fork` from `runId`). */
 internal data class AssistantForkingUi(

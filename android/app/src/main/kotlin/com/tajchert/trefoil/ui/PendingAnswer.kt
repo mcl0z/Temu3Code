@@ -411,25 +411,34 @@ internal fun rememberPendingAnswerController(
     answersPending: Set<String>,
     unansweredRequestIds: Set<String> = emptySet(),
     onReturnedAnswers: (List<String>) -> Unit = {},
+    existingController: PendingAnswerController? = null,
 ): PendingAnswerController {
-    val controller = rememberSaveable(environmentId, composerKey, saver = PendingAnswerControllerSaver) {
+    val controller = existingController ?: rememberSaveable(environmentId, composerKey, saver = PendingAnswerControllerSaver) {
         PendingAnswerController()
     }
     val latestOnReturnedAnswers by rememberUpdatedState(onReturnedAnswers)
-    LaunchedEffect(answersPending) { controller.onPendingUpdated(answersPending) }
-    LaunchedEffect(controller.claimed, answersPending) {
-        while (true) {
-            val waitMs = controller.nextClaimExpiryDelayMs(answersPending = answersPending) ?: break
-            if (waitMs > 0L) delay(waitMs)
-            controller.releaseExpiredClaims(answersPending = answersPending)
+    if (answersPending.isNotEmpty() || controller.claimed.isNotEmpty()) {
+        LaunchedEffect(controller, answersPending) { controller.onPendingUpdated(answersPending) }
+    }
+    if (controller.claimed.isNotEmpty()) {
+        LaunchedEffect(controller, controller.claimed, answersPending) {
+            while (true) {
+                val waitMs = controller.nextClaimExpiryDelayMs(answersPending = answersPending) ?: break
+                if (waitMs > 0L) delay(waitMs)
+                controller.releaseExpiredClaims(answersPending = answersPending)
+            }
         }
     }
-    val listedRequestIds = remember(requests) { requests.mapTo(HashSet()) { it.id } }
-    LaunchedEffect(unansweredRequestIds, listedRequestIds) {
-        val returned = controller.drainUnanswered(unansweredRequestIds)
-        if (returned.isNotEmpty()) latestOnReturnedAnswers(returned)
-        controller.onRequestsUpdated(listedRequestIds)
-        controller.seedInitialAnswers(requests)
+    val hasRequestSyncWork = requests.isNotEmpty() || unansweredRequestIds.isNotEmpty() ||
+        controller.drafts.isNotEmpty() || controller.claimed.isNotEmpty()
+    if (hasRequestSyncWork) {
+        val listedRequestIds = remember(requests) { requests.mapTo(HashSet()) { it.id } }
+        LaunchedEffect(controller, unansweredRequestIds, listedRequestIds) {
+            val returned = controller.drainUnanswered(unansweredRequestIds)
+            if (returned.isNotEmpty()) latestOnReturnedAnswers(returned)
+            controller.onRequestsUpdated(listedRequestIds)
+            controller.seedInitialAnswers(requests)
+        }
     }
     return controller
 }

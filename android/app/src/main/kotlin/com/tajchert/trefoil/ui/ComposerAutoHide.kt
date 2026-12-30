@@ -219,6 +219,14 @@ internal fun SentMessageReveal(
     onProgressChanged: ((Float) -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
+    // Historically settled messages never run an entrance reveal; bypass rememberUpdatedState and Box.
+    // Once a style is observed, latch true so finishing the reveal never unmounts a streaming subtree.
+    val everStyled = remember { booleanArrayOf(style != null) }
+    if (style != null) everStyled[0] = true
+    if (!everStyled[0]) {
+        content()
+        return
+    }
     val latestOnRevealed by rememberUpdatedState(onRevealed)
     val latestOnProgress by rememberUpdatedState(onProgressChanged)
     val activeStyle = if (reducedMotion) null else style

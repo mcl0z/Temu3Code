@@ -2,7 +2,9 @@ package com.tajchert.trefoil.ui
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.tajchert.trefoil.core.session.ComposerDraftStore
@@ -17,11 +19,27 @@ internal class ComposerFolderDrop {
     @Composable
     fun Bind(environmentId: String, composerKey: String, onInsert: (String) -> Boolean) {
         val latest by rememberUpdatedState(onInsert)
-        DisposableEffect(environmentId, composerKey) {
-            val key = environmentId to composerKey
-            val insert: (String) -> Boolean = { latest(it) }
-            editors[key] = insert
-            onDispose { editors.remove(key, insert) }
+        val holder = remember { arrayOfNulls<Pair<Pair<String, String>, (String) -> Boolean>>(1) }
+        SideEffect {
+            val nextKey = environmentId to composerKey
+            val current = holder[0]
+            if (current == null || current.first != nextKey) {
+                if (current != null) {
+                    editors.remove(current.first, current.second)
+                }
+                val insert = current?.second ?: { paths: String -> latest(paths) }
+                holder[0] = nextKey to insert
+                editors[nextKey] = insert
+            }
+        }
+        DisposableEffect(this) {
+            onDispose {
+                val current = holder[0]
+                if (current != null) {
+                    editors.remove(current.first, current.second)
+                    holder[0] = null
+                }
+            }
         }
     }
 }

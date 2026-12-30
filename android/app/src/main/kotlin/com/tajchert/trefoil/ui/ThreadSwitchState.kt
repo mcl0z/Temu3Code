@@ -3,12 +3,17 @@ package com.tajchert.trefoil.ui
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConversationMessage
@@ -513,3 +518,71 @@ internal fun messageMetadataIds(
         }
     }
 }
+
+/**
+ * Per-thread in-memory UI state preserved across in-place conversation switches without tearing down
+ * and recreating the composition tree via a per-thread SaveableStateProvider.
+ */
+@Stable
+internal class ConversationSlotState(initialText: String) {
+    val textHolder: ComposerTextHolder = ComposerTextHolder(initialText)
+    val editedState: MutableState<Boolean> = mutableStateOf(false)
+    val sideNoticeState: MutableState<String?> = mutableStateOf(null)
+    val submittedState: MutableState<String?> = mutableStateOf(null)
+    val submittedAtState: MutableState<String?> = mutableStateOf(null)
+    val submittedFreshContextState: MutableState<Boolean> = mutableStateOf(false)
+    val idsAtSendState: MutableState<ArrayList<String>> = mutableStateOf(arrayListOf())
+    val submissionIdState: MutableState<String?> = mutableStateOf(null)
+    val revisionAtSendState: MutableState<Int> = mutableIntStateOf(0)
+    val sentTextState: MutableState<String> = mutableStateOf("")
+    val submittedStartsTurnState: MutableState<Boolean> = mutableStateOf(true)
+    val sideSubmittedState: MutableState<Boolean> = mutableStateOf(false)
+    val sideRevisionState: MutableState<Int> = mutableIntStateOf(0)
+    val followingState: MutableState<Boolean> = mutableStateOf(true)
+    var scrollIndex: Int = 0
+    var scrollOffset: Int = 0
+    var hasSavedScroll: Boolean = false
+    var warmListState: LazyListState? = null
+    fun getOrCreateWarmListState(initialIndex: Int, initialOffset: Int): LazyListState {
+        warmListState?.let { return it }
+        return timelineListState(initialIndex, initialOffset).also { warmListState = it }
+    }
+    var caretStart: Int = -1
+    var caretEnd: Int = -1
+    val answerController: PendingAnswerController = PendingAnswerController()
+    val userMessagesFingerprintMemo: UserMessagesFingerprintMemo by lazy(LazyThreadSafetyMode.NONE) { UserMessagesFingerprintMemo() }
+    val turnCountMemo: TurnCountMemo by lazy(LazyThreadSafetyMode.NONE) { TurnCountMemo() }
+    val liveTimelineIndexMemo: LiveTimelineIndexMemo by lazy(LazyThreadSafetyMode.NONE) { LiveTimelineIndexMemo() }
+    val timelineWindowMemo: TimelineWindowMemo by lazy(LazyThreadSafetyMode.NONE) { TimelineWindowMemo() }
+    val activeRunStartOrdinalMemo: ActiveRunStartOrdinalMemo by lazy(LazyThreadSafetyMode.NONE) { ActiveRunStartOrdinalMemo() }
+    val messageMetadataIdsMemo: MessageMetadataIdsMemo by lazy(LazyThreadSafetyMode.NONE) { MessageMetadataIdsMemo() }
+    val assistantTurnArtifactMemo: AssistantTurnArtifactMemo by lazy(LazyThreadSafetyMode.NONE) { AssistantTurnArtifactMemo() }
+    val userMessageDeliveryStatusMemo: UserMessageDeliveryStatusMemo by lazy(LazyThreadSafetyMode.NONE) { UserMessageDeliveryStatusMemo() }
+    val shownBeforeSliceMemo: TimelineSliceMemo by lazy(LazyThreadSafetyMode.NONE) { TimelineSliceMemo() }
+    val shownAfterSliceMemo: TimelineSliceMemo by lazy(LazyThreadSafetyMode.NONE) { TimelineSliceMemo() }
+    val beforeTopSpacingsMemo: TimelineTopSpacingsMemo by lazy(LazyThreadSafetyMode.NONE) { TimelineTopSpacingsMemo() }
+    val afterTopSpacingsMemo: TimelineTopSpacingsMemo by lazy(LazyThreadSafetyMode.NONE) { TimelineTopSpacingsMemo() }
+    val assistantMessageCountMemo: AssistantMessageCountMemo by lazy(LazyThreadSafetyMode.NONE) { AssistantMessageCountMemo() }
+    val uniqueKeysBeforeMemo: BeforeTimelineUniqueKeysMemo by lazy(LazyThreadSafetyMode.NONE) { BeforeTimelineUniqueKeysMemo() }
+    val uniqueKeysTailMemo: TimelineUniqueKeysTailMemo by lazy(LazyThreadSafetyMode.NONE) { TimelineUniqueKeysTailMemo() }
+}
+
+internal class ConversationSlotMemory(private val maxEntries: Int = 48) {
+    private val entries = LinkedHashMap<String, ConversationSlotState>(16, 0.75f, true)
+
+    fun getOrCreate(key: String, initialText: () -> String): ConversationSlotState {
+        val existing = entries[key]
+        if (existing != null) return existing
+        val created = ConversationSlotState(initialText())
+        entries[key] = created
+        if (entries.size > maxEntries) {
+            val eldest = entries.keys.firstOrNull()
+            if (eldest != null && eldest != key) entries.remove(eldest)
+        }
+        return created
+    }
+
+    fun getOrNull(key: String): ConversationSlotState? = entries[key]
+}
+
+internal val LocalConversationSlotMemory = staticCompositionLocalOf<ConversationSlotMemory?> { null }

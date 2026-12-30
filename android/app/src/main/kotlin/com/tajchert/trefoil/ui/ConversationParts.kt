@@ -40,8 +40,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
@@ -96,8 +96,10 @@ import com.tajchert.trefoil.core.session.isRewindableUserMessage
 import com.tajchert.trefoil.core.session.sharesRowsExcept
 import com.tajchert.trefoil.ui.diff.LocalChangesEntry
 import com.tajchert.trefoil.ui.diff.OpenInChangesButton
+import com.tajchert.trefoil.ui.adaptive.LazySelectionContainer
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
@@ -466,13 +468,18 @@ internal fun MessageRow(
                     val rewindSlot = Modifier.size(44.dp)
                     val candidate = extras.onRollbackCheckpoint != null && rollbackResolver != null &&
                         !message.runId.isNullOrBlank() && isRewindableUserMessage(message)
-                    // A projection lookup scans history. Never do that work while measuring lazy rows.
-                    // The click handler resolves the current target again before offering rollback.
-                    var available by remember(message, rollbackResolver, onRewind) { mutableStateOf(false) }
-                    if (candidate && onRewind != null && rollbackResolver != null) {
-                        LaunchedEffect(message, rollbackResolver, onRewind) {
-                            available = withContext(Dispatchers.Default) { rollbackResolver(message) != null }
+                    val rewindableIds = LocalRewindableMessageIds.current ?: extras.rewindableMessageIds
+                    val available = if (rewindableIds != null) {
+                        candidate && onRewind != null && message.id in rewindableIds
+                    } else {
+                        // Fallback for unit tests rendering MessageRow without session-level batching.
+                        var legacyAvailable by remember(message, rollbackResolver, onRewind) { mutableStateOf(false) }
+                        if (candidate && onRewind != null && rollbackResolver != null) {
+                            LaunchedEffect(message, rollbackResolver, onRewind) {
+                                legacyAvailable = withContext(Dispatchers.Default) { rollbackResolver(message) != null }
+                            }
                         }
+                        legacyAvailable
                     }
                     if (available && onRewind != null) {
                         TfIconButton(
@@ -551,10 +558,12 @@ private fun AssistantMessageActionBar(
     animateReveal: Boolean = false,
 ) {
     val c = Tf.colors
+    val isDesktop = LocalDesktopWindowChrome.current != null
     val clipboard = LocalClipboardManager.current
     val saveMarkdown = rememberPlatformSaveMarkdown()
     val shareWithTitle = rememberPlatformShareTextWithTitle()
     var copied by remember(message.id) { mutableStateOf(false) }
+    var copyAnimated by remember(message.id) { mutableStateOf(false) }
     var shared by remember(message.id) { mutableStateOf(false) }
     var shareMenuOpen by remember(message.id) { mutableStateOf(false) }
 
@@ -573,68 +582,103 @@ private fun AssistantMessageActionBar(
 
     val animationsOff = rememberAnimationsOff()
     val shouldReveal = animateReveal && !animationsOff
-    val revealProgress = remember(message.id) { Animatable(if (shouldReveal) 0f else 1f) }
-    val revealOffsetPx = with(LocalDensity.current) { 5.dp.toPx() }
-    LaunchedEffect(message.id, shouldReveal) {
-        if (shouldReveal && revealProgress.value < 1f) {
-            revealProgress.animateTo(1f, tween(durationMillis = 180, easing = ComposerEmphasizedDecelerate))
-        } else if (!shouldReveal && revealProgress.value < 1f) {
-            revealProgress.snapTo(1f)
+    val revealModifier = if (shouldReveal) {
+        val revealProgress = remember(message.id) { Animatable(0f) }
+        val revealOffsetPx = with(LocalDensity.current) { 5.dp.toPx() }
+        LaunchedEffect(message.id) {
+            if (revealProgress.value < 1f) {
+                revealProgress.animateTo(1f, tween(durationMillis = 180, easing = ComposerEmphasizedDecelerate))
+            }
         }
+        Modifier.graphicsLayer {
+            val p = revealProgress.value
+            alpha = p
+            translationY = (1f - p) * revealOffsetPx
+        }
+    } else {
+        Modifier
     }
     val copyLabel = tr("Copy response", "复制回复")
     val copyTooltip = if (copied) tr("Copied", "已复制") else copyLabel
-    val copyTint by animateColorAsState(
-        targetValue = if (copied) c.green else c.muted,
-        animationSpec = tween(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate),
-        label = "assistant-copy-tint",
-    )
+    val copyTint = if (copyAnimated) {
+        val animatedTint by animateColorAsState(
+            targetValue = if (copied) c.green else c.muted,
+            animationSpec = tween(durationMillis = if (animationsOff) 0 else 160, easing = ComposerEmphasizedDecelerate),
+            label = "assistant-copy-tint",
+        )
+        animatedTint
+    } else {
+        c.muted
+    }
+
+    val copyContent: @Composable () -> Unit = {
+        if (copyAnimated) {
+            AnimatedContent(
+                targetState = copied,
+                transitionSpec = {
+                    if (animationsOff) {
+                        EnterTransition.None togetherWith ExitTransition.None using null
+                    } else {
+                        (fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+                            scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.72f)) togetherWith
+                            (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.72f)) using null
+                    }
+                },
+                label = "assistant-copy-icon",
+            ) { isCopied ->
+                Icon(
+                    imageVector = if (isCopied) TfIcons.Check else Icons.Default.ContentCopy,
+                    contentDescription = copyLabel,
+                    modifier = Modifier.size(15.dp),
+                    tint = copyTint,
+                )
+            }
+        } else {
+            Icon(
+                imageVector = Icons.Default.ContentCopy,
+                contentDescription = copyLabel,
+                modifier = Modifier.size(15.dp),
+                tint = copyTint,
+            )
+        }
+    }
+    val onCopy: () -> Unit = {
+        clipboard.setText(AnnotatedString(message.text))
+        copyAnimated = true
+        copied = true
+    }
 
     Box(
-        (if (offsetForWide) Modifier.offset(x = (-16).dp) else Modifier)
-            .graphicsLayer {
-                val p = revealProgress.value
-                alpha = p
-                translationY = (1f - p) * revealOffsetPx
-            },
+        (if (offsetForWide) Modifier.offset(x = (-16).dp) else Modifier).then(revealModifier),
     ) {
         Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TfTooltip(copyTooltip) {
-                IconButton(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(message.text))
-                        copied = true
-                    },
-                    modifier = Modifier.handPointer(),
-                ) {
-                    AnimatedContent(
-                        targetState = copied,
-                        transitionSpec = {
-                            if (animationsOff) {
-                                EnterTransition.None togetherWith ExitTransition.None using null
-                            } else {
-                                (fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
-                                    scaleIn(tween(150, easing = ComposerEmphasizedDecelerate), initialScale = 0.72f)) togetherWith
-                                    (fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.72f)) using null
-                            }
-                        },
-                        label = "assistant-copy-icon",
-                    ) { isCopied ->
-                        Icon(
-                            imageVector = if (isCopied) TfIcons.Check else Icons.Default.ContentCopy,
-                            contentDescription = copyLabel,
-                            modifier = Modifier.size(15.dp),
-                            tint = copyTint,
-                        )
+                if (isDesktop) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .handPointer()
+                            .clickable(interactionSource = null, indication = null, role = Role.Button, onClick = onCopy),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        copyContent()
+                    }
+                } else {
+                    IconButton(
+                        onClick = onCopy,
+                        modifier = Modifier.handPointer(),
+                    ) {
+                        copyContent()
                     }
                 }
             }
             if (message.text.isNotBlank()) {
                 Box {
-                    TfIconButton(
+                    AssistantActionIconButton(
+                        isDesktop = isDesktop,
                         icon = if (shared) TfIcons.Check else Icons.Default.Share,
                         label = tr("Share response", "分享回复"),
                         onClick = {
@@ -678,7 +722,8 @@ private fun AssistantMessageActionBar(
             }
             val onCite = LocalAssistantCiting.current.onCite
             if (onCite != null && message.text.isNotBlank()) {
-                TfIconButton(
+                AssistantActionIconButton(
+                    isDesktop = isDesktop,
                     icon = TfIcons.Quote,
                     label = tr("Cite part of this response", "引用此回复片段"),
                     onClick = { onCite(message) },
@@ -705,7 +750,8 @@ private fun AssistantMessageActionBar(
                             WorkingSpinner(size = 14.dp, color = c.accent)
                         }
                     } else {
-                        TfIconButton(
+                        AssistantActionIconButton(
+                            isDesktop = isDesktop,
                             icon = TfIcons.Fork,
                             label = tr("Fork from this response", "从此处分叉会话"),
                             onClick = { forking.onForkFromRun.invoke(forkRunId) },
@@ -718,6 +764,56 @@ private fun AssistantMessageActionBar(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AssistantActionIconButton(
+    isDesktop: Boolean,
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    tint: Color = Color.Unspecified,
+    iconSize: Dp = 15.dp,
+    tooltip: String = label,
+) {
+    if (!isDesktop) {
+        TfIconButton(
+            icon = icon,
+            label = label,
+            onClick = onClick,
+            modifier = modifier,
+            enabled = enabled,
+            tint = tint,
+            iconSize = iconSize,
+            tooltip = tooltip,
+        )
+        return
+    }
+    TfTooltip(tooltip) {
+        Box(
+            modifier = modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .handPointer(enabled)
+                .clickable(
+                    enabled = enabled,
+                    interactionSource = null,
+                    indication = null,
+                    role = Role.Button,
+                    onClick = onClick,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                modifier = Modifier.size(iconSize),
+                tint = tint,
+            )
         }
     }
 }
@@ -985,7 +1081,7 @@ private fun WorkRow(
             val iconModifier = if (wrapLabel) Modifier.padding(top = 1.dp).size(16.dp) else Modifier.size(16.dp)
             if (spinner) WorkingSpinner(size = 16.dp, animated = !rememberAnimationsOff()) else Icon(icon, null, iconModifier, tint = iconTint)
             // Wrapped labels are notices: the whole text is the content, so it stays selectable (e.g. a login command to copy).
-            if (wrapLabel) SelectionContainer(Modifier.weight(1f, fill = false)) { Text(label, style = style, color = labelColor) }
+            if (wrapLabel) LazySelectionContainer(Modifier.weight(1f, fill = false)) { Text(label, style = style, color = labelColor) }
             else Text(label, Modifier.weight(1f, fill = false), style = style, color = labelColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         trailing()
@@ -1099,63 +1195,69 @@ internal fun WorkGroup(
             //      only then switch the header back to the static count summary.
             // Keyed on booleans (not the changing `ToolActivity` instance) so streaming tool deltas never cancel
             // or short-circuit an in-flight transition.
-            var heldRunning by remember(activities.first().id) { mutableStateOf(running) }
-            if (running != null) {
-                heldRunning = running
-            }
-            var branchStage by remember(activities.first().id) {
-                mutableStateOf(if (wantBranch) LiveBranchStage.BranchExpanded else LiveBranchStage.Settled)
-            }
-            val stageTimer = remember(activities.first().id) { Animatable(0f) }
-            LaunchedEffect(live, isTrailingLiveGroup, hasRunning, animationsOff) {
-                suspend fun awaitFrames(durationMs: Int) {
-                    stageTimer.snapTo(0f)
-                    stageTimer.animateTo(1f, tween(durationMs, easing = LinearEasing))
-                }
-                if (animationsOff) {
+            val everLive = remember(activities.first().id) { booleanArrayOf(live || hasRunning) }
+            if (live || hasRunning) everLive[0] = true
+            val effectiveRunning: ToolActivity?
+            val isBranchExpandedStage: Boolean
+            if (!animationsOff && everLive[0]) {
+                var heldRunning by remember(activities.first().id) { mutableStateOf(running) }
+                if (running != null) {
                     heldRunning = running
-                    branchStage = if (wantBranch) LiveBranchStage.BranchExpanded else LiveBranchStage.Settled
-                } else if (wantBranch) {
-                    when (branchStage) {
-                        LiveBranchStage.Settled -> {
-                            branchStage = LiveBranchStage.HeaderLive
-                            awaitFrames(140)
-                            branchStage = LiveBranchStage.BranchExpanded
-                        }
-                        LiveBranchStage.HeaderLive -> {
-                            awaitFrames(140)
-                            branchStage = LiveBranchStage.BranchExpanded
-                        }
-                        LiveBranchStage.BranchExpanded -> Unit
+                }
+                var branchStage by remember(activities.first().id) {
+                    mutableStateOf(if (wantBranch) LiveBranchStage.BranchExpanded else LiveBranchStage.Settled)
+                }
+                val stageTimer = remember(activities.first().id) { Animatable(0f) }
+                LaunchedEffect(live, isTrailingLiveGroup, hasRunning, animationsOff) {
+                    suspend fun awaitFrames(durationMs: Int) {
+                        stageTimer.snapTo(0f)
+                        stageTimer.animateTo(1f, tween(durationMs, easing = LinearEasing))
                     }
-                } else {
-                    when (branchStage) {
-                        LiveBranchStage.BranchExpanded -> {
-                            // Only hold across brief inter-tool gaps while this group is still the trailing live group.
-                            if (live && isTrailingLiveGroup) {
-                                awaitFrames(220)
+                    if (wantBranch) {
+                        when (branchStage) {
+                            LiveBranchStage.Settled -> {
+                                branchStage = LiveBranchStage.HeaderLive
+                                awaitFrames(140)
+                                branchStage = LiveBranchStage.BranchExpanded
                             }
-                            branchStage = LiveBranchStage.HeaderLive
-                            awaitFrames(190)
-                            heldRunning = null
-                            branchStage = LiveBranchStage.Settled
+                            LiveBranchStage.HeaderLive -> {
+                                awaitFrames(140)
+                                branchStage = LiveBranchStage.BranchExpanded
+                            }
+                            LiveBranchStage.BranchExpanded -> Unit
                         }
-                        LiveBranchStage.HeaderLive -> {
-                            awaitFrames(190)
-                            heldRunning = null
-                            branchStage = LiveBranchStage.Settled
-                        }
-                        LiveBranchStage.Settled -> {
-                            heldRunning = null
+                    } else {
+                        when (branchStage) {
+                            LiveBranchStage.BranchExpanded -> {
+                                // Only hold across brief inter-tool gaps while this group is still the trailing live group.
+                                if (live && isTrailingLiveGroup) {
+                                    awaitFrames(220)
+                                }
+                                branchStage = LiveBranchStage.HeaderLive
+                                awaitFrames(190)
+                                heldRunning = null
+                                branchStage = LiveBranchStage.Settled
+                            }
+                            LiveBranchStage.HeaderLive -> {
+                                awaitFrames(190)
+                                heldRunning = null
+                                branchStage = LiveBranchStage.Settled
+                            }
+                            LiveBranchStage.Settled -> {
+                                heldRunning = null
+                            }
                         }
                     }
                 }
-            }
-            val effectiveRunning = when {
-                animationsOff -> running
-                !live && branchStage == LiveBranchStage.Settled -> null
-                branchStage == LiveBranchStage.Settled -> running
-                else -> running ?: heldRunning
+                effectiveRunning = when {
+                    !live && branchStage == LiveBranchStage.Settled -> null
+                    branchStage == LiveBranchStage.Settled -> running
+                    else -> running ?: heldRunning
+                }
+                isBranchExpandedStage = branchStage == LiveBranchStage.BranchExpanded
+            } else {
+                effectiveRunning = running
+                isBranchExpandedStage = wantBranch
             }
             // A running entry outside the live run has an unknown outcome; the header must say so even while the group is collapsed.
             val stale = remember(visible, live) { !live && visible.any { it.isRunning } }
@@ -1163,7 +1265,6 @@ internal fun WorkGroup(
             val unknownOutcome = tr("outcome unknown", "结果未知")
             val label = if (stale) "$base · $unknownOutcome" else base
             val groupStats = remember(visible) { workGroupFileChangeStats(visible) }
-            val isBranchExpandedStage = if (animationsOff) wantBranch else (branchStage == LiveBranchStage.BranchExpanded)
             val branchLines = remember(visible, isBranchExpandedStage, isChinese) {
                 if (isBranchExpandedStage) summarizeWorkGroupBranch(visible) else emptyList()
             }
@@ -1828,7 +1929,7 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
                                 border = BorderStroke(1.dp, c.red.copy(alpha = 0.30f)),
                                 modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
                             ) {
-                                SelectionContainer {
+                                LazySelectionContainer {
                                     Text(
                                         text = err,
                                         style = TrefoilType.meta.copy(fontSize = 12.sp),
@@ -1858,7 +1959,7 @@ private fun WorkEntry(activity: ToolActivity, single: Boolean, live: Boolean, ca
                                     border = BorderStroke(1.dp, c.red.copy(alpha = 0.30f)),
                                     modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
                                 ) {
-                                    SelectionContainer {
+                                    LazySelectionContainer {
                                         Text(
                                             text = err,
                                             style = TrefoilType.meta.copy(fontSize = 12.sp),
@@ -1960,9 +2061,9 @@ private fun CommandWorkEntryDetail(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 activity.fileName?.takeIf { it.isNotBlank() }?.let {
-                    SelectionContainer { Text(it, style = TrefoilType.mono, color = c.muted) }
+                    LazySelectionContainer { Text(it, style = TrefoilType.mono, color = c.muted) }
                 }
-                SelectionContainer {
+                LazySelectionContainer {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         activity.input?.takeIf { it.isNotBlank() }?.let { Text("$ $it", style = code) }
                         if (live?.tailCut == true) {
@@ -2050,7 +2151,7 @@ private fun ProviderRetryDetail(activity: ToolActivity) {
         Modifier.fillMaxWidth().padding(start = if (inNestedBranch) 0.dp else 24.dp, top = 4.dp, bottom = 6.dp),
         verticalAlignment = Alignment.Top,
     ) {
-        SelectionContainer(Modifier.weight(1f)) {
+        LazySelectionContainer(Modifier.weight(1f)) {
             Text(
                 text = text,
                 style = MaterialTheme.typography.bodySmall,
@@ -2350,6 +2451,12 @@ internal fun formatUserMessageForDisplay(message: ConversationMessage): DisplayU
     if (trimmed.isEmpty() || trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
         return DisplayUserMessage(text = message.text)
     }
+    val first = trimmed[0]
+    if (first != '<' && first != '[' &&
+        !((first == 'T' || first == 't') && trimmed.startsWith("The following is a <SYSTEM_MESSAGE>", ignoreCase = true))
+    ) {
+        return DisplayUserMessage(text = message.text)
+    }
     SYSTEM_MESSAGE_ENVELOPE.matchEntire(trimmed)?.let { match ->
         val body = match.groupValues[1].trim().replace(SYSTEM_MESSAGE_HEADER, "").trim()
         if (body.isNotEmpty()) return DisplayUserMessage(text = body, isSystemEnvelope = true)
@@ -2414,7 +2521,7 @@ private fun WorkflowScriptMessageBubble(
             DisclosureAnimatedContent(visible = expanded && script.isNotBlank()) {
                 Column(Modifier.fillMaxWidth()) {
                     HorizontalDivider(color = c.line)
-                    SelectionContainer {
+                    LazySelectionContainer {
                         Text(
                             text = script,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -2514,7 +2621,7 @@ private fun UserMessageBubble(
                 if (displayUser.isSystemEnvelope) {
                     SystemEnvelopeTag()
                 }
-                SelectionContainer {
+                LazySelectionContainer {
                     // A thread reference shows as a chip with its label, never the `t3-context:` link (see UserWords).
                     if (citations.isEmpty()) UserWords(displayUser.text, Modifier)
                     else CitedUserText(displayUser.text, citations, Modifier)
@@ -2525,6 +2632,7 @@ private fun UserMessageBubble(
     }
 
     var expanded by rememberSaveable("user-message-expanded:$messageId") { mutableStateOf(false) }
+    var expandToggled by remember(messageId) { mutableStateOf(false) }
     val bubbleShape = if (expanded) RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp) else RoundedCornerShape(20.dp)
     val toggleLabel = if (expanded) tr("Collapse message", "收起长消息") else tr("Expand message", "展开长消息")
 
@@ -2535,7 +2643,7 @@ private fun UserMessageBubble(
         contentColor = c.text,
         modifier = modifier
             .then(
-                if (animationsOff) Modifier
+                if (animationsOff || !expandToggled) Modifier
                 else Modifier.animateContentSize(animationSpec = TfMotion.ComposerStageSizeSpring),
             )
             .testTag("user-message-bubble"),
@@ -2547,7 +2655,10 @@ private fun UserMessageBubble(
                     .clip(bubbleShape)
                     .focusRing(bubbleShape)
                     .handPointer()
-                    .clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = true }
+                    .clickable(role = Role.Button, onClickLabel = toggleLabel) {
+                        expandToggled = true
+                        expanded = true
+                    }
                     .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2618,7 +2729,10 @@ private fun UserMessageBubble(
                         .clip(headerShape)
                         .focusRing(headerShape)
                         .handPointer()
-                        .clickable(role = Role.Button, onClickLabel = toggleLabel) { expanded = false }
+                        .clickable(role = Role.Button, onClickLabel = toggleLabel) {
+                        expandToggled = true
+                        expanded = false
+                    }
                         .padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2651,7 +2765,7 @@ private fun UserMessageBubble(
                         tint = c.muted,
                     )
                 }
-                SelectionContainer {
+                LazySelectionContainer {
                     if (citations.isEmpty()) UserWords(displayUser.text, Modifier)
                     else CitedUserText(displayUser.text, citations, Modifier)
                 }

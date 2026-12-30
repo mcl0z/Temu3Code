@@ -136,6 +136,44 @@ private const val MIN_WINDOW_HEIGHT = 540
 private const val WINDOW_GEOMETRY_DEBOUNCE_MS = 400L
 private const val DESKTOP_TITLE_BAR_HEIGHT_DP = 38f
 private const val MAC_TRAFFIC_LIGHT_INSET_DP = 76f
+private const val DESKTOP_OVERLAY_PREWARM_DELAY_MS = 800L
+
+private val desktopOverlayClassesPrewarmed = AtomicBoolean(false)
+private val DESKTOP_OVERLAY_PREWARM_TOKEN_CLASSES = arrayOf(
+    "androidx.compose.material3.tokens.ListTokens",
+    "androidx.compose.material3.tokens.MenuTokens",
+    "androidx.compose.material3.tokens.ElevationTokens",
+    "androidx.compose.material3.tokens.ColorSchemeKeyTokens",
+    "androidx.compose.material3.tokens.ShapeKeyTokens",
+    "androidx.compose.material3.tokens.TypographyKeyTokens",
+)
+private val DESKTOP_OVERLAY_PREWARM_CLASSES = arrayOf(
+    "androidx.compose.material3.SkikoMenu_skikoKt",
+    "androidx.compose.material3.MenuKt",
+    "androidx.compose.material3.MenuDefaults",
+    "androidx.compose.material3.DropdownMenuPositionProvider",
+    "androidx.compose.ui.window.Popup_skikoKt",
+    "androidx.compose.ui.window.ComposeSceneLayerMeasurePolicyKt",
+    "androidx.compose.ui.scene.CanvasLayersComposeSceneImpl\$AttachedComposeSceneLayer",
+    "androidx.compose.ui.layout.EmptyLayout_skikoKt",
+    "com.tajchert.trefoil.ui.DesignSystemKt",
+    "com.tajchert.trefoil.ui.ThreadListPartsKt",
+    "com.tajchert.trefoil.ui.ContextWindowMeterKt",
+    "com.tajchert.trefoil.ui.diff.DiffViewerKt",
+)
+
+private fun prewarmDesktopOverlayClasses() {
+    if (!desktopOverlayClassesPrewarmed.compareAndSet(false, true)) return
+    val cl = DesktopAppModel::class.java.classLoader
+        ?: Thread.currentThread().contextClassLoader
+        ?: return
+    for (name in DESKTOP_OVERLAY_PREWARM_TOKEN_CLASSES) {
+        runCatching { Class.forName(name, true, cl) }
+    }
+    for (name in DESKTOP_OVERLAY_PREWARM_CLASSES) {
+        runCatching { Class.forName(name, false, cl) }
+    }
+}
 
 private val IS_MAC_OS: Boolean = System.getProperty("os.name").orEmpty().let {
     it.contains("mac", ignoreCase = true) || it.contains("darwin", ignoreCase = true)
@@ -1064,6 +1102,26 @@ private fun ProvideDesktopLocals(
             onImportImage = model::importThreadIconImage,
         )
     }
+    val threadEnvModeUi = remember(model) {
+        ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
+    }
+    CompositionLocalProvider(
+        LocalCommandOutputStream provides model::commandOutput,
+        LocalThreadIcons provides threadIconStore,
+        LocalPromptTemplates provides promptTemplatesUi,
+        LocalThreadEnvModeUi provides threadEnvModeUi,
+    ) {
+        ProvideDesktopConversationExtras(model) {
+            ProvideDynamicDesktopLocals(model, appUpdateController, content)
+        }
+    }
+}
+
+@Composable
+private fun ProvideDesktopConversationExtras(
+    model: DesktopAppModel,
+    content: @Composable () -> Unit,
+) {
     val conversationExtrasUi = remember(model) {
         ConversationExtrasUi(
             onSetRuntimeMode = model::setRuntimeMode,
@@ -1079,6 +1137,7 @@ private fun ProvideDesktopLocals(
             onForceStopThread = model::forceStopThread,
             onSetTodoBarTucked = model::setTodoBarTucked,
             resolveRollbackTarget = model::resolveRollbackTarget,
+            resolveRewindableMessageIds = model::rewindableUserMessageIds,
             onRollbackCheckpoint = model::rollbackCheckpoint,
             onEditQueuedMessage = model::editQueued,
             onSearchProjectEntries = model::searchProjectEntries,
@@ -1090,18 +1149,7 @@ private fun ProvideDesktopLocals(
             onUnarchiveThread = { target -> model.threadAction(target, com.tajchert.trefoil.core.model.ThreadAction.Unarchive, null) },
         )
     }
-    val threadEnvModeUi = remember(model) {
-        ThreadEnvModeUi(onSetEnvMode = model::setEnvMode)
-    }
-    CompositionLocalProvider(
-        LocalConversationExtras provides conversationExtrasUi,
-        LocalCommandOutputStream provides model::commandOutput,
-        LocalThreadIcons provides threadIconStore,
-        LocalPromptTemplates provides promptTemplatesUi,
-        LocalThreadEnvModeUi provides threadEnvModeUi,
-    ) {
-        ProvideDynamicDesktopLocals(model, appUpdateController, content)
-    }
+    CompositionLocalProvider(LocalConversationExtras provides conversationExtrasUi, content = content)
 }
 
 @Composable
@@ -1388,6 +1436,12 @@ private fun DesktopAppContent(
             if (serverTs > 0L) Triple(envId, thread.id, serverTs) else null
         } else {
             null
+        }
+    }
+    LaunchedEffect(Unit) {
+        delay(DESKTOP_OVERLAY_PREWARM_DELAY_MS)
+        withContext(Dispatchers.IO) {
+            prewarmDesktopOverlayClasses()
         }
     }
     LaunchedEffect(threadVisibleOnScreen, activeThreadReadAnchor) {

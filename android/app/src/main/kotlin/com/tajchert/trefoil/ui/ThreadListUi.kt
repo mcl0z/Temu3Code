@@ -2661,7 +2661,13 @@ internal fun ThreadList(
             val homeList = rememberLazyListState(cacheWindow = remember {
                 LazyLayoutCacheWindow(aheadFraction = 0.5f, behindFraction = 0.25f)
             })
-            LazyColumn(Modifier.fillMaxSize(), state = homeList) {
+            val isHomeListScrolling = remember(homeList) { { homeList.isScrollInProgress } }
+            val hoverGate = remember(homeList) { ThreadListHoverGate() }
+            CompositionLocalProvider(
+                LocalThreadListScrolling provides isHomeListScrolling,
+                LocalThreadListHoverGate provides hoverGate,
+            ) {
+            LazyColumn(Modifier.fillMaxSize().trackThreadListHoverGate(hoverGate), state = homeList) {
                 if (searching && query.isBlank() && activeRecentQueries.isNotEmpty() && !bulkSelection.active) {
                     item(key = "recent-searches", contentType = "recents") {
                         RecentSearchList(
@@ -3297,6 +3303,7 @@ internal fun ThreadList(
                 item(key = "bottom-spacer", contentType = "spacer") {
                     ThreadListBottomSpacer(heightState = listBottomPaddingState)
                 }
+            }
             }
             // The FAB sits at the end; the pill leaves room for it and for the system bars.
             androidx.compose.animation.AnimatedVisibility(

@@ -32,7 +32,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -62,11 +61,15 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
@@ -1771,6 +1774,25 @@ internal class ThreadRowStyles(
 
 internal val LocalThreadRowStyles = staticCompositionLocalOf<ThreadRowStyles?> { null }
 
+/** Lightweight getter indicating whether the enclosing thread list is currently scrolling. */
+internal val LocalThreadListScrolling = staticCompositionLocalOf<(() -> Boolean)?> { null }
+
+/**
+ * List-level hover-card gate for desktop sidebar scrolling.
+ *
+ * Wheel scrolling moves new rows under a stationary cursor and synthesizes
+ * `PointerEventType.Enter` on them; a row-local suppression flag cannot survive that.
+ * Only a real pointer displacement (> 2px) or pointer exit clears [suppressedByScroll].
+ */
+@Stable
+internal class ThreadListHoverGate {
+    var suppressedByScroll by mutableStateOf(false)
+    var lastMoveX: Float = Float.NaN
+    var lastMoveY: Float = Float.NaN
+}
+
+internal val LocalThreadListHoverGate = staticCompositionLocalOf<ThreadListHoverGate?> { null }
+
 @Composable
 internal fun rememberThreadRowStyles(): ThreadRowStyles {
     val metaBase = TrefoilType.meta
@@ -2002,11 +2024,13 @@ internal fun ThreadRow(
     var menuOffset by remember { mutableStateOf(RowMenuOffset) }
     val hasMenu = actionsMenuEnabled && env.environmentId != null && !selectionMode
     val desktopRow = tabletChrome && desktopChrome != null
-    val hover = if (tabletChrome) remember { MutableInteractionSource() } else null
+    val hover = if (tabletChrome && !desktopRow) remember { MutableInteractionSource() } else null
     val hoverState = hover?.collectIsHoveredAsState()
+    val desktopPointer = if (desktopRow) remember(thread.id) { DesktopRowPointerState() } else null
     // The desktop background and hover card observe pointer changes in their own scopes.
-    val hovered = !desktopRow && hoverState?.value == true
+    val hovered = hoverState?.value == true
     val dismissHoverCard = if (desktopRow) remember(thread.id) { mutableStateOf(false) } else null
+    val listScrolling = if (desktopRow) LocalThreadListScrolling.current else null
     val density = LocalDensity.current
     fun openMenu(offset: DpOffset = RowMenuOffset) {
         menuOffset = offset
@@ -2223,6 +2247,7 @@ internal fun ThreadRow(
                         onLongPressSelect?.let { selectFn -> CustomAccessibilityAction(selectActionLabel) { selectFn(); true } },
                     )
                 }
+                .then(if (desktopPointer != null) Modifier.trackDesktopRowPointer(desktopPointer) else Modifier)
                 .then(if (tabletRow && hover != null) Modifier.hoverable(hover) else Modifier)
                 .then(if (tabletChrome && hasMenu) Modifier.pointerInput(density) { openMenuOnSecondaryPress(density) { offset -> openMenu(offset) } } else Modifier)
                 .focusRing().handPointer(rowEnabled).combinedClickable(
@@ -2246,10 +2271,9 @@ internal fun ThreadRow(
                     start = (startInset - tintOuterPad).coerceAtLeast(0.dp),
                     end = (edgeInset - tintOuterPad).coerceAtLeast(0.dp),
                 )
-                if (desktopRow && hover != null && hoverState != null) {
+                if (desktopPointer != null) {
                     DesktopThreadHighlight(
-                        interactions = hover,
-                        hovered = hoverState,
+                        pointer = desktopPointer,
                         enabled = rowEnabled,
                         selected = selected && !selectionMode,
                         checked = selectionMode && checked,
@@ -2640,8 +2664,8 @@ internal fun ThreadRow(
             } else {
                 rowContent()
             }
-            if (dismissHoverCard != null && hoverState != null && !selectionMode && !menu) {
-                DelayedThreadHoverCard(hoverState, dismissHoverCard) {
+            if (dismissHoverCard != null && desktopPointer != null && !selectionMode && !menu) {
+                DelayedThreadHoverCard(desktopPointer, dismissHoverCard, listScrolling) {
                     ThreadHoverCard(
                         title = title,
                         machineName = machineBadgeName,
@@ -2679,12 +2703,153 @@ internal fun ThreadRow(
     }
 }
 
+/** Coroutine-free hover and primary-press state for desktop sidebar rows. */
+@Stable
+private class DesktopRowPointerState {
+    var hovered by mutableStateOf(false)
+    var pressed by mutableStateOf(false)
+    var hoverCardSuppressedAfterScroll by mutableStateOf(false)
+}
+
+private fun Modifier.trackDesktopRowPointer(state: DesktopRowPointerState): Modifier =
+    this.then(DesktopRowPointerElement(state))
+
+private data class DesktopRowPointerElement(
+    val state: DesktopRowPointerState,
+) : ModifierNodeElement<DesktopRowPointerNode>() {
+    override fun create(): DesktopRowPointerNode = DesktopRowPointerNode(state)
+
+    override fun update(node: DesktopRowPointerNode) {
+        node.updateState(state)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "trackDesktopRowPointer"
+        properties["state"] = state
+    }
+}
+
+private class DesktopRowPointerNode(
+    private var state: DesktopRowPointerState,
+) : Modifier.Node(), PointerInputModifierNode {
+
+    fun updateState(next: DesktopRowPointerState) {
+        if (state === next) return
+        state.hovered = false
+        state.pressed = false
+        state.hoverCardSuppressedAfterScroll = false
+        state = next
+    }
+
+    override fun onPointerEvent(
+        pointerEvent: PointerEvent,
+        pass: PointerEventPass,
+        bounds: IntSize,
+    ) {
+        if (pass != PointerEventPass.Initial) return
+        when (pointerEvent.type) {
+            PointerEventType.Enter -> {
+                state.hoverCardSuppressedAfterScroll = false
+                state.hovered = true
+            }
+            PointerEventType.Move -> {
+                if (state.hoverCardSuppressedAfterScroll) {
+                    state.hoverCardSuppressedAfterScroll = false
+                }
+            }
+            PointerEventType.Exit -> {
+                state.hovered = false
+                state.pressed = false
+                state.hoverCardSuppressedAfterScroll = false
+            }
+            PointerEventType.Press -> {
+                if (!pointerEvent.buttons.isSecondaryPressed && pointerEvent.changes.any { it.pressed }) {
+                    state.pressed = true
+                }
+            }
+            PointerEventType.Release -> {
+                if (pointerEvent.changes.none { it.pressed }) {
+                    state.pressed = false
+                }
+            }
+        }
+    }
+
+    override fun onCancelPointerInput() {
+        state.hovered = false
+        state.pressed = false
+        state.hoverCardSuppressedAfterScroll = false
+    }
+
+    override fun onDetach() {
+        state.hovered = false
+        state.pressed = false
+        state.hoverCardSuppressedAfterScroll = false
+    }
+}
+
+/** Coroutine-free list-level observer that suppresses hover cards after scroll until real pointer motion. */
+internal fun Modifier.trackThreadListHoverGate(gate: ThreadListHoverGate): Modifier =
+    this.then(ThreadListHoverGateElement(gate))
+
+private data class ThreadListHoverGateElement(
+    val gate: ThreadListHoverGate,
+) : ModifierNodeElement<ThreadListHoverGateNode>() {
+    override fun create(): ThreadListHoverGateNode = ThreadListHoverGateNode(gate)
+
+    override fun update(node: ThreadListHoverGateNode) {
+        node.gate = gate
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "trackThreadListHoverGate"
+        properties["gate"] = gate
+    }
+}
+
+private class ThreadListHoverGateNode(
+    var gate: ThreadListHoverGate,
+) : Modifier.Node(), PointerInputModifierNode {
+    override fun onPointerEvent(
+        pointerEvent: PointerEvent,
+        pass: PointerEventPass,
+        bounds: IntSize,
+    ) {
+        if (pass != PointerEventPass.Initial) return
+        when (pointerEvent.type) {
+            PointerEventType.Scroll -> {
+                gate.suppressedByScroll = true
+            }
+            PointerEventType.Move -> {
+                val pos = pointerEvent.changes.firstOrNull()?.position ?: return
+                if (gate.lastMoveX.isNaN()) {
+                    gate.lastMoveX = pos.x
+                    gate.lastMoveY = pos.y
+                } else if (
+                    kotlin.math.abs(pos.x - gate.lastMoveX) > 2f ||
+                    kotlin.math.abs(pos.y - gate.lastMoveY) > 2f
+                ) {
+                    gate.lastMoveX = pos.x
+                    gate.lastMoveY = pos.y
+                    gate.suppressedByScroll = false
+                }
+            }
+            PointerEventType.Exit -> {
+                gate.lastMoveX = Float.NaN
+                gate.lastMoveY = Float.NaN
+                gate.suppressedByScroll = false
+            }
+        }
+    }
+
+    override fun onCancelPointerInput() = Unit
+}
+
 /** Keep the first hover animated too. Only this background layer changes opacity, so scrolling
  * over a title never re-records its text, avatar, status or other sibling content on each frame. */
 @Composable
 private fun DesktopThreadHighlight(
-    interactions: MutableInteractionSource,
-    hovered: State<Boolean>,
+    pointer: DesktopRowPointerState,
     enabled: Boolean,
     selected: Boolean,
     checked: Boolean,
@@ -2692,11 +2857,10 @@ private fun DesktopThreadHighlight(
     modifier: Modifier,
 ) {
     val c = Tf.colors
-    val pressed = interactions.collectIsPressedAsState()
     val target = when {
         selected || checked -> 1f
-        enabled && pressed.value -> 0.85f
-        enabled && hovered.value -> 0.55f
+        enabled && pointer.pressed -> 0.85f
+        enabled && pointer.hovered -> 0.55f
         else -> 0f
     }
     // Idle rows have no layer or animation job. Keep the layer until the exit fade settles.
@@ -2705,9 +2869,18 @@ private fun DesktopThreadHighlight(
         null
     } else {
         val animation = remember { Animatable(target) }
-        if (target == 0f && !animation.isRunning && animation.value == 0f) return
-        LaunchedEffect(target) {
-            if (animation.value != target) animation.animateTo(target, tween(110))
+        var lastTarget by remember { mutableFloatStateOf(target) }
+        var animating by remember { mutableStateOf(false) }
+        if (lastTarget != target) {
+            lastTarget = target
+            animating = true
+        }
+        if (target == 0f && !animating) return
+        if (animating) {
+            LaunchedEffect(lastTarget) {
+                if (animation.value != lastTarget) animation.animateTo(lastTarget, tween(110))
+                animating = false
+            }
         }
         animation
     }
@@ -2722,10 +2895,11 @@ private fun DesktopThreadHighlight(
                 val stroke = Stroke(width = 1.dp.toPx())
                 val fill = if (checked) c.accent.copy(alpha = 0.12f) else c.s2
                 val outline = c.line.copy(alpha = 0.85f)
+                val pressOverlay = c.text.copy(alpha = 0.06f)
                 onDrawBehind {
                     drawRoundRect(fill, cornerRadius = radius)
                     if (selected) drawRoundRect(outline, cornerRadius = radius, style = stroke)
-                    if (enabled && pressed.value) drawRoundRect(c.text.copy(alpha = 0.06f), cornerRadius = radius)
+                    if (enabled && pointer.pressed) drawRoundRect(pressOverlay, cornerRadius = radius)
                 }
             },
     )
@@ -2733,15 +2907,28 @@ private fun DesktopThreadHighlight(
 
 @Composable
 private fun DelayedThreadHoverCard(
-    hovered: State<Boolean>,
+    pointer: DesktopRowPointerState,
     dismissed: MutableState<Boolean>,
+    isScrolling: (() -> Boolean)?,
     content: @Composable () -> Unit,
 ) {
-    if (!hovered.value) return
+    if (!pointer.hovered) return
+    val hoverGate = LocalThreadListHoverGate.current
+    if (isScrolling?.invoke() == true) {
+        hoverGate?.suppressedByScroll = true
+        pointer.hoverCardSuppressedAfterScroll = true
+        return
+    }
+    if (hoverGate?.suppressedByScroll == true || pointer.hoverCardSuppressedAfterScroll) return
     var ready by remember(dismissed) { mutableStateOf(false) }
     LaunchedEffect(dismissed) {
         dismissed.value = false
         delay(420L)
+        if (isScrolling?.invoke() == true || hoverGate?.suppressedByScroll == true) {
+            hoverGate?.suppressedByScroll = true
+            pointer.hoverCardSuppressedAfterScroll = true
+            return@LaunchedEffect
+        }
         ready = true
     }
     if (ready && !dismissed.value) content()

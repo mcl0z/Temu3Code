@@ -729,6 +729,58 @@ class ConversationUiTest {
         assertEquals("readers must get a normal viewport", before + 2, measures)
     }
 
+    @Test fun keyboardRiseSettleDoesNotFlashLazyColumnForOneFrame() {
+        val height = mutableStateOf(600)
+        val rising = mutableStateOf(false)
+        lateinit var list: androidx.compose.foundation.lazy.LazyListState
+        compose.setContent {
+            list = androidx.compose.foundation.lazy.rememberLazyListState(initialFirstVisibleItemIndex = 39)
+            val viewport = androidx.compose.runtime.remember(list) {
+                Modifier.followOpeningKeyboard(
+                    opening = { rising.value },
+                    pinned = { androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation { list.canScrollBackward && !list.canScrollForward } },
+                    onSettleShrink = { shrinkPx -> alignLazyListToShrinkBottom(list, shrinkPx) },
+                )
+            }
+            Box(Modifier.width(300.dp).height(height.value.dp).testTag("viewport").then(viewport), propagateMinConstraints = true) {
+                androidx.compose.foundation.lazy.LazyColumn(
+                    state = list,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 72.dp, bottom = 18.dp),
+                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp),
+                ) {
+                    items(40) { idx ->
+                        Box(Modifier.width(280.dp).height(48.dp).testTag("item-$idx"))
+                    }
+                }
+            }
+        }
+        compose.waitForIdle()
+        val bottomPadPx = with(compose.density) { 18.dp.toPx() }
+        fun tailBottom() = compose.onNodeWithTag("item-39").fetchSemanticsNode().boundsInRoot.bottom
+        fun viewportBottom() = compose.onNodeWithTag("viewport").fetchSemanticsNode().boundsInRoot.bottom
+        assertEquals(viewportBottom() - bottomPadPx, tailBottom(), 1.5f)
+
+        // Simulate IME rising across several frames without any bottom-follow effect running.
+        for (step in 1..10) {
+            compose.runOnIdle {
+                rising.value = true
+                height.value = 600 - step * 25
+            }
+            assertEquals("step $step must stay pinned", viewportBottom() - bottomPadPx, tailBottom(), 1.5f)
+        }
+        // Final frame: IME finishes opening (rising -> false) and viewport settles at 350dp.
+        compose.mainClock.autoAdvance = false
+        compose.runOnUiThread { rising.value = false }
+        compose.mainClock.advanceTimeByFrame()
+        assertEquals(
+            "tail must not jump downward on the settle frame when followOpeningKeyboard releases height",
+            viewportBottom() - bottomPadPx,
+            tailBottom(),
+            1.5f,
+        )
+        compose.mainClock.autoAdvance = true
+    }
+
     @Test fun keyboardOpeningKeepsLatestMessageVisibleWhenFollowingTheBottom() {
         val height = shrinkableConversation()
         compose.waitForIdle()

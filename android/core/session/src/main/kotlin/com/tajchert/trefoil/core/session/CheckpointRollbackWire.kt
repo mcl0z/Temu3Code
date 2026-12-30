@@ -173,6 +173,144 @@ fun resolveRollbackTarget(
 }
 
 /**
+ * Batch equivalent of [resolveRollbackTarget] for `(messages, checkpoints)`.
+ * Precomputes run indices and non-stale checkpoint turns once in O(M + C).
+ */
+fun deriveRewindableUserMessageIds(
+    messages: List<ConversationMessage>,
+    checkpoints: List<CheckpointSummary>,
+): Set<String> {
+    if (messages.isEmpty()) return emptySet()
+    val runIndexById = HashMap<String, Int>()
+    var nextRunIndex = 0
+    for (message in messages) {
+        val runId = message.runId?.takeIf(String::isNotBlank) ?: continue
+        if (runId !in runIndexById) {
+            runIndexById[runId] = nextRunIndex++
+        }
+    }
+    if (runIndexById.isEmpty()) return emptySet()
+
+    val nonStaleTurnCounts = HashSet<Int>()
+    for (cp in checkpoints) {
+        if (cp.status != CheckpointStatus.Stale) {
+            nonStaleTurnCounts.add(cp.turnCount)
+        }
+    }
+
+    val rewindable = HashSet<String>()
+    for (message in messages) {
+        if (!isRewindableUserMessage(message)) continue
+        val runId = message.runId?.takeIf(String::isNotBlank) ?: continue
+        val runIndex = runIndexById[runId] ?: continue
+        if (runIndex == 0 || runIndex in nonStaleTurnCounts) {
+            rewindable.add(message.id)
+        }
+    }
+    return rewindable
+}
+
+/**
+ * Batch equivalent of [resolveRollbackTarget] for a full thread [projection] JSON object.
+ * Precomputes unsettled runs, repository scopes, checkpoint turn maps, and available turns
+ * once in O(M + P).
+ */
+fun deriveRewindableUserMessageIds(
+    projection: JsonObject,
+    messages: List<ConversationMessage>,
+): Set<String> {
+    if (messages.isEmpty()) return emptySet()
+
+    val runs = projection.objects("runs")
+    val availableTurns = availableRevertTurnCounts(projection, runs)
+    if (availableTurns != null && availableTurns.isEmpty()) return emptySet()
+
+    val unsettledRunIds = HashSet<String>()
+    for (run in runs) {
+        if (run.string("status") in ROLLBACK_ACTIVE_RUN_STATUSES) {
+            unsettledRunIds.add(run.string("id"))
+        }
+    }
+
+    val repositoryScopeIds = HashSet<String>()
+    for (scope in projection.objects("checkpointScopes")) {
+        if (scope.string("repositoryPath").isNotBlank()) {
+            repositoryScopeIds.add(scope.string("id"))
+        }
+    }
+
+    val rawCheckpoints = projection.objects("checkpoints")
+    val turnCountByRunId = HashMap<String, Int>()
+    var threadStartCheckpoint: JsonObject? = null
+    val lastCheckpointByTurnCount = HashMap<Int, JsonObject>()
+    for (cp in rawCheckpoints) {
+        val status = cp.string("status")
+        if (status !in ROLLBACK_REWINDABLE_WIRE_STATUSES) continue
+        if (cp.string("scopeId") in repositoryScopeIds) continue
+
+        val cpRunId = cp.string("runId")
+        val appRunOrdinal = cp.intField("appRunOrdinal")
+        if (cpRunId.isNotBlank() && appRunOrdinal != null) {
+            turnCountByRunId[cpRunId] = appRunOrdinal
+        }
+        if (appRunOrdinal == null) {
+            if (cp.intField("ordinalWithinScope") == 0) {
+                threadStartCheckpoint = cp
+            }
+        } else {
+            lastCheckpointByTurnCount[appRunOrdinal] = cp
+        }
+    }
+
+    val hasValidThreadStart = threadStartCheckpoint != null &&
+        threadStartCheckpoint.string("id").isNotBlank() &&
+        threadStartCheckpoint.string("scopeId").isNotBlank()
+    val validCheckpointTurns = HashSet<Int>(lastCheckpointByTurnCount.size)
+    for ((turnCount, cp) in lastCheckpointByTurnCount) {
+        if (cp.string("id").isNotBlank() && cp.string("scopeId").isNotBlank()) {
+            validCheckpointTurns.add(turnCount)
+        }
+    }
+
+    val distinctRunIds = ArrayList<String>()
+    val runIndexById = HashMap<String, Int>()
+    for (message in messages) {
+        val runId = message.runId?.takeIf(String::isNotBlank) ?: continue
+        if (runId !in runIndexById) {
+            runIndexById[runId] = distinctRunIds.size
+            distinctRunIds.add(runId)
+        }
+    }
+    if (distinctRunIds.isEmpty()) return emptySet()
+
+    val rewindable = HashSet<String>()
+    for (message in messages) {
+        if (!isRewindableUserMessage(message)) continue
+        val runId = message.runId?.takeIf(String::isNotBlank) ?: continue
+        if (runId in unsettledRunIds) continue
+        val runIndex = runIndexById[runId] ?: continue
+
+        val targetTurnCount = if (runIndex == 0) {
+            if (!hasValidThreadStart) continue
+            0
+        } else {
+            turnCountByRunId[distinctRunIds[runIndex - 1]] ?: continue
+        }
+
+        if (availableTurns != null && targetTurnCount !in availableTurns) continue
+        val hasTargetCheckpoint = if (targetTurnCount == 0) {
+            hasValidThreadStart
+        } else {
+            targetTurnCount in validCheckpointTurns
+        }
+        if (hasTargetCheckpoint) {
+            rewindable.add(message.id)
+        }
+    }
+    return rewindable
+}
+
+/**
  * Builds the `orchestration.dispatchCommand` payload for T3 Code's `checkpoint.rollback` command.
  * Exact wire contract (`packages/contracts/src/orchestrationV2.ts`):
  * `{ type: "checkpoint.rollback", commandId, threadId, scopeId, checkpointId, restoreFiles }`.

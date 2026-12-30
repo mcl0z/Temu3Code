@@ -2504,6 +2504,7 @@ internal class DesktopAppModel(
             Result.failure(error)
         }
     fun resolveRollbackTarget(message: ConversationMessage): RollbackTarget? = client.resolveRollbackTargetFor(message)
+    fun rewindableUserMessageIds(): Set<String> = client.rewindableUserMessageIds()
     suspend fun rollbackCheckpoint(target: RollbackTarget, restoreFiles: Boolean): Result<Unit> =
         try {
             mutationsInFlight.tracked { client.rollbackCheckpoint(target, restoreFiles) }

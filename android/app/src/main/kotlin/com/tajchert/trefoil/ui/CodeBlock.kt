@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 import com.tajchert.trefoil.ui.watch.LocalWatchEnv
 import kotlinx.coroutines.Dispatchers
@@ -73,7 +74,7 @@ import kotlinx.coroutines.withContext
 internal const val CODE_BLOCK_COLLAPSE_THRESHOLD = 18
 internal const val CODE_HIGHLIGHT_ASYNC_THRESHOLD = 180
 internal const val CODE_LINE_HIGHLIGHT_MAX_CHARS = 1_000
-private const val CODE_HIGHLIGHT_CACHE_CAPACITY = 128
+private const val CODE_HIGHLIGHT_CACHE_CAPACITY = 512
 private const val CODE_STREAMING_FADE_MAX_CHARS = 420
 private const val CODE_STREAMING_FADE_MAX_LINES = 16
 
@@ -683,12 +684,13 @@ internal fun CodeBlockCard(
         }
     }
     val plan = rememberCodeCollapsePlan(code, streaming = streaming)
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    var wrapLines by rememberSaveable { mutableStateOf(false) }
+    val isDesktop = LocalDesktopWindowChrome.current != null
+    var expanded by if (isDesktop) remember { mutableStateOf(false) } else rememberSaveable { mutableStateOf(false) }
+    var wrapLines by if (isDesktop) remember { mutableStateOf(false) } else rememberSaveable { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
 
-    LaunchedEffect(copied) {
-        if (copied) {
+    if (copied) {
+        LaunchedEffect(Unit) {
             delay(1_800L)
             copied = false
         }
@@ -818,6 +820,7 @@ internal fun CodeHeaderActionButton(
     compact: Boolean = false,
 ) {
     val c = Tf.colors
+    val isDesktop = LocalDesktopWindowChrome.current != null
     val animationsOff = rememberAnimationsOff()
     val shape = RoundedCornerShape(7.dp)
     val latch = remember { CodeActionAnimationLatch(selected, icon) }
@@ -853,7 +856,13 @@ internal fun CodeHeaderActionButton(
             .background(bg)
             .border(1.dp, borderColor, shape)
             .handPointer()
-            .clickable(role = Role.Button, onClick = onClick)
+            .then(
+                if (isDesktop) {
+                    Modifier.clickable(interactionSource = null, indication = null, role = Role.Button, onClick = onClick)
+                } else {
+                    Modifier.clickable(role = Role.Button, onClick = onClick)
+                },
+            )
             .padding(horizontal = if (compact) 6.dp else 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -900,7 +909,7 @@ internal fun CodeBlockBody(
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
     val layout = LocalConversationLayout.current
-    val codeScroll = rememberScrollState()
+    val codeScroll = if (wrapLines) null else rememberScrollState()
     val isChinese = isChineseLocale()
     val showCollapsed = plan.collapsible && !expanded
     // Performance budget: in collapsed state only build AnnotatedString for the first 18 lines,
@@ -933,7 +942,7 @@ internal fun CodeBlockBody(
         Modifier.fillMaxWidth()
     }
     Box(bodyContainerModifier) {
-        val horizontal = if (wrapLines) Modifier else Modifier
+        val horizontal = if (codeScroll == null) Modifier else Modifier
             .then(if (layout.wide) Modifier.scrollEdgeFades(codeScroll, c.s1, CodeBlockFadeWidth) else Modifier)
             .horizontalScroll(codeScroll)
         // Animate the mask over the laid-out text. Updating spans on every animation
@@ -952,11 +961,16 @@ internal fun CodeBlockBody(
 
     if (plan.collapsible) {
         Box(Modifier.fillMaxWidth().height(1.dp).background(c.line))
-        val chevronRotation = animateFloatAsState(
-            targetValue = if (expanded) 180f else 0f,
-            animationSpec = tween(durationMillis = if (animationsOff) 0 else 180, easing = ComposerEmphasizedDecelerate),
-            label = "code-collapse-chevron",
-        )
+        val targetChevronRotation = if (expanded) 180f else 0f
+        val chevronRotation = if (!animationsOff && userToggledExpand) {
+            animateFloatAsState(
+                targetValue = targetChevronRotation,
+                animationSpec = tween(durationMillis = 180, easing = ComposerEmphasizedDecelerate),
+                label = "code-collapse-chevron",
+            ).value
+        } else {
+            targetChevronRotation
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -978,7 +992,7 @@ internal fun CodeBlockBody(
             Icon(
                 imageVector = TfIcons.ChevronDown,
                 contentDescription = null,
-                modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = chevronRotation.value },
+                modifier = Modifier.size(14.dp).graphicsLayer { rotationZ = chevronRotation },
                 tint = c.accent,
             )
         }

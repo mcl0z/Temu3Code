@@ -7,9 +7,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.hoverable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -36,6 +33,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -49,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ClientState
@@ -999,6 +1004,74 @@ private fun WindowsCaptionControls(
     }
 }
 
+/** Coroutine-free hover and primary-press state for compact desktop chrome buttons. */
+@Stable
+private class HoverFlagState {
+    var hovered by mutableStateOf(false)
+    var pressed by mutableStateOf(false)
+}
+
+private data class HoverFlagElement(
+    val state: HoverFlagState,
+) : ModifierNodeElement<HoverFlagNode>() {
+    override fun create(): HoverFlagNode = HoverFlagNode(state)
+
+    override fun update(node: HoverFlagNode) {
+        node.updateState(state)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "trackHoverFlag"
+    }
+}
+
+private class HoverFlagNode(
+    private var state: HoverFlagState,
+) : Modifier.Node(), PointerInputModifierNode {
+
+    fun updateState(next: HoverFlagState) {
+        if (state === next) return
+        state.hovered = false
+        state.pressed = false
+        state = next
+    }
+
+    override fun onPointerEvent(
+        pointerEvent: PointerEvent,
+        pass: PointerEventPass,
+        bounds: IntSize,
+    ) {
+        if (pass != PointerEventPass.Initial) return
+        when (pointerEvent.type) {
+            PointerEventType.Enter -> state.hovered = true
+            PointerEventType.Exit -> {
+                state.hovered = false
+                state.pressed = false
+            }
+            PointerEventType.Press -> {
+                if (!pointerEvent.buttons.isSecondaryPressed && pointerEvent.changes.any { it.pressed }) {
+                    state.pressed = true
+                }
+            }
+            PointerEventType.Release -> {
+                if (pointerEvent.changes.none { it.pressed }) {
+                    state.pressed = false
+                }
+            }
+        }
+    }
+
+    override fun onCancelPointerInput() {
+        state.hovered = false
+        state.pressed = false
+    }
+
+    override fun onDetach() {
+        state.hovered = false
+        state.pressed = false
+    }
+}
+
 @Composable
 private fun WindowsCaptionButton(
     icon: ImageVector,
@@ -1008,19 +1081,18 @@ private fun WindowsCaptionButton(
     onClick: () -> Unit,
 ) {
     val c = Tf.colors
-    val interaction = remember { MutableInteractionSource() }
-    val hoveredState = interaction.collectIsHoveredAsState()
+    val hoverState = remember { HoverFlagState() }
     val iconPainter = rememberVectorPainter(icon)
     Box(
         Modifier
             .width(46.dp)
             .fillMaxHeight()
             .drawBehind {
-                if (hoveredState.value) drawRect(hoverBg)
+                if (hoverState.hovered) drawRect(hoverBg)
             }
-            .hoverable(interaction)
+            .then(HoverFlagElement(hoverState))
             .handPointer()
-            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+            .clickable(interactionSource = null, indication = null, role = Role.Button, onClickLabel = label, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
@@ -1029,7 +1101,7 @@ private fun WindowsCaptionButton(
                 .size(14.dp)
                 .drawBehind {
                     with(iconPainter) {
-                        draw(size = size, colorFilter = ColorFilter.tint(if (hoveredState.value) hoverTint else c.muted))
+                        draw(size = size, colorFilter = ColorFilter.tint(if (hoverState.hovered) hoverTint else c.muted))
                     }
                 },
         )
@@ -1253,8 +1325,8 @@ private fun DesktopChromeMiniButton(
     onClick: () -> Unit,
 ) {
     val c = Tf.colors
-    val interaction = remember { MutableInteractionSource() }
-    val hoveredState = interaction.collectIsHoveredAsState()
+    val hoverState = remember { HoverFlagState() }
+    val pressColor = c.text.copy(alpha = 0.09f)
     val iconPainter = rememberVectorPainter(icon)
     TfTooltip(label) {
         Box(
@@ -1262,20 +1334,29 @@ private fun DesktopChromeMiniButton(
                 .size(28.dp)
                 .clip(DesktopCompactButtonShape)
                 .drawBehind {
+                    val cornerRadius = CornerRadius(8.dp.toPx())
                     val bg = when {
                         selected -> c.accentSoft
-                        hoveredState.value && enabled -> c.s2.copy(alpha = 0.85f)
+                        hoverState.hovered && enabled -> c.s2.copy(alpha = 0.85f)
                         else -> Color.Transparent
                     }
                     if (bg.alpha > 0f) {
-                        drawRoundRect(color = bg, cornerRadius = CornerRadius(8.dp.toPx()))
+                        drawRoundRect(color = bg, cornerRadius = cornerRadius)
+                    }
+                    if (hoverState.pressed && enabled) {
+                        drawRoundRect(color = pressColor, cornerRadius = cornerRadius)
                     }
                 }
+                .then(HoverFlagElement(hoverState))
                 .focusRing(DesktopCompactButtonShape)
                 .handPointer(enabled)
-                .desktopSidebarClickable(
-                    enabled = enabled, onClickLabel = label, interactionSource = interaction,
-                    hoverColor = Color.Transparent, onClick = onClick,
+                .clickable(
+                    enabled = enabled,
+                    interactionSource = null,
+                    indication = null,
+                    role = Role.Button,
+                    onClickLabel = label,
+                    onClick = onClick,
                 )
                 .semantics {
                     contentDescription = label
@@ -1290,7 +1371,7 @@ private fun DesktopChromeMiniButton(
                         val tint = when {
                             !enabled -> c.muted.copy(alpha = 0.36f)
                             selected -> c.accent
-                            hoveredState.value -> c.text
+                            hoverState.hovered -> c.text
                             else -> c.muted
                         }
                         with(iconPainter) {

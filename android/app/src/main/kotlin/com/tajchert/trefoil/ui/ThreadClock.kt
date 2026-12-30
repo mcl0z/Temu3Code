@@ -4,7 +4,6 @@ import androidx.compose.runtime.*
 import com.tajchert.trefoil.core.model.ThreadSummary
 import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import com.tajchert.trefoil.ui.platform.platformElapsedRealtime
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlin.coroutines.coroutineContext
@@ -52,12 +51,12 @@ internal fun rememberThreadWorkClock(ticking: Boolean, startedAt: Long? = null):
         startedAt?.let { maxOf(it, System.currentTimeMillis()) - platformElapsedRealtime() }
     }
     fun readClock() = if (offset != null) offset + platformElapsedRealtime() else System.currentTimeMillis()
-    var clock by remember(ticking, startedAt) { mutableLongStateOf(readClock()) }
-    PlatformForegroundEffect(ticking, startedAt) {
+    if (!ticking) return remember(startedAt) { readClock() }
+    var clock by remember(startedAt) { mutableLongStateOf(readClock()) }
+    PlatformForegroundEffect(startedAt) {
         do {
             val now = readClock()
             clock = now
-            if (!ticking) awaitCancellation()
             delay(nextThreadClockDelay(now - (startedAt ?: 0L), true, emptyList()))
         } while (coroutineContext.isActive)
     }

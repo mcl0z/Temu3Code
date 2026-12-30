@@ -542,6 +542,8 @@ fun TfIconPill(icon: ImageVector, onClick: () -> Unit, contentDescription: Strin
 /**
  * Backdrop-safe dropdown menu: defaults to [TrefoilColors.sheet] with a subtle hairline border so custom
  * frosted-glass wallpapers never bleed illegible text through the popup container.
+ * Applies a safe fallback width range after [modifier] so callers with explicit width/widthIn keep their own bounds
+ * while unbounded menus stay constrained instead of measuring freely across the full window width.
  */
 @Composable
 fun TfDropdownMenu(
@@ -554,10 +556,13 @@ fun TfDropdownMenu(
     border: BorderStroke? = BorderStroke(1.dp, Tf.colors.line),
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    var everExpanded by remember { mutableStateOf(expanded) }
+    if (expanded) everExpanded = true
+    if (!everExpanded) return
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismissRequest,
-        modifier = modifier,
+        modifier = modifier.widthIn(min = 200.dp, max = 330.dp),
         offset = offset,
         shape = shape,
         containerColor = containerColor,

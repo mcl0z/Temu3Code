@@ -9,6 +9,7 @@ import com.tajchert.trefoil.ui.platform.PlatformForegroundEffect
 import com.tajchert.trefoil.ui.platform.platformKeyRepeatCount
 import com.tajchert.trefoil.ui.platform.platformReadClipboardAttachmentPaths
 import com.tajchert.trefoil.ui.platform.rememberPlatformMultiFilePicker
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import com.tajchert.trefoil.ui.shell.RegisterShortcut
 import com.tajchert.trefoil.ui.shell.ShortcutId
 import com.tajchert.trefoil.ui.shell.alternateFollowUp
@@ -55,6 +56,8 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import kotlinx.coroutines.channels.Channel
+import androidx.compose.ui.focus.FocusProperties
+import androidx.compose.ui.focus.FocusPropertiesModifierNode
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -64,8 +67,16 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.node.SemanticsModifierNode
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.node.invalidateSemantics
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -112,6 +123,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.Outline
@@ -139,6 +151,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.constrainHeight
@@ -149,6 +162,7 @@ import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -181,7 +195,7 @@ import com.tajchert.trefoil.ui.adaptive.focusRing
 internal fun draftComposerKey(draft: ThreadDraft) = "draft:${draft.projectId}:${draft.threadId}"
 
 @Stable
-private class ComposerTextHolder(
+internal class ComposerTextHolder(
     initialText: String,
     initialRevision: Int = 0,
     initialAnswersSinceSend: List<String> = emptyList(),
@@ -336,6 +350,788 @@ private fun TimelineViewport(
 ) {
     Box(Modifier.fillMaxSize().then(viewport), propagateMinConstraints = true) {
         LazyColumn(modifier, state = state, contentPadding = contentPadding, content = content)
+    }
+}
+
+private const val DESKTOP_WARM_TIMELINE_SLOTS = 10
+
+@Stable
+private data class WarmTimelineRenderState(
+    val threadId: String?,
+    val entries: List<ConversationEntry>,
+    val shownBefore: List<ConversationEntry>,
+    val shownAfter: List<ConversationEntry>,
+    val beforeSpacings: List<Dp>,
+    val afterSpacings: List<Dp>,
+    val uniqueKeys: TimelineUniqueKeys,
+    val metadataIds: Set<String>,
+    val userDeliveryStatuses: Map<String, UserMessageDeliveryStatus>,
+    val assistantTurnArtifacts: Map<String, List<RemoteFileReference>>,
+    val liveTurn: LiveTurnLayout,
+    val hasEarlier: Boolean,
+    val historyRow: HistoryRowState?,
+    val historyMessage: String?,
+    val trailingLiveGroupKey: String?,
+    val hasVisibleBefore: Boolean,
+    val hasVisibleAfter: Boolean,
+    val hasVisibleEntries: Boolean,
+    val showStreamingIndicator: Boolean,
+    val connectedWhenNeeded: Boolean,
+    val offlineEmptyWhenEmpty: Boolean,
+    val syncingEmptyWhenEmpty: Boolean,
+    val syncingLabelWhenEmpty: String,
+    val threadError: String?,
+    val optimisticMessage: ConversationMessage?,
+    val optimisticMessageId: String?,
+    val optimisticStartsTurn: Boolean,
+    val optimisticDeliveryStatus: UserMessageDeliveryStatus,
+    val providerStartingUi: ProviderStartingUi?,
+    val unifiedLiveStatus: LiveStatusSnapshot?,
+    val lastThinkingStatusValue: LiveStatusSnapshot?,
+    val showThinkingItem: Boolean,
+    val workingHeaderEntranceKey: String,
+    val thinkingEntranceKey: String,
+    val headerAt: Int?,
+    val headerKeyBase: String?,
+    val turnStartedAt: Long?,
+    val list: LazyListState,
+    val followingState: MutableState<Boolean>,
+    val sidePadding: Dp,
+    val listTopPad: Dp,
+    val listBottomPad: Dp,
+    val isWatchMode: Boolean,
+    val readOnly: Boolean,
+    val reducedMotion: Boolean,
+    val threadShareTitle: String?,
+    val draft: ThreadDraft?,
+    val project: Project?,
+    val activeRunId: String?,
+    val runs: List<ConversationRun>,
+    val requests: List<RuntimeRequest>,
+    val models: List<ModelOption>,
+    val effectiveAgents: List<Subagent>,
+    val backgroundWork: BackgroundWorkUi?,
+    val backgroundWorkLive: Boolean,
+    val compactionNeedsSyntheticDivider: Boolean,
+    val lastMessageId: String?,
+    val activeRunStartOrdinal: Int?,
+    val turnEnded: Boolean,
+    val streaming: Boolean,
+    val providerSubagent: Boolean,
+    val entranceSnapshot: OptimisticHandoffResult,
+    val forkReplyMessageId: String?,
+    val forkReplyEnabled: Boolean,
+    val forkReplyInFlight: Boolean,
+    val canCite: Boolean,
+    val canForkFromRun: Boolean,
+    val forkBusyRunId: String?,
+    val canRewind: Boolean,
+    val rewindableIds: Set<String>?,
+    val sideChats: List<ThreadSummary>,
+    val hasOpenThread: Boolean,
+    val fileLinksUseLocal: Boolean,
+    val fileLinksHasParent: Boolean,
+    val fileLinksWorkspaceCwd: String?,
+    val fileLinksHasViewer: Boolean,
+    val fileLinksCheckpoints: List<ThreadCheckpoint>,
+    val fileLinksHostPreviewEnabled: Boolean,
+    val commandOutputs: CommandOutputConversation?,
+    val handoffMachineNames: Map<String, String>,
+    val canInteractRequestsWhenPresent: Boolean,
+    val canLoadActivityWhenPresent: Boolean,
+    val canSendWhenRequestsPresent: Boolean,
+    val answersPendingWhenRequestsPresent: Set<String>,
+    val answerRequestWhenRequestsPresent: RuntimeRequest?,
+)
+
+private val EmptyThreadReferenceLinks = ThreadReferenceLinks()
+
+@Stable
+private class WarmTimelineCallbacks {
+    var onLoadEarlier: () -> Unit = {}
+    var onRetryHistory: () -> Unit = {}
+    var onRetryThread: (() -> Unit)? = null
+    var onOpenThread: ((String) -> Unit)? = null
+    var onOpenAgents: (() -> Unit)? = null
+    var onRespond: (String, String, Map<String, List<String>>) -> Unit = { _, _, _ -> }
+    var onLoadActivity: (String) -> Unit = {}
+    var onCiteMessage: ((ConversationMessage) -> Unit)? = null
+    var canGoToCitation: (AssistantCitation) -> Boolean = { false }
+    var onGoToCitation: (AssistantCitation) -> Unit = {}
+    var onForkFromRun: ((String) -> Unit)? = null
+    var onForkReply: (() -> Unit)? = null
+    var onRequestRewind: ((ConversationMessage) -> Unit)? = null
+    var parentFileLinks: FileLinks? = null
+    var onOpenFileDiff: ((TurnFile) -> Unit)? = null
+    var onOpenWorkspaceFile: ((String) -> Unit)? = null
+    var hostFileLinks: FileLinks? = null
+    var answerController: PendingAnswerController? = null
+    var answerHandler: (String, Map<String, List<String>>, Map<String, String>) -> Unit = { _, _, _ -> }
+    var textHolder: ComposerTextHolder? = null
+    var onKeepDisplacedAnswers: () -> Unit = {}
+    var entranceTracker: TimelineEntranceTracker? = null
+    var handoff: HandoffUi = HandoffUi()
+    var keyboardDismissConnection: NestedScrollConnection? = null
+    var autoHideConnection: ComposerAutoHideConnection? = null
+    var imeOpening: (() -> Boolean)? = null
+}
+
+@Stable
+private class WarmTimelineSlot(
+    val key: String,
+    var lastUsedSeq: Long,
+    initialRender: WarmTimelineRenderState,
+) {
+    val renderState: MutableState<WarmTimelineRenderState> = mutableStateOf(initialRender)
+    val thinkingVisibleState: androidx.compose.animation.core.MutableTransitionState<Boolean> =
+        androidx.compose.animation.core.MutableTransitionState(initialRender.unifiedLiveStatus != null)
+    val lastThinkingStatus: MutableState<LiveStatusSnapshot?> = mutableStateOf(initialRender.unifiedLiveStatus)
+    val entranceArmedRef: BooleanArray = booleanArrayOf(true)
+    val entranceArmedProvider: () -> Boolean = { entranceArmedRef[0] }
+}
+
+private data class WarmSlotParkingElement(
+    val active: Boolean,
+) : ModifierNodeElement<WarmSlotParkingNode>() {
+    override fun create(): WarmSlotParkingNode = WarmSlotParkingNode(active = active)
+
+    override fun update(node: WarmSlotParkingNode) {
+        node.update(active)
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "warmSlotParking"
+        properties["active"] = active
+    }
+}
+
+private class WarmSlotParkingNode(
+    var active: Boolean,
+) : Modifier.Node(),
+    DrawModifierNode,
+    PointerInputModifierNode,
+    SemanticsModifierNode,
+    FocusPropertiesModifierNode {
+
+    fun update(active: Boolean) {
+        if (this.active != active) {
+            this.active = active
+            invalidateDraw()
+            invalidateSemantics()
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
+        if (active) drawContent()
+    }
+
+    override fun onPointerEvent(
+        pointerEvent: PointerEvent,
+        pass: PointerEventPass,
+        bounds: IntSize,
+    ) {
+        if (!active && pass == PointerEventPass.Initial) {
+            pointerEvent.changes.forEach { it.consume() }
+        }
+    }
+
+    override fun onCancelPointerInput() = Unit
+
+    override val shouldClearDescendantSemantics: Boolean
+        get() = !active
+
+    override fun SemanticsPropertyReceiver.applySemantics() = Unit
+
+    override fun applyFocusProperties(focusProperties: FocusProperties) {
+        focusProperties.canFocus = active
+    }
+}
+
+@Composable
+private fun WarmTimelineSlotHost(
+    slot: WarmTimelineSlot,
+    active: Boolean,
+    callbacks: WarmTimelineCallbacks,
+) {
+    val render = slot.renderState.value
+    val list = render.list
+    val latestCallbacks by rememberUpdatedState(callbacks)
+    val latestFollowing by rememberUpdatedState(render.followingState)
+    val proxyUserScrollConnection = remember(list) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val follow = latestFollowing
+                if (source == NestedScrollSource.UserInput && available.y > 0f && follow.value) {
+                    follow.value = false
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                val follow = latestFollowing
+                if (source == NestedScrollSource.UserInput && (consumed.y + available.y) < 0f && !list.canScrollForward) {
+                    follow.value = true
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    val proxyForwardConnection = remember(list) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val dismiss = latestCallbacks.keyboardDismissConnection?.onPreScroll(available, source) ?: Offset.Zero
+                val remaining = available - dismiss
+                val autoHide = latestCallbacks.autoHideConnection?.onPreScroll(remaining, source) ?: Offset.Zero
+                return dismiss + autoHide
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                val dismiss = latestCallbacks.keyboardDismissConnection?.onPostScroll(consumed, available, source) ?: Offset.Zero
+                val autoHide = latestCallbacks.autoHideConnection?.onPostScroll(consumed + dismiss, available - dismiss, source) ?: Offset.Zero
+                return dismiss + autoHide
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                val dismiss = latestCallbacks.keyboardDismissConnection?.onPreFling(available) ?: Velocity.Zero
+                val autoHide = latestCallbacks.autoHideConnection?.onPreFling(available - dismiss) ?: Velocity.Zero
+                return dismiss + autoHide
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                val dismiss = latestCallbacks.keyboardDismissConnection?.onPostFling(consumed, available) ?: Velocity.Zero
+                val autoHide = latestCallbacks.autoHideConnection?.onPostFling(consumed + dismiss, available - dismiss) ?: Velocity.Zero
+                return dismiss + autoHide
+            }
+        }
+    }
+    val slotListModifier = remember(list) {
+        Modifier.fillMaxSize()
+            .nestedScroll(proxyUserScrollConnection)
+            .nestedScroll(proxyForwardConnection)
+    }
+    val slotKeyboardViewport = remember(list, callbacks.imeOpening) {
+        val opening = callbacks.imeOpening
+        if (opening == null) Modifier else Modifier.followOpeningKeyboard(
+            opening = opening,
+            pinned = {
+                latestFollowing.value && !list.isScrollInProgress &&
+                    Snapshot.withoutReadObservation { list.canScrollBackward && !list.canScrollForward }
+            },
+            onSettleShrink = { shrinkPx -> alignLazyListToShrinkBottom(list, shrinkPx) },
+        )
+    }
+    val hostModifier = Modifier
+        .fillMaxSize()
+        .zIndex(if (active) 1f else 0f)
+        .then(WarmSlotParkingElement(active))
+    Box(hostModifier) {
+        ConversationTimelineViewportContent(
+            render = render,
+            callbacks = callbacks,
+            viewportModifier = slotKeyboardViewport,
+            listModifier = slotListModifier,
+            thinkingVisibleState = slot.thinkingVisibleState,
+            lastThinkingStatus = slot.lastThinkingStatus,
+            entranceArmedProvider = slot.entranceArmedProvider,
+        )
+    }
+}
+
+@Composable
+private fun ConversationTimelineViewportContent(
+    render: WarmTimelineRenderState,
+    callbacks: WarmTimelineCallbacks,
+    viewportModifier: Modifier,
+    listModifier: Modifier,
+    thinkingVisibleState: androidx.compose.animation.core.MutableTransitionState<Boolean>,
+    lastThinkingStatus: MutableState<LiveStatusSnapshot?>,
+    entranceArmedProvider: () -> Boolean,
+) {
+    val c = Tf.colors
+    val showTimelineBottomFade by remember(render.list, render.isWatchMode) {
+        derivedStateOf { !render.isWatchMode && render.list.canScrollForward }
+    }
+    val timelineBottomFadeMod = remember(showTimelineBottomFade, c.screenBg) {
+        if (showTimelineBottomFade) Modifier.timelineBottomFade(c.screenBg) else Modifier
+    }
+    val assistantCiting = remember(render.canCite, callbacks) {
+        AssistantCiting(
+            onCite = if (render.canCite) ({ message -> callbacks.onCiteMessage?.invoke(message) }) else null,
+            canGoTo = { citation -> callbacks.canGoToCitation(citation) },
+            goTo = { citation -> callbacks.onGoToCitation(citation) },
+        )
+    }
+    val assistantForking = remember(render.canForkFromRun, render.forkBusyRunId, callbacks) {
+        AssistantForkingUi(
+            busyRunId = render.forkBusyRunId,
+            onForkFromRun = if (render.canForkFromRun) ({ runId -> callbacks.onForkFromRun?.invoke(runId) }) else null,
+        )
+    }
+    val forkReply = remember(render.forkReplyMessageId, render.forkReplyEnabled, render.forkReplyInFlight, callbacks) {
+        val msgId = render.forkReplyMessageId
+        if (msgId == null) null else ForkReply(
+            messageId = msgId,
+            enabled = render.forkReplyEnabled,
+            inFlight = render.forkReplyInFlight,
+            onFork = { callbacks.onForkReply?.invoke() },
+        )
+    }
+    val rewindHandler: ((ConversationMessage) -> Unit)? = remember(render.canRewind, callbacks) {
+        if (render.canRewind) ({ message -> callbacks.onRequestRewind?.invoke(message) }) else null
+    }
+    val referenceLinks = remember(render.sideChats, render.readOnly, render.hasOpenThread, callbacks) {
+        if (render.sideChats.isEmpty()) {
+            EmptyThreadReferenceLinks
+        } else {
+            val byContextId = render.sideChats.associateBy { toComposerContextId("thread", it.id) }
+            ThreadReferenceLinks(
+                resolve = { reference -> byContextId[reference.contextId] },
+                open = if (!render.readOnly && render.hasOpenThread) ({ id -> callbacks.onOpenThread?.invoke(id) }) else null,
+            )
+        }
+    }
+    val conversationFileLinks = remember(
+        render.fileLinksUseLocal,
+        render.fileLinksHasParent,
+        render.fileLinksWorkspaceCwd,
+        render.fileLinksHasViewer,
+        render.fileLinksCheckpoints,
+        render.fileLinksHostPreviewEnabled,
+        callbacks,
+    ) {
+        val base: FileLinks? = when {
+            render.fileLinksUseLocal -> {
+                val cwd = render.fileLinksWorkspaceCwd
+                if (cwd == null) null else FileLinks { href ->
+                    val path = workspaceFileLinkPath(href, cwd) ?: return@FileLinks null
+                    val hasViewer = render.fileLinksHasViewer
+                    val turns = render.fileLinksCheckpoints
+                    if (!hasViewer && findLatestTurnChangingFile(turns, path) == null) return@FileLinks null
+                    val action: () -> Unit = {
+                        val found = findLatestTurnChangingFile(turns, path)
+                        if (found != null) {
+                            val diffOpener = callbacks.onOpenFileDiff
+                            if (diffOpener != null) diffOpener(found) else callbacks.onOpenWorkspaceFile?.invoke(found.path)
+                        } else {
+                            callbacks.onOpenWorkspaceFile?.invoke(path)
+                        }
+                    }
+                    action
+                }
+            }
+            render.fileLinksHasParent -> FileLinks { href -> callbacks.parentFileLinks?.actionFor?.invoke(href) }
+            else -> null
+        }
+        if (!render.fileLinksHostPreviewEnabled) base
+        else FileLinks { href ->
+            base?.actionFor?.invoke(href) ?: hostFileLinkPath(href)?.let {
+                { callbacks.hostFileLinks?.actionFor?.invoke(href)?.invoke(); Unit }
+            }
+        }
+    }
+    CompositionLocalProvider(
+        LocalConversationEntranceArmed provides entranceArmedProvider,
+        LocalAssistantCiting provides assistantCiting,
+        LocalAssistantForking provides assistantForking,
+        LocalForkReply provides forkReply,
+        LocalFileLinks provides conversationFileLinks,
+        LocalThreadReferenceLinks provides referenceLinks,
+        LocalMessageRewind provides rewindHandler,
+        LocalRewindableMessageIds provides render.rewindableIds,
+        LocalActiveThreadId provides render.threadId,
+        LocalCommandOutputConversation provides render.commandOutputs,
+    ) {
+    TimelineViewport(
+        viewport = viewportModifier,
+        modifier = listModifier.then(timelineBottomFadeMod).testTag("conversation-timeline"),
+        state = render.list,
+        contentPadding = PaddingValues(start = render.sidePadding, end = render.sidePadding, top = render.listTopPad),
+    ) {
+        if (render.isWatchMode && render.threadError != null && render.entries.isNotEmpty()) item(key = "thread-error-banner", contentType = "thread-error-banner") {
+            ThreadRetryBanner(render.threadError, "thread-error", { callbacks.onRetryThread?.invoke() })
+        }
+        if (render.threadError != null && render.entries.isEmpty()) item(key = "thread-error-empty", contentType = "thread-error-empty") {
+            Column(Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("thread-error"), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(tr("Couldn't load this conversation", "无法加载此对话"), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                Text(render.threadError, Modifier.padding(top = 6.dp, bottom = 14.dp), style = TrefoilType.preview, color = c.muted, textAlign = TextAlign.Center)
+                OutlinedButton(onClick = { callbacks.onRetryThread?.invoke() }) { Text(tr("Retry", "重试")) }
+            }
+        }
+        if (render.isWatchMode && render.threadError == null && render.syncingEmptyWhenEmpty && render.entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") {
+            LinearProgressIndicator(
+                Modifier.fillMaxWidth().padding(bottom = 8.dp).height(3.dp),
+                color = c.accent,
+                trackColor = c.s2,
+            )
+        }
+        if (render.threadError == null && render.syncingEmptyWhenEmpty && render.entries.isEmpty() && render.activeRunId == null && render.providerStartingUi == null && render.optimisticMessage == null) item(key = "syncing-empty-state", contentType = "syncing-empty-state") {
+            Column(
+                Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-syncing-empty"),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Md3ContainedLoadingIndicator(
+                    containerSize = 48.dp,
+                    indicatorSize = 28.dp,
+                    containerColor = c.accent.copy(alpha = 0.14f),
+                    indicatorColor = c.accent,
+                )
+                Text(
+                    render.syncingLabelWhenEmpty,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = c.text,
+                )
+                Text(
+                    tr("Loading conversation history…", "正在加载对话记录…"),
+                    style = TrefoilType.preview,
+                    color = c.muted,
+                )
+            }
+        }
+        if (render.threadError == null && render.offlineEmptyWhenEmpty && render.entries.isEmpty() && render.activeRunId == null && render.providerStartingUi == null && render.optimisticMessage == null) item(key = "offline-empty-state", contentType = "offline-empty-state") {
+            Column(
+                Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-offline-empty"),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(TfIcons.WifiOff, null, Modifier.size(34.dp), tint = c.muted)
+                Text(
+                    tr("Waiting to reconnect", "尚未连接，等待同步"),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = c.text,
+                )
+                Text(
+                    tr("Reconnect to sync this conversation.", "重新连接后将自动同步对话内容。"),
+                    style = TrefoilType.preview,
+                    color = c.muted,
+                )
+            }
+        }
+        if (render.threadError == null && !render.syncingEmptyWhenEmpty && !render.offlineEmptyWhenEmpty && render.entries.isEmpty() && render.activeRunId == null && render.providerStartingUi == null && render.optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
+            Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                TrefoilMark(Modifier.size(40.dp))
+                Text(
+                    if (render.draft != null) {
+                        render.project?.title?.let { tr("New thread in $it", "在 $it 中新建对话") }
+                            ?: tr("New thread in this project", "在当前项目中新建对话")
+                    } else {
+                        tr("Nothing here yet", "暂无内容")
+                    },
+                    Modifier.padding(top = 18.dp),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    if (render.draft != null) tr("Your first message starts the thread.", "发送首条消息即可开始对话。")
+                    else tr("Send a message to get started.", "发送消息以开始对话。"),
+                    Modifier.padding(top = 6.dp),
+                    style = TrefoilType.preview,
+                    color = c.muted,
+                )
+            }
+        }
+        if (render.hasEarlier) item(key = LOAD_EARLIER_KEY, contentType = "load-earlier") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierTurnsRow(callbacks.onLoadEarlier) } } }
+        else if (render.historyRow != null) item(key = LOAD_HISTORY_KEY, contentType = "load-history") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierHistoryRow(render.historyRow, render.historyMessage, callbacks.onRetryHistory) } } }
+        itemsIndexed(render.shownBefore, key = { idx, _ -> render.uniqueKeys.before[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
+            if (entry is ConversationEntry.Message) {
+                val isAssistant = entry.message.role == "assistant"
+                val aggregatedFiles = if (isAssistant) render.assistantTurnArtifacts[entry.message.id].orEmpty() else null
+                val defer = if (isAssistant) {
+                    aggregatedFiles.isNullOrEmpty()
+                } else {
+                    shouldDeferMessageArtifacts(
+                        message = entry.message,
+                        activeRunId = render.activeRunId,
+                        runs = render.runs,
+                        turnEnded = render.turnEnded,
+                        activeRunStartOrdinal = render.activeRunStartOrdinal,
+                        isTrailingMessage = entry.message.id == render.lastMessageId,
+                    )
+                }
+                val isMoved = entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)
+                val movedMachineName = if (isMoved) {
+                    entry.message.linkedSenderEnvironmentId?.let(render.handoffMachineNames::get)
+                } else null
+                val tracker = callbacks.entranceTracker
+                val entryEntranceStyle = tracker?.styleFor(entry.key, render.entranceSnapshot)
+                TimelineMessageEntryItem(
+                    message = entry.message,
+                    stacked = entry.stacked,
+                    topSpacing = render.beforeSpacings[index],
+                    entranceStyle = entryEntranceStyle,
+                    entranceInitialProgress = tracker?.initialProgressFor(entry.key, entryEntranceStyle, render.entranceSnapshot) ?: 0f,
+                    onEntranceRevealed = if (entryEntranceStyle != null && tracker != null) ({ tracker.markPlayed(entry.key) }) else null,
+                    reducedMotion = render.reducedMotion,
+                    showMetadata = entryShowsMetadata(entry, render.metadataIds) || (render.forkReplyMessageId != null && entry.message.id == render.forkReplyMessageId),
+                    showStreamingIndicator = render.showStreamingIndicator && entry.message.streaming,
+                    deliveryStatus = entryDeliveryStatus(entry, render.userDeliveryStatuses),
+                    shareTitle = render.threadShareTitle,
+                    deferArtifacts = defer,
+                    overrideArtifactFiles = aggregatedFiles,
+                    isMovedDivider = isMoved,
+                    movedMachineName = movedMachineName,
+                    continuesSteer = entry.continuesSteer,
+                )
+            } else {
+                TimelineEntryItem(
+                    entry = entry,
+                    topSpacing = render.beforeSpacings[index],
+                    handoff = callbacks.handoff,
+                    readOnly = render.readOnly,
+                    canInteractRequests = render.canInteractRequestsWhenPresent,
+                    connected = render.connectedWhenNeeded,
+                    selectedThreadId = render.threadId,
+                    activeRunId = render.activeRunId,
+                    providerSubagent = render.providerSubagent,
+                    effectiveAgents = render.effectiveAgents,
+                    canLoadActivity = render.canLoadActivityWhenPresent,
+                    onLoadActivity = callbacks.onLoadActivity,
+                    onOpenThread = callbacks.onOpenThread,
+                    onOpenAgents = callbacks.onOpenAgents,
+                    models = render.models,
+                    isTrailingLiveGroup = entry.key == render.trailingLiveGroupKey,
+                )
+            }
+        }
+        val optimisticPreHeader = render.optimisticMessage?.takeIf { render.optimisticStartsTurn }
+        val optimisticPostTurn = render.optimisticMessage?.takeUnless { render.optimisticStartsTurn }
+        val hasAnyAboveTail = render.hasVisibleEntries || render.optimisticMessage != null
+        optimisticPreHeader?.let { pendingMsg ->
+            item(key = render.uniqueKeys.optimistic ?: pendingMsg.id, contentType = "optimistic-user") {
+                val topPad = if (render.hasVisibleBefore) 18.dp else 0.dp
+                val tracker = callbacks.entranceTracker
+                val pendingEntrance = tracker?.optimisticStyleFor(pendingMsg.id)
+                Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
+                    SentMessageReveal(
+                        style = pendingEntrance,
+                        reducedMotion = render.reducedMotion,
+                        onRevealed = if (pendingEntrance != null && tracker != null) ({ tracker.markPlayed(pendingMsg.id) }) else null,
+                        onProgressChanged = if (pendingEntrance != null && tracker != null) tracker::onOptimisticProgress else null,
+                    ) {
+                        MessageRow(
+                            message = pendingMsg,
+                            stacked = false,
+                            showMetadata = true,
+                            showStreamingIndicator = false,
+                            deliveryStatus = render.optimisticDeliveryStatus,
+                            shareTitle = render.threadShareTitle,
+                            deferArtifacts = false,
+                        )
+                    }
+                }
+            }
+        }
+        if (render.headerAt != null) {
+            val headerKey = render.uniqueKeys.header ?: "working-header"
+            val headerTop = if (render.hasVisibleBefore || optimisticPreHeader != null) 18.dp else 0.dp
+            val headerBottom = if (render.hasVisibleAfter || optimisticPostTurn != null || render.liveTurn.orphanSubagents.isNotEmpty() || render.liveTurn.thinkingLabel != null || render.unifiedLiveStatus != null || render.backgroundWork != null || render.requests.isNotEmpty()) 14.dp else 0.dp
+            // Keep WorkingTurnHeader as a calm "Working…" -> "Working for 0s" divider; provider-starting
+            // branding lives exclusively in the ThinkingRow directly below, preventing duplicate labels & flips.
+            item(key = headerKey, contentType = "working-header") {
+                Box(Modifier.padding(top = headerTop, bottom = headerBottom)) {
+                    ProseBlock {
+                        WorkingTurnHeader(
+                            startedAt = render.turnStartedAt,
+                            startingLabel = null,
+                            lowPower = render.isWatchMode,
+                            entranceKey = render.workingHeaderEntranceKey,
+                        )
+                    }
+                }
+            }
+            itemsIndexed(render.shownAfter, key = { idx, _ -> render.uniqueKeys.after[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
+                if (entry is ConversationEntry.Message) {
+                    val isAssistant = entry.message.role == "assistant"
+                    val aggregatedFiles = if (isAssistant) render.assistantTurnArtifacts[entry.message.id].orEmpty() else null
+                    val defer = if (isAssistant) {
+                        aggregatedFiles.isNullOrEmpty()
+                    } else {
+                        shouldDeferMessageArtifacts(
+                            message = entry.message,
+                            activeRunId = render.activeRunId,
+                            runs = render.runs,
+                            turnEnded = render.turnEnded,
+                            activeRunStartOrdinal = render.activeRunStartOrdinal,
+                            isTrailingMessage = entry.message.id == render.lastMessageId,
+                        )
+                    }
+                    val isMoved = entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)
+                    val movedMachineName = if (isMoved) {
+                        entry.message.linkedSenderEnvironmentId?.let(render.handoffMachineNames::get)
+                    } else null
+                    val tracker = callbacks.entranceTracker
+                    val entryEntranceStyle = tracker?.styleFor(entry.key, render.entranceSnapshot)
+                    TimelineMessageEntryItem(
+                        message = entry.message,
+                        stacked = entry.stacked,
+                        topSpacing = render.afterSpacings[index],
+                        entranceStyle = entryEntranceStyle,
+                        entranceInitialProgress = tracker?.initialProgressFor(entry.key, entryEntranceStyle, render.entranceSnapshot) ?: 0f,
+                        onEntranceRevealed = if (entryEntranceStyle != null && tracker != null) ({ tracker.markPlayed(entry.key) }) else null,
+                        reducedMotion = render.reducedMotion,
+                        showMetadata = entryShowsMetadata(entry, render.metadataIds) || (render.forkReplyMessageId != null && entry.message.id == render.forkReplyMessageId),
+                        showStreamingIndicator = render.showStreamingIndicator && entry.message.streaming,
+                        deliveryStatus = entryDeliveryStatus(entry, render.userDeliveryStatuses),
+                        shareTitle = render.threadShareTitle,
+                        deferArtifacts = defer,
+                        overrideArtifactFiles = aggregatedFiles,
+                        isMovedDivider = isMoved,
+                        movedMachineName = movedMachineName,
+                        continuesSteer = entry.continuesSteer,
+                    )
+                } else {
+                    TimelineEntryItem(
+                        entry = entry,
+                        topSpacing = render.afterSpacings[index],
+                        handoff = callbacks.handoff,
+                        readOnly = render.readOnly,
+                        canInteractRequests = render.canInteractRequestsWhenPresent,
+                        connected = render.connectedWhenNeeded,
+                        selectedThreadId = render.threadId,
+                        activeRunId = render.activeRunId,
+                        providerSubagent = render.providerSubagent,
+                        effectiveAgents = render.effectiveAgents,
+                        canLoadActivity = render.canLoadActivityWhenPresent,
+                        onLoadActivity = callbacks.onLoadActivity,
+                        onOpenThread = callbacks.onOpenThread,
+                        onOpenAgents = callbacks.onOpenAgents,
+                        models = render.models,
+                        isTrailingLiveGroup = entry.key == render.trailingLiveGroupKey,
+                    )
+                }
+            }
+        }
+        optimisticPostTurn?.let { pendingMsg ->
+            item(key = render.uniqueKeys.optimistic ?: pendingMsg.id, contentType = "optimistic-user") {
+                val topPad = when {
+                    render.hasVisibleAfter -> 18.dp
+                    render.headerAt != null -> 4.dp // WorkingTurnHeader bottom (14.dp) + 4.dp = 18.dp
+                    render.hasVisibleEntries -> 18.dp
+                    else -> 0.dp
+                }
+                val tracker = callbacks.entranceTracker
+                val pendingEntrance = tracker?.optimisticStyleFor(pendingMsg.id)
+                Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
+                    SentMessageReveal(
+                        style = pendingEntrance,
+                        reducedMotion = render.reducedMotion,
+                        onRevealed = if (pendingEntrance != null && tracker != null) ({ tracker.markPlayed(pendingMsg.id) }) else null,
+                        onProgressChanged = if (pendingEntrance != null && tracker != null) tracker::onOptimisticProgress else null,
+                    ) {
+                        MessageRow(
+                            message = pendingMsg,
+                            stacked = false,
+                            showMetadata = true,
+                            showStreamingIndicator = false,
+                            deliveryStatus = render.optimisticDeliveryStatus,
+                            shareTitle = render.threadShareTitle,
+                            deferArtifacts = false,
+                        )
+                    }
+                }
+            }
+        }
+        if (render.liveTurn.orphanSubagents.isNotEmpty()) {
+            val orphanTop = when {
+                optimisticPostTurn != null || render.hasVisibleAfter -> 16.dp
+                render.headerAt != null -> 0.dp // WorkingTurnHeader bottom already provides 14.dp
+                hasAnyAboveTail -> 16.dp
+                else -> 0.dp
+            }
+            item(key = "orphan-subagents", contentType = "orphan-subagents") {
+                Box(if (orphanTop > 0.dp) Modifier.padding(top = orphanTop) else Modifier) {
+                    ProseBlock { SubagentGroupRows(render.liveTurn.orphanSubagents, orphanSubagentGroupKey(render.activeRunId, render.liveTurn.orphanSubagents), callbacks.onOpenThread, callbacks.onOpenAgents, render.models) }
+                }
+            }
+        }
+        if (render.compactionNeedsSyntheticDivider) {
+            item(key = "synthetic-compacting", contentType = "synthetic-compacting") {
+                SyntheticCompactionDivider(
+                    hasVisibleEntries = hasAnyAboveTail,
+                    hasVisibleAfter = render.hasVisibleAfter || optimisticPostTurn != null,
+                    headerVisible = render.headerAt != null,
+                )
+            }
+        }
+        if (render.showThinkingItem) {
+            val status = render.unifiedLiveStatus ?: lastThinkingStatus.value ?: render.lastThinkingStatusValue
+            if (status != null) {
+                val thinkingTop = when {
+                    render.liveTurn.orphanSubagents.isNotEmpty() -> 12.dp
+                    optimisticPostTurn != null || render.hasVisibleAfter -> 16.dp
+                    render.headerAt != null -> 0.dp // WorkingTurnHeader bottom already provides 14.dp
+                    hasAnyAboveTail -> 16.dp
+                    else -> 0.dp
+                }
+                item(key = "thinking", contentType = "thinking") {
+                    AnimatedVisibility(
+                        visibleState = thinkingVisibleState,
+                        enter = if (render.reducedMotion) EnterTransition.None else fadeIn(tween(140, easing = ComposerEmphasizedDecelerate)) + expandVertically(tween(160, easing = ComposerEmphasizedDecelerate)),
+                        exit = if (render.reducedMotion) ExitTransition.None else fadeOut(tween(140, easing = ComposerEmphasizedAccelerate)) + shrinkVertically(tween(160, easing = ComposerEmphasizedAccelerate)),
+                    ) {
+                        Box(if (thinkingTop > 0.dp) Modifier.padding(top = thinkingTop) else Modifier) {
+                            ProseBlock {
+                                ThinkingRow(
+                                    label = status.label,
+                                    icon = status.icon ?: TfIcons.Reasoning,
+                                    accent = render.streaming,
+                                    providerDriver = status.providerDriver,
+                                    lowPower = render.isWatchMode,
+                                    entranceKey = render.thinkingEntranceKey,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        render.backgroundWork?.let { work ->
+            val bgTop = when {
+                render.unifiedLiveStatus != null || render.liveTurn.orphanSubagents.isNotEmpty() || optimisticPostTurn != null || render.hasVisibleAfter -> 16.dp
+                render.headerAt != null -> 2.dp // WorkingTurnHeader bottom (14.dp) + 2.dp = 16.dp
+                hasAnyAboveTail -> 18.dp
+                else -> 0.dp
+            }
+            item(key = "background-work", contentType = "background-work") {
+                Box(if (bgTop > 0.dp) Modifier.padding(top = bgTop) else Modifier) {
+                    ProseBlock { BackgroundWorkRow(work, callbacks.onOpenThread, callbacks.onOpenAgents, live = render.backgroundWorkLive, subagents = render.effectiveAgents) }
+                }
+            }
+        }
+        itemsIndexed(render.requests, key = { idx, _ -> render.uniqueKeys.requests[idx] }, contentType = { _, _ -> "request" }) { index, request ->
+            val reqTop = when {
+                index > 0 || render.backgroundWork != null || render.unifiedLiveStatus != null || render.liveTurn.orphanSubagents.isNotEmpty() || optimisticPostTurn != null || render.hasVisibleAfter -> 18.dp
+                render.headerAt != null -> 4.dp // WorkingTurnHeader bottom (14.dp) + 4.dp = 18.dp
+                hasAnyAboveTail -> 18.dp
+                else -> 0.dp
+            }
+            val controller = callbacks.answerController
+            val holder = callbacks.textHolder
+            Box(if (reqTop > 0.dp) Modifier.padding(top = reqTop) else Modifier) {
+                ProseBlock {
+                    if (render.readOnly) ReadOnlyRequestNotice(request)
+                    else if (controller != null && holder != null) ConversationRequestRow(
+                        request = request,
+                        answerController = controller,
+                        canSend = render.canSendWhenRequestsPresent,
+                        answersPending = render.answersPendingWhenRequestsPresent,
+                        answerRequest = render.answerRequestWhenRequestsPresent,
+                        answerHandler = callbacks.answerHandler,
+                        respond = callbacks.onRespond,
+                        onDisplacedAnswers = { displaced ->
+                            holder.displacedAnswers = holder.displacedAnswers + displaced
+                            callbacks.onKeepDisplacedAnswers()
+                        },
+                    )
+                }
+            }
+        }
+        // An out-of-range scroll target is clamped to the START of the last item.
+        // Make the existing bottom padding that item so the first measure lays out
+        // backwards from the end, even when the last reply is taller than the viewport.
+        item(key = "timeline-end", contentType = "timeline-end") {
+            Spacer(Modifier.height(render.listBottomPad))
+        }
+    }
     }
 }
 
@@ -534,16 +1330,25 @@ internal fun Conversation(
     val editorKey = if (isWatchMode) null else currentEnvId?.let { environment ->
         if (draft != null) ComposerDraftKey.NewThread(environment, draft.projectId) else state.selectedThreadId?.let { ComposerDraftKey.Reply(environment, it) }
     }
-    val textHolder = rememberSaveable(state.environment?.id, composerKey, saver = ComposerTextHolderSaver) {
+    val slotMemory = LocalConversationSlotMemory.current
+    val slotMemoryKey = remember(currentEnvId, composerKey) { "${currentEnvId.orEmpty()}:${composerKey.orEmpty()}" }
+    val slotState = remember(slotMemory, slotMemoryKey) {
+        slotMemory?.getOrCreate(slotMemoryKey) {
+            if (isWatchMode) "" else editorKey?.let { composerDrafts.get(it)?.text }.orEmpty()
+        }
+    }
+    val useWarmTimelinePool = LocalDesktopWindowChrome.current != null &&
+        slotMemory != null && slotState != null && !isWatchMode
+    val textHolder = slotState?.textHolder ?: rememberSaveable(state.environment?.id, composerKey, saver = ComposerTextHolderSaver) {
         ComposerTextHolder(if (isWatchMode) "" else editorKey?.let { composerDrafts.get(it)?.text }.orEmpty())
     }
     // The store loads asynchronously: a stored draft that arrives later fills an untouched composer, never one the user edited.
-    var edited by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
+    var edited by if (slotState != null) slotState.editedState else rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
     if (!isWatchMode) {
         ComposerDraftHydrationEffect(editorKey, composerDrafts, textHolder, edited)
     }
     // The last `/side` failure (or a reference that did not fit), shown above the composer until the text is edited again.
-    var sideNotice by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
+    var sideNotice by if (slotState != null) slotState.sideNoticeState else rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     val commandUi = remember(state.environment?.id, composerKey) { ConversationCommandUiState() }
     /** Shows [value]; [stored] is the persisted draft, which keeps sent text while a speculative clear awaits its outcome. */
     fun editTextStoring(value: String, stored: String) {
@@ -568,14 +1373,14 @@ internal fun Conversation(
         }
     }
     fun editText(value: String) = editTextStoring(value, value)
-    var submitted by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
-    var submittedAt by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
-    var submittedFreshContext by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
+    var submitted by if (slotState != null) slotState.submittedState else rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
+    var submittedAt by if (slotState != null) slotState.submittedAtState else rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
+    var submittedFreshContext by if (slotState != null) slotState.submittedFreshContextState else rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(false) }
     // Every message and queued message present at submission: a confirmation must be something new (an older identical one moving into the timeline is not).
-    var idsAtSend by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(arrayListOf<String>()) }
+    var idsAtSend by if (slotState != null) slotState.idsAtSendState else rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(arrayListOf<String>()) }
     // Set for sends on the correlated path: only their own outcome settles them. Restored with the composer, so a send that
     // settled while the conversation was closed is reconciled from the view model's outcomes when it is shown again.
-    var submissionId by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
+    var submissionId by if (slotState != null) slotState.submissionIdState else rememberSaveable(state.environment?.id, composerKey) { mutableStateOf<String?>(null) }
     val moveOnState = remember(state.environment?.id, composerKey) { MoveOnSubmissionHolder() }
     val answerController = rememberPendingAnswerController(
         environmentId = state.environment?.id,
@@ -588,12 +1393,13 @@ internal fun Conversation(
                 textHolder.displacedAnswers = textHolder.displacedAnswers + returned
             }
         },
+        existingController = slotState?.answerController,
     )
     val answerRequest = if (readOnly || draft != null) null else answerModeRequest(state.requests)
-    var revisionAtSend by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(0) }
+    var revisionAtSend by if (slotState != null) slotState.revisionAtSendState else rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(0) }
     // The text of the submission in flight: restored into an emptied, unedited composer if the send turns out to have failed.
-    var sentText by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf("") }
-    var submittedStartsTurn by rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(true) }
+    var sentText by if (slotState != null) slotState.sentTextState else rememberSaveable(state.environment?.id, composerKey) { mutableStateOf("") }
+    var submittedStartsTurn by if (slotState != null) slotState.submittedStartsTurnState else rememberSaveable(state.environment?.id, composerKey) { mutableStateOf(true) }
     var pendingSentEcho by remember(state.environment?.id, composerKey) { mutableStateOf<PendingSentEcho?>(null) }
     val stopPending = stopKey(state.environment?.id, state.selectedThreadId) in stopPendingKeys
     val canSend = state.canWrite && !state.busy
@@ -601,9 +1407,9 @@ internal fun Conversation(
     val workspaceHold = !readOnly && draft == null && workspaceBlocksSending(workspace, state.environment?.id, state.selectedThreadId)
     val messageKey = TimelineSnapshotKey(state.messages)
     val activityKey = TimelineSnapshotKey(state.activities)
-    val followingState = rememberSaveable(currentEnvId, composerKey) { mutableStateOf(true) }
+    val followingState = slotState?.followingState ?: rememberSaveable(currentEnvId, composerKey) { mutableStateOf(true) }
     // A restored reader position refers to the full timeline, never to its four-turn preview.
-    val openedAtEnd = remember(followingState) { Snapshot.withoutReadObservation { followingState.value } }
+    val openedAtEnd = remember(currentEnvId, composerKey) { Snapshot.withoutReadObservation { followingState.value } }
     val deferSlideTimeline = (LocalDeferConversationTimeline.current || enteringChildTransition) && openedAtEnd
     val waveBridge = rememberConversationWaveBridge(
         state = state,
@@ -721,7 +1527,7 @@ internal fun Conversation(
         state.runs.firstOrNull { it.id == state.activeRunId }?.turnEnded == true
     }
     // Shared across compaction & docked-todo resolvers so state.messages is fingerprinted once per frame.
-    val userFpMemo = remember(currentEnvId, composerKey) { UserMessagesFingerprintMemo() }
+    val userFpMemo = slotState?.userMessagesFingerprintMemo ?: remember(currentEnvId, composerKey) { UserMessagesFingerprintMemo() }
     val compactionUi = rememberCompactionUi(
         enabled = !deferSlideTimeline,
         userFpMemo = userFpMemo,
@@ -794,14 +1600,10 @@ internal fun Conversation(
     val sideChats = remember(state.threads, state.selectedThreadId, draft) {
         state.selectedThreadId?.takeIf { draft == null }?.let { sideChatsOf(state.threads, it) }.orEmpty()
     }
-    val referenceLinks = remember(sideChats, onOpenThread, readOnly) {
-        val byContextId = sideChats.associateBy { toComposerContextId("thread", it.id) }
-        ThreadReferenceLinks({ reference -> byContextId[reference.contextId] }, onOpenThread.takeIf { !readOnly })
-    }
     // `/side`: one start at a time. The view model answers with a result for the thread that asked; it settles here only if this composer is still
     // that thread's, otherwise it waits (a composer restored later finds it). A result that is never consumed is replaced by the next start.
-    var sideSubmitted by rememberSaveable(environmentId, composerKey) { mutableStateOf(false) }
-    var sideRevision by rememberSaveable(environmentId, composerKey) { mutableStateOf(0) }
+    var sideSubmitted by if (slotState != null) slotState.sideSubmittedState else rememberSaveable(environmentId, composerKey) { mutableStateOf(false) }
+    var sideRevision by if (slotState != null) slotState.sideRevisionState else rememberSaveable(environmentId, composerKey) { mutableStateOf(0) }
     // Long-press a chip to delete it; offered only while the shell can write (the same gate as the thread actions).
     val deleteSideChat: ((ThreadSummary) -> Unit)? = if (isWatchMode) null else state.environment?.id?.takeIf {
         !readOnly && state.canWriteThreads && state.connection == ConnectionStatus.Connected && !state.busy
@@ -816,42 +1618,50 @@ internal fun Conversation(
     if (!isWatchMode) {
         val openSideChat by rememberUpdatedState(onOpenThread)
         // A flag restored from saved state that this process knows nothing about (process death) will never be answered. Checked once.
-        LaunchedEffect(environmentId, composerKey) { if (sideSubmitted && !sideChat.inFlight && sideChat.result == null) sideSubmitted = false }
-        LaunchedEffect(sideChat.result, sideSubmitted) {
-            val result = sideChat.result
-            if (!sideSubmitted || result == null || result.environmentId != environmentId || result.parentThreadId != state.selectedThreadId) return@LaunchedEffect
-            sideSubmitted = false
-            when (result) {
-                is SideChatResult.Started -> {
-                    if (textHolder.editRevision == sideRevision) editText("") // text typed since is kept
-                    openSideChat?.invoke(result.threadId)
+        if (sideSubmitted) {
+            LaunchedEffect(environmentId, composerKey) { if (sideSubmitted && !sideChat.inFlight && sideChat.result == null) sideSubmitted = false }
+        }
+        if (sideSubmitted && sideChat.result != null) {
+            LaunchedEffect(sideChat.result, sideSubmitted) {
+                val result = sideChat.result
+                if (!sideSubmitted || result == null || result.environmentId != environmentId || result.parentThreadId != state.selectedThreadId) return@LaunchedEffect
+                sideSubmitted = false
+                when (result) {
+                    is SideChatResult.Started -> {
+                        if (textHolder.editRevision == sideRevision) editText("") // text typed since is kept
+                        openSideChat?.invoke(result.threadId)
+                    }
+                    is SideChatResult.Failed -> sideNotice = result.message // the text stays so it can be sent again
                 }
-                is SideChatResult.Failed -> sideNotice = result.message // the text stays so it can be sent again
+                sideChat.consume()
             }
-            sideChat.consume()
         }
         // "Add to chat": the reference goes into this thread's draft once, after the stored draft has loaded, and only into the composer it was meant for.
         val noRoomForReference = tr("There is no room for another reference in this draft.", "当前草稿已没有空间添加更多引用。")
-        LaunchedEffect(threadReferenceInsert, composerDrafts.loaded, draft != null) {
-            val insert = threadReferenceInsert ?: return@LaunchedEffect
-            if (draft != null || readOnly || !composerDrafts.loaded || insert.environmentId != environmentId || insert.parentThreadId != state.selectedThreadId) return@LaunchedEffect
-            val current = if (!edited && textHolder.text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }.orEmpty() else textHolder.text
-            val next = addThreadReference(current, insert.reference, ComposerDraftStore.MAX_TEXT)
-            if (next == null) sideNotice = noRoomForReference else if (next != current) editText(next)
-            onThreadReferenceInserted()
+        if (threadReferenceInsert != null) {
+            LaunchedEffect(threadReferenceInsert, composerDrafts.loaded, draft != null, environmentId, state.selectedThreadId) {
+                val insert = threadReferenceInsert
+                if (draft != null || readOnly || !composerDrafts.loaded || insert.environmentId != environmentId || insert.parentThreadId != state.selectedThreadId) return@LaunchedEffect
+                val current = if (!edited && textHolder.text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }.orEmpty() else textHolder.text
+                val next = addThreadReference(current, insert.reference, ComposerDraftStore.MAX_TEXT)
+                if (next == null) sideNotice = noRoomForReference else if (next != current) editText(next)
+                onThreadReferenceInserted()
+            }
         }
-        LaunchedEffect(pendingFileMention, composerDrafts.loaded, draft != null) {
-            val insert = pendingFileMention ?: return@LaunchedEffect
-            if (draft != null || readOnly || !composerDrafts.loaded || insert.environmentId != environmentId || insert.threadId != state.selectedThreadId) return@LaunchedEffect
-            val current = if (!edited && textHolder.text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }.orEmpty() else textHolder.text
-            val next = com.tajchert.trefoil.ui.files.addFileMention(current, insert.mention, ComposerDraftStore.MAX_TEXT)
-            if (next == null) sideNotice = noRoomForReference else if (next != current) editText(next)
-            onConsumeFileMention?.invoke()
+        if (pendingFileMention != null) {
+            LaunchedEffect(pendingFileMention, composerDrafts.loaded, draft != null, environmentId, state.selectedThreadId) {
+                val insert = pendingFileMention
+                if (draft != null || readOnly || !composerDrafts.loaded || insert.environmentId != environmentId || insert.threadId != state.selectedThreadId) return@LaunchedEffect
+                val current = if (!edited && textHolder.text.isBlank()) editorKey?.let { composerDrafts.get(it)?.text }.orEmpty() else textHolder.text
+                val next = com.tajchert.trefoil.ui.files.addFileMention(current, insert.mention, ComposerDraftStore.MAX_TEXT)
+                if (next == null) sideNotice = noRoomForReference else if (next != current) editText(next)
+                onConsumeFileMention?.invoke()
+            }
         }
         // Survives recomposition and configuration change so the seed is never submitted twice.
-        var seedHandled by rememberSaveable(seedPrompt) { mutableStateOf(false) }
-        LaunchedEffect(seedPrompt, draft != null, seedHandled) {
-            if (seedPrompt != null && draft != null && !seedHandled) {
+        var seedHandled by rememberSaveable(environmentId, composerKey, seedPrompt) { mutableStateOf(false) }
+        if (seedPrompt != null && draft != null && !seedHandled) {
+            LaunchedEffect(environmentId, composerKey, seedPrompt, draft != null, seedHandled) {
                 seedHandled = true
                 textHolder.text = seedPrompt
                 submit(seedPrompt) // if this cannot send (read-only), the text stays in the composer
@@ -872,19 +1682,30 @@ internal fun Conversation(
         }
         // The view model's answer for this submission: accepted (done, whether or not the message shows up yet) or failed (text stays).
         val latestMoveToNextNeedsYou = rememberUpdatedState(LocalSendMoveOn.current.onMoveNext)
-        LaunchedEffect(submissionId, sendOutcomes) {
-            applySendOutcome(submissionId, sendOutcomes, moveOnState, { settle(clear = true) }, { failSubmission() }, latestMoveToNextNeedsYou.value)
+        if (submissionId != null) {
+            LaunchedEffect(submissionId, sendOutcomes) {
+                applySendOutcome(submissionId, sendOutcomes, moveOnState, { settle(clear = true) }, { failSubmission() }, latestMoveToNextNeedsYou.value)
+            }
         }
         // A submission id restored from saved state that this process knows nothing about (process death) will never be answered:
         // settle it as failed, keeping the text so it can be sent again. Checked once when the composer is (re)created.
-        LaunchedEffect(state.environment?.id, composerKey) {
-            val id = submissionId
-            if (id != null && id !in sendOutcomes && id !in sendsInFlight) failSubmission()
+        val restoredSubmissionId = remember(state.environment?.id, composerKey) { submissionId }
+        if (restoredSubmissionId != null) {
+            LaunchedEffect(state.environment?.id, composerKey) {
+                val id = submissionId
+                if (id != null && id !in sendOutcomes && id !in sendsInFlight) failSubmission()
+            }
         }
         // Uncorrelated signals only free a send that has no submission of its own (a new-thread launch).
-        LaunchedEffect(state.error) { if (state.error != null && submissionId == null && submitted != null) failSubmission() }
+        if (state.error != null && submissionId == null && submitted != null) {
+            LaunchedEffect(state.environment?.id, composerKey, state.error) {
+                if (state.error != null && submissionId == null && submitted != null) failSubmission()
+            }
+        }
         // Identical consecutive errors do not retrigger the effect above, so every failed send also emits here.
-        LaunchedEffect(sendFailed) { sendFailed.collect { if (submissionId == null && submitted != null) failSubmission() } }
+        val latestFailSubmission by rememberUpdatedState(::failSubmission)
+        val latestHasUncorrelatedSend by rememberUpdatedState(submissionId == null && submitted != null)
+        LaunchedEffect(sendFailed) { sendFailed.collect { if (latestHasUncorrelatedSend) latestFailSubmission() } }
     }
     val foldMemo = LocalTimelineFoldMemo.current
     val rowMessages = remember(deferSlideTimeline, messageKey) {
@@ -924,8 +1745,10 @@ internal fun Conversation(
         if (draft != null) null else state.findThread(state.selectedThreadId)
     }
     val providerSubagent = thread != null && thread.isProviderNativeSubagentThread()
-    if (!isWatchMode && !providerSubagent && writable && composerDrafts.loaded && currentEnvId != null && composerKey != null) {
+    val latestWritable by rememberUpdatedState(writable)
+    if (!isWatchMode && !providerSubagent && composerDrafts.loaded && currentEnvId != null && composerKey != null) {
         LocalComposerFolderDrop.current?.Bind(currentEnvId, composerKey) { paths ->
+            if (!latestWritable) return@Bind false
             val next = appendFolderPaths(textHolder.text, paths) ?: return@Bind false
             editText(next)
             true
@@ -997,15 +1820,15 @@ internal fun Conversation(
     // persisted): the shell's per-thread SaveableStateProvider would otherwise reopen a thread with old pages showing, so
     // entering or re-entering a thread starts from the latest turns.
     var turnWindow by remember(currentEnvId, composerKey) { mutableStateOf(TurnWindowState()) }
-    val turnCountMemo = remember(currentEnvId, composerKey) { TurnCountMemo() }
+    val turnCountMemo = slotState?.turnCountMemo ?: remember(currentEnvId, composerKey) { TurnCountMemo() }
     val turnCount = remember(turnCountMemo, entriesKey) {
         turnCountMemo.resolve(entries)
     }
-    val liveIndexMemo = remember(currentEnvId, composerKey) { LiveTimelineIndexMemo() }
+    val liveIndexMemo = slotState?.liveTimelineIndexMemo ?: remember(currentEnvId, composerKey) { LiveTimelineIndexMemo() }
     val liveIndex = remember(liveIndexMemo, entriesKey, state.activeRunId, liveTurn.headerIndex) {
         liveIndexMemo.resolve(entries, state.activeRunId, liveTurn.headerIndex)
     }
-    val timelineWindowMemo = remember(currentEnvId, composerKey) { TimelineWindowMemo() }
+    val timelineWindowMemo = slotState?.timelineWindowMemo ?: remember(currentEnvId, composerKey) { TimelineWindowMemo() }
     val window = remember(deferSlideTimeline, timelineWindowMemo, entriesKey, turnWindow, turnCount, liveIndex) {
         val visibleTurnLimit = if (deferSlideTimeline) {
             minOf(SLIDE_PREVIEW_TURNS, turnWindow.visibleTurns(turnCount))
@@ -1021,15 +1844,38 @@ internal fun Conversation(
     val endIndex = shown.size + liveTurn.orphanSubagents.size + state.requests.size + TIMELINE_EXTRA_ITEMS
     // Opening or switching back to a thread that follows its end lays the list out once, already at the end, instead of at
     // the top and again a frame later. A reader's scrolled-up position (not following) is restored as it was.
-    val list = rememberSaveable(
-        currentEnvId,
-        composerKey,
-        saver = followingListSaver { Snapshot.withoutReadObservation { endIndex.takeIf { followingState.value } } },
-    ) {
-        Snapshot.withoutReadObservation {
-            if (followingState.value) timelineListState(endIndex, Int.MAX_VALUE / 2) else timelineListState(0, 0)
+    // When backed by ConversationSlotMemory, reuse a single LazyListState across in-place switches so the LazyColumn
+    // subcomposition pool and list effects stay warm without teardown/recreation.
+    val list = if (useWarmTimelinePool && slotState != null) {
+        remember(slotState) {
+            Snapshot.withoutReadObservation {
+                val initIdx = if (followingState.value) endIndex else if (slotState.hasSavedScroll) slotState.scrollIndex else 0
+                val initOff = if (followingState.value) Int.MAX_VALUE / 2 else if (slotState.hasSavedScroll) slotState.scrollOffset else 0
+                slotState.getOrCreateWarmListState(initIdx, initOff)
+            }
+        }
+    } else if (slotMemory != null) {
+        remember {
+            Snapshot.withoutReadObservation {
+                if (followingState.value) timelineListState(endIndex, Int.MAX_VALUE / 2)
+                else if (slotState != null && slotState.hasSavedScroll) timelineListState(slotState.scrollIndex, slotState.scrollOffset)
+                else timelineListState(0, 0)
+            }
+        }
+    } else {
+        rememberSaveable(
+            currentEnvId,
+            composerKey,
+            saver = followingListSaver { Snapshot.withoutReadObservation { endIndex.takeIf { followingState.value } } },
+        ) {
+            Snapshot.withoutReadObservation {
+                if (followingState.value) timelineListState(endIndex, Int.MAX_VALUE / 2) else timelineListState(0, 0)
+            }
         }
     }
+    val latestFollowingState by rememberUpdatedState(followingState)
+    val lastListSlotKey = remember(list) { arrayOf<String?>(null) }
+    val lastListHadItems = remember(list) { booleanArrayOf(false) }
     val scope = rememberCoroutineScope()
     val nearBottomThresholdPx = with(LocalDensity.current) { if (isWatchMode) 24 else 48.dp.roundToPx() }
     val nearBottom by remember(list, nearBottomThresholdPx) {
@@ -1050,23 +1896,25 @@ internal fun Conversation(
     // whenever "Latest" is visible (user is reading history), auto-follow never yanks the list;
     // when "Latest" is absent (following mode), streaming text & new items stay pinned to the bottom.
     val showJumpToLatest by remember(list, nearBottomThresholdPx) {
-        derivedStateOf { !nearBottom && !followingState.value }
+        derivedStateOf { !nearBottom && !latestFollowingState.value }
     }
     val programmaticScroll = remember(list) { booleanArrayOf(false) }
     // Immediately release auto-follow on the very first upward user drag or mouse-wheel tick so neither a tall trailing
     // message nor a discrete desktop wheel scroll can yank the reader back to the bottom on release.
-    val userScrollFollowConnection = remember(list, followingState) {
+    val userScrollFollowConnection = remember(list) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && available.y > 0f && followingState.value) {
-                    followingState.value = false
+                val follow = latestFollowingState
+                if (source == NestedScrollSource.UserInput && available.y > 0f && follow.value) {
+                    follow.value = false
                 }
                 return Offset.Zero
             }
 
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                val follow = latestFollowingState
                 if (source == NestedScrollSource.UserInput && (consumed.y + available.y) < 0f && !list.canScrollForward) {
-                    followingState.value = true
+                    follow.value = true
                 }
                 return Offset.Zero
             }
@@ -1079,8 +1927,9 @@ internal fun Conversation(
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress to nearBottom }.collect { (scrolling, bottom) ->
             if (scrolling && !programmaticScroll[0]) {
-                if (!bottom) followingState.value = false
-                else if (!list.canScrollForward) followingState.value = true
+                val follow = latestFollowingState
+                if (!bottom) follow.value = false
+                else if (!list.canScrollForward) follow.value = true
             }
         }
     }
@@ -1126,7 +1975,13 @@ internal fun Conversation(
         activeRunId = state.activeRunId,
         hasRequests = state.requests.isNotEmpty(),
         error = state.error,
-        assistantMessageCount = rememberAssistantMessageCount(!deferSlideTimeline, currentEnvId, composerKey, state.messages),
+        assistantMessageCount = rememberAssistantMessageCount(
+            enabled = !deferSlideTimeline,
+            environmentId = currentEnvId,
+            composerKey = composerKey,
+            messages = state.messages,
+            memoOverride = slotState?.assistantMessageCountMemo,
+        ),
         scopeKey = "$currentEnvId:$composerKey",
     )
     val sendStarting = sendStartingBridge.active
@@ -1183,16 +2038,45 @@ internal fun Conversation(
     val headerSyncLabel = if (state.connection == ConnectionStatus.Connected) tr("Syncing…", "正在同步…") else conversationSyncLabelNow
     val holdLazyForSyncEmpty = entries.isEmpty() && conversationSyncingNow && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null
     val deferLazyMount = holdLazyForSyncEmpty
-    val activeRunStartOrdinalMemo = remember(currentEnvId, composerKey) { ActiveRunStartOrdinalMemo() }
+    val activeRunStartOrdinalMemo = slotState?.activeRunStartOrdinalMemo ?: remember(currentEnvId, composerKey) { ActiveRunStartOrdinalMemo() }
     val activeRunStartOrdinal = remember(deferSlideTimeline, activeRunStartOrdinalMemo, state.activeRunId, state.runs, messageKey, activityKey) {
         if (deferSlideTimeline) null else activeRunStartOrdinalMemo.resolve(state.activeRunId, state.runs, state.messages, state.activities)
     }
     val lastMessage = state.messages.lastOrNull()
     val lastMessageId = lastMessage?.id
     val autoFollowSignals = remember(list) { Channel<Unit>(Channel.CONFLATED) }
-    val previewMounted = remember(list) { booleanArrayOf(false) }
-    val previousTail = remember(list) { arrayOf(lastMessage) }
+    val previewMounted = remember(currentEnvId, composerKey) { booleanArrayOf(false) }
+    val previousTail = remember(currentEnvId, composerKey) { arrayOf(lastMessage) }
     SideEffect {
+        val prevKey = lastListSlotKey[0]
+        val switchedInPlace = slotMemory != null && prevKey != null && prevKey != slotMemoryKey
+        if (switchedInPlace) {
+            if (!useWarmTimelinePool) {
+                if (lastListHadItems[0]) {
+                    slotMemory.getOrNull(prevKey)?.let { prevSlot ->
+                        prevSlot.scrollIndex = list.firstVisibleItemIndex
+                        prevSlot.scrollOffset = list.firstVisibleItemScrollOffset
+                        prevSlot.hasSavedScroll = true
+                    }
+                }
+                programmaticScroll[0] = false
+                val targetFollow = followingState.value
+                if (targetFollow) {
+                    if (entries.isNotEmpty()) {
+                        list.requestScrollToItem(endIndex, Int.MAX_VALUE / 2)
+                    }
+                } else if (slotState != null && slotState.hasSavedScroll) {
+                    list.requestScrollToItem(slotState.scrollIndex, slotState.scrollOffset)
+                } else {
+                    list.requestScrollToItem(0, 0)
+                }
+            } else {
+                programmaticScroll[0] = false
+            }
+        }
+        lastListSlotKey[0] = slotMemoryKey
+        lastListHadItems[0] = entries.isNotEmpty() && !deferLazyMount
+
         // The full history may insert rows above and below the preview. Anchor before its first
         // measure instead of letting the streaming follower chase the new bottom a frame later.
         val replacingPreview = previewMounted[0] && !deferSlideTimeline
@@ -1206,7 +2090,7 @@ internal fun Conversation(
             !previous.streaming && !lastMessage.streaming && state.activeRunId == null &&
             previous.text != lastMessage.text
         val firstRows = awaitingRows[0] && entries.isNotEmpty()
-        if (!deferLazyMount && (firstRows || replacingPreview || refreshedAnswer)) {
+        if (!switchedInPlace && !deferLazyMount && (firstRows || replacingPreview || refreshedAnswer)) {
             if (firstRows) awaitingRows[0] = false
             if (followingState.value && !list.isScrollInProgress) {
                 list.requestScrollToItem(endIndex, Int.MAX_VALUE / 2)
@@ -1224,13 +2108,15 @@ internal fun Conversation(
                     keepAnswerBottomOffset(list, tail.key, shown.lastIndex + if (leadingRow) 1 else 0)
                 }
             }
+        } else if (switchedInPlace && firstRows) {
+            awaitingRows[0] = false
         }
     }
     val optimisticMessageId = optimisticMessage?.id
     // Anchor to the trailing item before measure on the exact frame a new optimistic send appears,
     // avoiding a 1-frame unscrolled flash followed by a late scroll jump.
     val reducedMotion = rememberAnimationsOff()
-    val lastAnchoredOptimisticId = remember(list) { arrayOf<String?>(null) }
+    val lastAnchoredOptimisticId = remember(currentEnvId, composerKey) { arrayOf<String?>(null) }
     SideEffect {
         if (!deferLazyMount && optimisticMessageId != null && lastAnchoredOptimisticId[0] != optimisticMessageId) {
             lastAnchoredOptimisticId[0] = optimisticMessageId
@@ -1246,8 +2132,8 @@ internal fun Conversation(
         }
     }
     // Submitting a new message always re-engages bottom follow so the reader jumps straight to the latest turn.
-    LaunchedEffect(optimisticMessageId) {
-        if (optimisticMessageId != null) {
+    if (optimisticMessageId != null) {
+        LaunchedEffect(optimisticMessageId) {
             followingState.value = true
             if (reducedMotion || !nearBottom) {
                 autoFollowSignals.trySend(Unit)
@@ -1259,10 +2145,10 @@ internal fun Conversation(
     // or initial empty-to-non-empty hydration.
     LaunchedEffect(list) {
         for (signal in autoFollowSignals) {
-            if (!followingState.value || showJumpToLatest || list.isScrollInProgress) continue
+            if (!latestFollowingState.value || showJumpToLatest || list.isScrollInProgress) continue
             // Let LazyColumn measure newly inserted optimistic rows before anchoring to the end.
             withFrameNanos { }
-            if (!followingState.value || showJumpToLatest || list.isScrollInProgress) continue
+            if (!latestFollowingState.value || showJumpToLatest || list.isScrollInProgress) continue
             val count = list.layoutInfo.totalItemsCount
             if (count > 0 && list.canScrollForward) {
                 programmaticScroll[0] = true
@@ -1279,6 +2165,7 @@ internal fun Conversation(
     ConversationBottomFollowEffect(
         list = list,
         followingState = followingState,
+        threadKey = slotMemoryKey,
         showJumpToLatest = showJumpToLatest,
         nearBottomThresholdPx = nearBottomThresholdPx,
         reducedMotion = reducedMotion,
@@ -1287,7 +2174,7 @@ internal fun Conversation(
     // Once per timeline change instead of a scan of every row for each composed message row,
     // with an O(1) streaming-tail fast path when only the trailing streaming assistant message text grew.
     val runlessWorkActive = state.activeRunId == null && thread?.activityRunStatus in liveRunStatuses
-    val metadataIdsMemo = remember(currentEnvId, composerKey) { MessageMetadataIdsMemo() }
+    val metadataIdsMemo = slotState?.messageMetadataIdsMemo ?: remember(currentEnvId, composerKey) { MessageMetadataIdsMemo() }
     val metadataIds = remember(deferSlideTimeline, metadataIdsMemo, foldedKey, messageKey, state.activeRunId, runlessWorkActive) {
         metadataIdsMemo.resolve(folded, rowMessages, state.activeRunId, runlessWorkActive)
     }
@@ -1342,13 +2229,15 @@ internal fun Conversation(
         return citationScrollIndex(shown, citation.messageId, if (window.hasEarlier) 1 else 0, headerAt)
     }
     val latestCitedIndex by rememberUpdatedState(::citedMessageIndex)
-    val assistantCiting = remember(canCite) {
-        AssistantCiting(
-            onCite = if (canCite) ({ message -> citingMessageId = message.id }) else null,
-            canGoTo = { latestCitedIndex(it) != null },
-            goTo = { citation -> latestCitedIndex(citation)?.let { index -> followingState.value = false; scope.launch { list.animateScrollToItem(index) } } },
-        )
-    }
+    val latestOnCiteMessage by rememberUpdatedState<(ConversationMessage) -> Unit>({ message ->
+        if (canCite) citingMessageId = message.id
+    })
+    val latestCanGoToCitation by rememberUpdatedState<(AssistantCitation) -> Boolean>({ citation ->
+        latestCitedIndex(citation) != null
+    })
+    val latestGoToCitation by rememberUpdatedState<(AssistantCitation) -> Unit>({ citation ->
+        latestCitedIndex(citation)?.let { index -> followingState.value = false; scope.launch { list.animateScrollToItem(index) } }
+    })
     // MCP sign-in scoped to this conversation: the read-only inspector never signs in, and the sheet shows only where it was opened.
     val appMcpSignIn = LocalMcpSignIn.current
     val mcpSignIn = remember(appMcpSignIn, readOnly, draft == null, state.selectedThreadId) {
@@ -1460,19 +2349,25 @@ internal fun Conversation(
     var libraryPage by (threadLibrary ?: rememberSaveable(currentEnvId, activeThreadId) { mutableStateOf<ThreadLibraryPage?>(null) })
     var rewindMessage by remember(currentEnvId, composerKey) { mutableStateOf<ConversationMessage?>(null) }
     var rewindTarget by remember(currentEnvId, composerKey) { mutableStateOf<RollbackTarget?>(null) }
-    val canRewind = !readOnly && draft == null && canSend && state.activeRunId == null && extras.onRollbackCheckpoint != null
-    val latestResolveRollbackTarget by rememberUpdatedState(extras.resolveRollbackTarget)
-    val onRequestRewind: ((ConversationMessage) -> Unit)? = remember(canRewind, currentEnvId, state.selectedThreadId) {
-        if (canRewind) {
-            { message ->
-                val resolved = latestResolveRollbackTarget?.invoke(message)
-                if (resolved != null) {
-                    rewindMessage = message
-                    rewindTarget = resolved
-                }
-            }
-        } else null
+    val rewindableIds = remember(messageKey, state.checkpoints, state.runs, extras.resolveRewindableMessageIds, extras.rewindableMessageIds) {
+        extras.resolveRewindableMessageIds?.invoke() ?: extras.rewindableMessageIds
     }
+    val canRewindNow = !readOnly && draft == null && canSend && state.activeRunId == null && extras.onRollbackCheckpoint != null
+    val canRewind = !readOnly && draft == null && !state.busy &&
+        (steadyWrite || (conversationSyncingNow && state.canWriteThreads)) &&
+        state.connection == ConnectionStatus.Connected && !selectedHandoff.closesComposer && threadError == null &&
+        state.activeRunId == null && extras.onRollbackCheckpoint != null
+    val latestCanRewindNow by rememberUpdatedState(canRewindNow)
+    val latestResolveRollbackTarget by rememberUpdatedState(extras.resolveRollbackTarget)
+    val latestOnRequestRewind by rememberUpdatedState<(ConversationMessage) -> Unit>({ message ->
+        if (latestCanRewindNow) {
+            val resolved = latestResolveRollbackTarget?.invoke(message)
+            if (resolved != null) {
+                rewindMessage = message
+                rewindTarget = resolved
+            }
+        }
+    })
     val hasActionablePlan = thread != null && thread.hasActionableProposedPlan
     val proposedPlanUi = remember(readOnly, draft, hasActionablePlan, canSend, state.activeRunId, extras.onApproveProposedPlan) {
         ProposedPlanUi(
@@ -1484,27 +2379,28 @@ internal fun Conversation(
     }
     var forkingRunId by remember(state.selectedThreadId) { mutableStateOf<String?>(null) }
     val threadArchived = thread != null && (thread.archived || thread.archivedAt != null)
-    val canForkAssistant = !readOnly && !providerSubagent && draft == null && thread != null && thread.deletedAt == null && !threadArchived &&
+    val canForkAssistantNow = !readOnly && !providerSubagent && draft == null && thread != null && thread.deletedAt == null && !threadArchived &&
         state.canWrite && state.connection == ConnectionStatus.Connected && !state.busy && extras.onForkThread != null
-    val assistantForking = remember(canForkAssistant, forkingRunId, extras.onForkThread, scope) {
-        AssistantForkingUi(
-            busyRunId = forkingRunId,
-            onForkFromRun = if (canForkAssistant) {
-                { runId ->
-                    if (forkingRunId == null) {
-                        forkingRunId = runId
-                        scope.launch {
-                            try {
-                                extras.onForkThread?.invoke(runId)
-                            } finally {
-                                if (forkingRunId == runId) forkingRunId = null
-                            }
-                        }
+    val canForkAssistant = !readOnly && !providerSubagent && draft == null && thread != null && thread.deletedAt == null && !threadArchived &&
+        (steadyWrite || (conversationSyncingNow && state.canWriteThreads)) &&
+        state.connection == ConnectionStatus.Connected && !state.busy && extras.onForkThread != null
+    val latestCanForkAssistantNow by rememberUpdatedState(canForkAssistantNow)
+    val latestOnForkThread by rememberUpdatedState(extras.onForkThread)
+    val latestOnForkFromRun by rememberUpdatedState<(String) -> Unit>({ runId ->
+        if (latestCanForkAssistantNow && forkingRunId == null) {
+            val fork = latestOnForkThread
+            if (fork != null) {
+                forkingRunId = runId
+                scope.launch {
+                    try {
+                        fork(runId)
+                    } finally {
+                        if (forkingRunId == runId) forkingRunId = null
                     }
                 }
-            } else null,
-        )
-    }
+            }
+        }
+    })
     val conversationTitle = resolveConversationTitleText(draft != null, thread)
     val conversationWorking = conversationIsWorking(state.activeRunId, providerStartingUi, compactionUi.isCompacting, providerSubagentLive)
     val trailingTurnWorking = conversationWorking || backgroundWork != null || state.backgroundWork.isNotEmpty() ||
@@ -1512,7 +2408,7 @@ internal fun Conversation(
     // Settled turns that outlive into background commands / PR monitors must still surface their deliverable cards immediately.
     val trailingArtifactTurnActive = conversationWorking || state.requests.isNotEmpty()
     val drawsInlineArtifacts = fileDownloadUi.imageLoader != null
-    val assistantArtifactMemo = remember(currentEnvId, composerKey) { AssistantTurnArtifactMemo() }
+    val assistantArtifactMemo = slotState?.assistantTurnArtifactMemo ?: remember(currentEnvId, composerKey) { AssistantTurnArtifactMemo() }
     val assistantTurnArtifacts = remember(
         assistantArtifactMemo,
         deferSlideTimeline,
@@ -1534,8 +2430,8 @@ internal fun Conversation(
         state.messages.lastOrNull { it.role == "assistant" && assistantTurnArtifacts[it.id]?.isNotEmpty() == true }?.id
     }
     val trailingArtifactFileCount = trailingArtifactAnchorId?.let { assistantTurnArtifacts[it]?.size } ?: 0
-    val artifactFollowMounted = remember(list) { booleanArrayOf(false) }
-    remember(trailingArtifactAnchorId, trailingArtifactFileCount) {
+    val artifactFollowMounted = remember(currentEnvId, composerKey) { booleanArrayOf(false) }
+    remember(currentEnvId, composerKey, trailingArtifactAnchorId, trailingArtifactFileCount) {
         if (!artifactFollowMounted[0]) {
             artifactFollowMounted[0] = true
         } else if (!deferLazyMount && trailingArtifactFileCount > 0 && followingState.value && !showJumpToLatest && !awaitingRows[0]) {
@@ -1564,9 +2460,33 @@ internal fun Conversation(
     val headerContextModelLabel: String? = remember(state.selectedModel, state.models) {
         state.selectedModel?.let { sel -> catalogModel(sel, state.models)?.label ?: sel.label.ifBlank { sel.model } }
     }
-    val conversationFileLinks = rememberConversationFileLinks(
-        waveBridge.fileLinks, fileDownloadUi, state.environment, activeThreadId, enabled = !readOnly,
+    val parentFileLinks = LocalFileLinks.current
+    val fileLinksUseLocal = !deferSlideTimeline && !readOnly && draft == null &&
+        (onOpenFileDiff != null || onOpenWorkspaceFile != null)
+    val fileLinksHasParent = parentFileLinks != null && !fileLinksUseLocal
+    val fileLinksProject = remember(fileLinksUseLocal, state.projects, state.archived.projects, draft?.projectId, thread?.projectId) {
+        if (fileLinksUseLocal) state.findProject(draft?.projectId ?: thread?.projectId) else null
+    }
+    val fileLinksWorkspaceCwd = remember(fileLinksUseLocal, thread, fileLinksProject, state.projects, state.threads, activeThreadId, draft) {
+        if (!fileLinksUseLocal) null
+        else thread?.workspaceCwd(fileLinksProject)?.takeIf { it.isNotBlank() }
+            ?: activeWorkspaceCwd(state, draft).takeIf { it.isNotBlank() }
+    }
+    val fileLinksHasViewer = onOpenWorkspaceFile != null
+    val fileLinksCheckpoints = if (fileLinksUseLocal && !fileLinksHasViewer) state.checkpoints else emptyList()
+    val hostPreviewLinks = rememberConversationFileLinks(
+        workspace = null,
+        ui = fileDownloadUi,
+        environment = state.environment,
+        threadId = activeThreadId,
+        enabled = !readOnly,
     )
+    val fileLinksHostPreviewEnabled = !readOnly &&
+        currentEnvId != null &&
+        activeThreadId != null &&
+        fileDownloadUi.previewHostText != null &&
+        currentEnvId == fileDownloadUi.environmentId &&
+        activeThreadId == fileDownloadUi.threadId
     val commandOutputs = if (draft == null) state.commandOutputConversation() else null
     ConversationViewportContainer(
         isWatchMode = isWatchMode,
@@ -1578,21 +2498,12 @@ internal fun Conversation(
             LocalFileDownloadUi provides fileDownloadUi,
             LocalContentColor provides c.text,
             LocalConversationLayout provides layout,
-            LocalConversationEntranceArmed provides entranceArmedProvider,
-            LocalAssistantCiting provides assistantCiting,
-            LocalAssistantForking provides assistantForking,
-            LocalForkReply provides waveBridge.forkReply,
-            LocalFileLinks provides conversationFileLinks,
-            LocalThreadReferenceLinks provides referenceLinks,
             LocalMcpSignIn provides mcpSignIn,
-            LocalMessageRewind provides onRequestRewind,
             LocalProposedPlanUi provides proposedPlanUi,
-            LocalActiveThreadId provides state.selectedThreadId,
             LocalActiveThreadSearchHighlight provides findUi.highlight,
             LocalSharedWorkingSpinnerAngle provides sharedAnimations.spinnerAngle,
             LocalSharedLiveStatusShimmerProgress provides sharedAnimations.shimmerProgress,
             LocalSharedWorkingPulse provides sharedAnimations.workingPulse,
-            LocalCommandOutputConversation provides commandOutputs,
         ) {
             ConversationRewindHost(
                 message = rewindMessage,
@@ -1791,7 +2702,7 @@ internal fun Conversation(
                         autoHideConnection?.let { withKeyboardDismiss.nestedScroll(it) } ?: withKeyboardDismiss
                     }
                     val imeOpening = if (isWatchMode) null else com.tajchert.trefoil.ui.platform.rememberImeOpening()
-                    val keyboardViewport = remember(list, followingState, imeOpening) {
+                    val keyboardViewport = if (useWarmTimelinePool) Modifier else remember(list, followingState, imeOpening) {
                         if (imeOpening == null) Modifier else Modifier.followOpeningKeyboard(
                             opening = imeOpening,
                             pinned = {
@@ -1800,12 +2711,6 @@ internal fun Conversation(
                             },
                             onSettleShrink = { shrinkPx -> alignLazyListToShrinkBottom(list, shrinkPx) },
                         )
-                    }
-                    val showTimelineBottomFade by remember(list, isWatchMode) {
-                        derivedStateOf { !isWatchMode && list.canScrollForward }
-                    }
-                    val timelineBottomFadeMod = remember(showTimelineBottomFade, c.screenBg) {
-                        if (showTimelineBottomFade) Modifier.timelineBottomFade(c.screenBg) else Modifier
                     }
                     val listTopPad = if (isWatchMode) (if (watchEnv.isRound) 34.dp else 26.dp) else (if (compactHeight) 60.dp else 72.dp) + (if (threadError != null && entries.isNotEmpty()) 48.dp else 0.dp)
                     val listBottomPad = if (isWatchMode) (if (watchEnv.isRound) 64.dp else 56.dp) else 18.dp
@@ -1836,7 +2741,7 @@ internal fun Conversation(
                             sendStarting = sendStarting,
                         )
                     }
-                    val userDeliveryStatusMemo = remember(currentEnvId, composerKey) { UserMessageDeliveryStatusMemo() }
+                    val userDeliveryStatusMemo = slotState?.userMessageDeliveryStatusMemo ?: remember(currentEnvId, composerKey) { UserMessageDeliveryStatusMemo() }
                     val userDeliveryStatuses = remember(deferSlideTimeline, userDeliveryStatusMemo, messageKey, state.runs, state.activeRunId, activityKey) {
                         val actScope = if (deferSlideTimeline && state.activities.size > 32) {
                             state.activities.subList(state.activities.size - 32, state.activities.size)
@@ -1868,16 +2773,16 @@ internal fun Conversation(
                             }
                         }
                     }
-                    val shownBeforeMemo = remember(currentEnvId, composerKey) { TimelineSliceMemo() }
+                    val shownBeforeMemo = slotState?.shownBeforeSliceMemo ?: remember(currentEnvId, composerKey) { TimelineSliceMemo() }
                     val shownBefore = remember(shownBeforeMemo, shown, headerAt) {
                         shownBeforeMemo.slice(shown, 0, headerAt ?: shown.size)
                     }
-                    val shownAfterMemo = remember(currentEnvId, composerKey) { TimelineSliceMemo() }
+                    val shownAfterMemo = slotState?.shownAfterSliceMemo ?: remember(currentEnvId, composerKey) { TimelineSliceMemo() }
                     val shownAfter = remember(shownAfterMemo, shown, headerAt) {
                         if (headerAt == null) emptyList() else shownAfterMemo.slice(shown, headerAt, shown.size)
                     }
-                    val beforeSpacingsMemo = remember(currentEnvId, composerKey) { TimelineTopSpacingsMemo() }
-                    val afterSpacingsMemo = remember(currentEnvId, composerKey) { TimelineTopSpacingsMemo() }
+                    val beforeSpacingsMemo = slotState?.beforeTopSpacingsMemo ?: remember(currentEnvId, composerKey) { TimelineTopSpacingsMemo() }
+                    val afterSpacingsMemo = slotState?.afterTopSpacingsMemo ?: remember(currentEnvId, composerKey) { TimelineTopSpacingsMemo() }
                     val beforeSpacings = remember(beforeSpacingsMemo, shownBefore) {
                         beforeSpacingsMemo.resolve(shownBefore)
                     }
@@ -1916,6 +2821,11 @@ internal fun Conversation(
                     val thinkingEntranceKey = remember(liveThreadScope, state.activeRunId) {
                         "$liveThreadScope:thinking:${state.activeRunId ?: "pending"}"
                     }
+                    val warmSlots = if (useWarmTimelinePool) remember(currentEnvId) { mutableStateListOf<WarmTimelineSlot>() } else null
+                    val warmSeq = if (useWarmTimelinePool) remember(currentEnvId) { longArrayOf(0L) } else null
+                    val existingWarmSlot = if (warmSlots != null && draft == null && entries.isNotEmpty() && !deferLazyMount && !deferSlideTimeline) {
+                        warmSlots.firstOrNull { it.key == slotMemoryKey }
+                    } else null
                     val lastThinkingStatus = remember(currentEnvId, composerKey) { mutableStateOf<LiveStatusSnapshot?>(null) }
                     if (unifiedLiveStatus != null) {
                         lastThinkingStatus.value = unifiedLiveStatus
@@ -1924,8 +2834,18 @@ internal fun Conversation(
                         androidx.compose.animation.core.MutableTransitionState(unifiedLiveStatus != null)
                     }
                     thinkingVisibleState.targetState = unifiedLiveStatus != null
-                    val showThinkingItem = (thinkingVisibleState.currentState || thinkingVisibleState.targetState) &&
-                        lastThinkingStatus.value != null
+                    val effectiveLastThinkingStatus = if (existingWarmSlot != null) {
+                        unifiedLiveStatus ?: existingWarmSlot.lastThinkingStatus.value
+                    } else {
+                        lastThinkingStatus.value
+                    }
+                    val showThinkingItem = if (existingWarmSlot != null) {
+                        (existingWarmSlot.thinkingVisibleState.currentState || unifiedLiveStatus != null) &&
+                            effectiveLastThinkingStatus != null
+                    } else {
+                        (thinkingVisibleState.currentState || thinkingVisibleState.targetState) &&
+                            lastThinkingStatus.value != null
+                    }
                     val uniqueKeys = rememberTimelineUniqueKeys(
                         enabled = true,
                         shownBefore = shownBefore,
@@ -1933,8 +2853,140 @@ internal fun Conversation(
                         requests = state.requests,
                         headerKeyBase = headerKeyBase,
                         optimisticKeyBase = optimisticMessage?.id,
+                        beforeMemoOverride = slotState?.uniqueKeysBeforeMemo,
+                        tailMemoOverride = slotState?.uniqueKeysTailMemo,
                     )
-                    if (deferLazyMount) {
+                    val hasRequests = state.requests.isNotEmpty()
+                    val hasInteractableCard = remember(hasRequests, activityKey) {
+                        hasRequests || state.activities.any {
+                            it.secretRequest != null || it.linkRequest != null || it.feedbackRequest != null || it.kind == "run_interrupt_request"
+                        }
+                    }
+                    val hasInterruptCard = remember(activityKey) {
+                        state.activities.any {
+                            it.kind == "run_interrupt_request" && (it.unresponsiveAt != null || it.isRunning)
+                        }
+                    }
+                    val hasWorkEntries = remember(shownBefore, shownAfter) {
+                        shownBefore.any { it is ConversationEntry.Work || (it is ConversationEntry.Activities && !it.isSubagentGroup) } ||
+                            shownAfter.any { it is ConversationEntry.Work || (it is ConversationEntry.Activities && !it.isSubagentGroup) }
+                    }
+                    val timelineCallbacks = remember { WarmTimelineCallbacks() }
+                    val latestKeepDisplacedAnswers by rememberUpdatedState<() -> Unit>({ keepDisplacedAnswers() })
+                    timelineCallbacks.onLoadEarlier = onLoadEarlier
+                    timelineCallbacks.onRetryHistory = onRetryHistory
+                    timelineCallbacks.onRetryThread = onRetryThread
+                    timelineCallbacks.onOpenThread = onOpenThread
+                    timelineCallbacks.onOpenAgents = onOpenAgents
+                    timelineCallbacks.onRespond = respond
+                    timelineCallbacks.onLoadActivity = onLoadActivity
+                    timelineCallbacks.onCiteMessage = latestOnCiteMessage
+                    timelineCallbacks.canGoToCitation = latestCanGoToCitation
+                    timelineCallbacks.onGoToCitation = latestGoToCitation
+                    timelineCallbacks.onForkFromRun = latestOnForkFromRun
+                    timelineCallbacks.onForkReply = waveBridge.forkReply?.onFork
+                    timelineCallbacks.onRequestRewind = latestOnRequestRewind
+                    timelineCallbacks.parentFileLinks = parentFileLinks
+                    timelineCallbacks.onOpenFileDiff = onOpenFileDiff
+                    timelineCallbacks.onOpenWorkspaceFile = onOpenWorkspaceFile
+                    timelineCallbacks.hostFileLinks = hostPreviewLinks
+                    timelineCallbacks.answerController = answerController
+                    timelineCallbacks.answerHandler = answerHandler
+                    timelineCallbacks.textHolder = textHolder
+                    timelineCallbacks.onKeepDisplacedAnswers = latestKeepDisplacedAnswers
+                    timelineCallbacks.entranceTracker = entranceTracker
+                    timelineCallbacks.handoff = handoff
+                    timelineCallbacks.keyboardDismissConnection = keyboardDismissConnection
+                    timelineCallbacks.autoHideConnection = autoHideConnection
+                    timelineCallbacks.imeOpening = imeOpening
+                    val timelineRender = WarmTimelineRenderState(
+                        threadId = state.selectedThreadId,
+                        entries = entries,
+                        shownBefore = shownBefore,
+                        shownAfter = shownAfter,
+                        beforeSpacings = beforeSpacings,
+                        afterSpacings = afterSpacings,
+                        uniqueKeys = uniqueKeys,
+                        metadataIds = metadataIds,
+                        userDeliveryStatuses = userDeliveryStatuses,
+                        assistantTurnArtifacts = assistantTurnArtifacts,
+                        liveTurn = liveTurn,
+                        hasEarlier = window.hasEarlier,
+                        historyRow = historyRow,
+                        historyMessage = history.message,
+                        trailingLiveGroupKey = trailingLiveGroupKey,
+                        hasVisibleBefore = hasVisibleBefore,
+                        hasVisibleAfter = hasVisibleAfter,
+                        hasVisibleEntries = hasVisibleEntries,
+                        showStreamingIndicator = showStreamingIndicator,
+                        connectedWhenNeeded = if (hasInterruptCard && canInteractRequests) connectedNow else true,
+                        offlineEmptyWhenEmpty = entries.isEmpty() && offlineEmptyNow,
+                        syncingEmptyWhenEmpty = entries.isEmpty() && conversationSyncingNow,
+                        syncingLabelWhenEmpty = if (entries.isEmpty() && conversationSyncingNow) conversationSyncLabelNow else "",
+                        threadError = threadError,
+                        optimisticMessage = optimisticMessage,
+                        optimisticMessageId = optimisticMessageId,
+                        optimisticStartsTurn = effectiveOptimisticStartsTurn,
+                        optimisticDeliveryStatus = optimisticDeliveryStatus,
+                        providerStartingUi = providerStartingUi,
+                        unifiedLiveStatus = unifiedLiveStatus,
+                        lastThinkingStatusValue = effectiveLastThinkingStatus,
+                        showThinkingItem = showThinkingItem,
+                        workingHeaderEntranceKey = workingHeaderEntranceKey,
+                        thinkingEntranceKey = thinkingEntranceKey,
+                        headerAt = headerAt,
+                        headerKeyBase = headerKeyBase,
+                        turnStartedAt = turnStartedAt,
+                        list = list,
+                        followingState = followingState,
+                        sidePadding = sidePadding,
+                        listTopPad = listTopPad,
+                        listBottomPad = listBottomPad,
+                        isWatchMode = isWatchMode,
+                        readOnly = readOnly,
+                        reducedMotion = reducedMotion,
+                        threadShareTitle = threadShareTitle,
+                        draft = draft,
+                        project = project,
+                        activeRunId = state.activeRunId,
+                        runs = state.runs,
+                        requests = state.requests,
+                        models = state.models,
+                        effectiveAgents = effectiveAgents,
+                        backgroundWork = backgroundWork,
+                        backgroundWorkLive = if (backgroundWork == null) false else state.canRead && connectedNow,
+                        compactionNeedsSyntheticDivider = compactionUi.needsSyntheticDivider,
+                        lastMessageId = lastMessageId,
+                        activeRunStartOrdinal = activeRunStartOrdinal,
+                        turnEnded = turnEnded,
+                        streaming = streaming,
+                        providerSubagent = providerSubagent,
+                        entranceSnapshot = entranceSnapshot,
+                        forkReplyMessageId = waveBridge.forkReply?.messageId,
+                        forkReplyEnabled = waveBridge.forkReply?.enabled ?: false,
+                        forkReplyInFlight = waveBridge.forkReply?.inFlight ?: false,
+                        canCite = canCite,
+                        canForkFromRun = canForkAssistant,
+                        forkBusyRunId = forkingRunId,
+                        canRewind = canRewind,
+                        rewindableIds = rewindableIds,
+                        sideChats = sideChats,
+                        hasOpenThread = onOpenThread != null,
+                        fileLinksUseLocal = fileLinksUseLocal,
+                        fileLinksHasParent = fileLinksHasParent,
+                        fileLinksWorkspaceCwd = fileLinksWorkspaceCwd,
+                        fileLinksHasViewer = fileLinksHasViewer,
+                        fileLinksCheckpoints = fileLinksCheckpoints,
+                        fileLinksHostPreviewEnabled = fileLinksHostPreviewEnabled,
+                        commandOutputs = commandOutputs,
+                        handoffMachineNames = handoff.machineNames,
+                        canInteractRequestsWhenPresent = if (hasInteractableCard) canInteractRequests else false,
+                        canLoadActivityWhenPresent = if (hasWorkEntries) canLoadActivity else false,
+                        canSendWhenRequestsPresent = if (hasRequests) canSend else false,
+                        answersPendingWhenRequestsPresent = if (hasRequests) pendingAnswerUi.pendingIds else emptySet(),
+                        answerRequestWhenRequestsPresent = if (hasRequests) answerRequest else null,
+                    )
+                    if (deferLazyMount && slotMemory == null) {
                         Box(
                             Modifier
                                 .fillMaxSize()
@@ -1960,383 +3012,69 @@ internal fun Conversation(
                                 }
                             }
                         }
-                    } else TimelineViewport(keyboardViewport, listModifier.then(timelineBottomFadeMod).testTag("conversation-timeline"), state = list, contentPadding = PaddingValues(start = sidePadding, end = sidePadding, top = listTopPad)) {
-                        if (isWatchMode && threadError != null && entries.isNotEmpty()) item(key = "thread-error-banner", contentType = "thread-error-banner") {
-                            ThreadRetryBanner(threadError, "thread-error", { onRetryThread?.invoke() })
-                        }
-                        if (threadError != null && entries.isEmpty()) item(key = "thread-error-empty", contentType = "thread-error-empty") {
-                            Column(Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("thread-error"), horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(tr("Couldn't load this conversation", "无法加载此对话"), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
-                                Text(threadError, Modifier.padding(top = 6.dp, bottom = 14.dp), style = TrefoilType.preview, color = c.muted, textAlign = TextAlign.Center)
-                                OutlinedButton(onClick = { onRetryThread?.invoke() }) { Text(tr("Retry", "重试")) }
-                            }
-                        }
-                        if (isWatchMode && threadError == null && conversationSyncingNow && entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") {
-                            LinearProgressIndicator(
-                                Modifier.fillMaxWidth().padding(bottom = 8.dp).height(3.dp),
-                                color = c.accent,
-                                trackColor = c.s2,
-                            )
-                        }
-                        if (threadError == null && conversationSyncingNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "syncing-empty-state", contentType = "syncing-empty-state") {
-                            Column(
-                                Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-syncing-empty"),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                Md3ContainedLoadingIndicator(
-                                    containerSize = 48.dp,
-                                    indicatorSize = 28.dp,
-                                    containerColor = c.accent.copy(alpha = 0.14f),
-                                    indicatorColor = c.accent,
-                                )
-                                Text(
-                                    conversationSyncLabelNow,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = c.text,
-                                )
-                                Text(
-                                    tr("Loading conversation history…", "正在加载对话记录…"),
-                                    style = TrefoilType.preview,
-                                    color = c.muted,
-                                )
-                            }
-                        }
-                        if (threadError == null && offlineEmptyNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "offline-empty-state", contentType = "offline-empty-state") {
-                            Column(
-                                Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-offline-empty"),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Icon(TfIcons.WifiOff, null, Modifier.size(34.dp), tint = c.muted)
-                                Text(
-                                    tr("Waiting to reconnect", "尚未连接，等待同步"),
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = c.text,
-                                )
-                                Text(
-                                    tr("Reconnect to sync this conversation.", "重新连接后将自动同步对话内容。"),
-                                    style = TrefoilType.preview,
-                                    color = c.muted,
-                                )
-                            }
-                        }
-                        if (threadError == null && !conversationSyncingNow && !offlineEmptyNow && entries.isEmpty() && state.activeRunId == null && providerStartingUi == null && optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
-                            Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                TrefoilMark(Modifier.size(40.dp))
-                                Text(
-                                    if (draft != null) {
-                                        project?.title?.let { tr("New thread in $it", "在 $it 中新建对话") }
-                                            ?: tr("New thread in this project", "在当前项目中新建对话")
-                                    } else {
-                                        tr("Nothing here yet", "暂无内容")
-                                    },
-                                    Modifier.padding(top = 18.dp),
-                                    style = MaterialTheme.typography.titleMedium,
-                                )
-                                Text(
-                                    if (draft != null) tr("Your first message starts the thread.", "发送首条消息即可开始对话。")
-                                    else tr("Send a message to get started.", "发送消息以开始对话。"),
-                                    Modifier.padding(top = 6.dp),
-                                    style = TrefoilType.preview,
-                                    color = c.muted,
-                                )
-                            }
-                        }
-                        if (window.hasEarlier) item(key = LOAD_EARLIER_KEY, contentType = "load-earlier") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierTurnsRow(onLoadEarlier) } } }
-                        else if (historyRow != null) item(key = LOAD_HISTORY_KEY, contentType = "load-history") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierHistoryRow(historyRow, history.message, onRetryHistory) } } }
-                        itemsIndexed(shownBefore, key = { idx, _ -> uniqueKeys.before[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
-                            if (entry is ConversationEntry.Message) {
-                                val isAssistant = entry.message.role == "assistant"
-                                val aggregatedFiles = if (isAssistant) assistantTurnArtifacts[entry.message.id].orEmpty() else null
-                                val defer = if (isAssistant) {
-                                    aggregatedFiles.isNullOrEmpty()
-                                } else {
-                                    shouldDeferMessageArtifacts(
-                                        message = entry.message,
-                                        activeRunId = state.activeRunId,
-                                        runs = state.runs,
-                                        turnEnded = turnEnded,
-                                        activeRunStartOrdinal = activeRunStartOrdinal,
-                                        isTrailingMessage = entry.message.id == lastMessageId,
-                                    )
+                    } else if (useWarmTimelinePool && warmSlots != null && warmSeq != null && slotMemory != null) {
+                        val canPoolCurrent = draft == null && entries.isNotEmpty() && !deferLazyMount && !deferSlideTimeline
+                        if (canPoolCurrent) {
+                            if (existingWarmSlot != null) {
+                                existingWarmSlot.lastUsedSeq = ++warmSeq[0]
+                                if (existingWarmSlot.thinkingVisibleState.targetState != (unifiedLiveStatus != null)) {
+                                    existingWarmSlot.thinkingVisibleState.targetState = unifiedLiveStatus != null
                                 }
-                                val isMoved = entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)
-                                val movedMachineName = if (isMoved) {
-                                    entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
-                                } else null
-                                val entryEntranceStyle = entranceTracker.styleFor(entry.key, entranceSnapshot)
-                                TimelineMessageEntryItem(
-                                    message = entry.message,
-                                    stacked = entry.stacked,
-                                    topSpacing = beforeSpacings[index],
-                                    entranceStyle = entryEntranceStyle,
-                                    entranceInitialProgress = entranceTracker.initialProgressFor(entry.key, entryEntranceStyle, entranceSnapshot),
-                                    onEntranceRevealed = if (entryEntranceStyle != null) ({ entranceTracker.markPlayed(entry.key) }) else null,
-                                    reducedMotion = reducedMotion,
-                                    showMetadata = entryShowsMetadata(entry, metadataIds) || (waveBridge.forkReply != null && entry.message.id == waveBridge.forkReply.messageId),
-                                    showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
-                                    deliveryStatus = entryDeliveryStatus(entry, userDeliveryStatuses),
-                                    shareTitle = threadShareTitle,
-                                    deferArtifacts = defer,
-                                    overrideArtifactFiles = aggregatedFiles,
-                                    isMovedDivider = isMoved,
-                                    movedMachineName = movedMachineName,
-                                    continuesSteer = entry.continuesSteer,
-                                )
+                                if (unifiedLiveStatus != null && existingWarmSlot.lastThinkingStatus.value != unifiedLiveStatus) {
+                                    existingWarmSlot.lastThinkingStatus.value = unifiedLiveStatus
+                                }
+                                if (existingWarmSlot.renderState.value != timelineRender) {
+                                    existingWarmSlot.renderState.value = timelineRender
+                                }
                             } else {
-                                TimelineEntryItem(
-                                    entry = entry,
-                                    topSpacing = beforeSpacings[index],
-                                    handoff = handoff,
-                                    readOnly = readOnly,
-                                    canInteractRequests = canInteractRequests,
-                                    connected = connectedNow,
-                                    selectedThreadId = state.selectedThreadId,
-                                    activeRunId = state.activeRunId,
-                                    providerSubagent = providerSubagent,
-                                    effectiveAgents = effectiveAgents,
-                                    canLoadActivity = canLoadActivity,
-                                    onLoadActivity = onLoadActivity,
-                                    onOpenThread = onOpenThread,
-                                    onOpenAgents = onOpenAgents,
-                                    models = state.models,
-                                    isTrailingLiveGroup = entry.key == trailingLiveGroupKey,
-                                )
-                            }
-                        }
-                        val optimisticPreHeader = optimisticMessage?.takeIf { effectiveOptimisticStartsTurn }
-                        val optimisticPostTurn = optimisticMessage?.takeUnless { effectiveOptimisticStartsTurn }
-                        val hasAnyAboveTail = hasVisibleEntries || optimisticMessage != null
-                        optimisticPreHeader?.let { pendingMsg ->
-                            item(key = uniqueKeys.optimistic ?: pendingMsg.id, contentType = "optimistic-user") {
-                                val topPad = if (hasVisibleBefore) 18.dp else 0.dp
-                                val pendingEntrance = entranceTracker.optimisticStyleFor(pendingMsg.id)
-                                Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
-                                    SentMessageReveal(
-                                        style = pendingEntrance,
-                                        reducedMotion = reducedMotion,
-                                        onRevealed = if (pendingEntrance != null) ({ entranceTracker.markPlayed(pendingMsg.id) }) else null,
-                                        onProgressChanged = if (pendingEntrance != null) entranceTracker::onOptimisticProgress else null,
-                                    ) {
-                                        MessageRow(
-                                            message = pendingMsg,
-                                            stacked = false,
-                                            showMetadata = true,
-                                            showStreamingIndicator = false,
-                                            deliveryStatus = optimisticDeliveryStatus,
-                                            shareTitle = threadShareTitle,
-                                            deferArtifacts = false,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (headerAt != null) {
-                            val headerKey = uniqueKeys.header ?: "working-header"
-                            val headerTop = if (hasVisibleBefore || optimisticPreHeader != null) 18.dp else 0.dp
-                            val headerBottom = if (hasVisibleAfter || optimisticPostTurn != null || liveTurn.orphanSubagents.isNotEmpty() || liveTurn.thinkingLabel != null || unifiedLiveStatus != null || backgroundWork != null || state.requests.isNotEmpty()) 14.dp else 0.dp
-                            // Keep WorkingTurnHeader as a calm "Working…" -> "Working for 0s" divider; provider-starting
-                            // branding lives exclusively in the ThinkingRow directly below, preventing duplicate labels & flips.
-                            item(key = headerKey, contentType = "working-header") {
-                                Box(Modifier.padding(top = headerTop, bottom = headerBottom)) {
-                                    ProseBlock {
-                                        WorkingTurnHeader(
-                                            startedAt = turnStartedAt,
-                                            startingLabel = null,
-                                            lowPower = isWatchMode,
-                                            entranceKey = workingHeaderEntranceKey,
-                                        )
-                                    }
-                                }
-                            }
-                            itemsIndexed(shownAfter, key = { idx, _ -> uniqueKeys.after[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
-                                if (entry is ConversationEntry.Message) {
-                                    val isAssistant = entry.message.role == "assistant"
-                                    val aggregatedFiles = if (isAssistant) assistantTurnArtifacts[entry.message.id].orEmpty() else null
-                                    val defer = if (isAssistant) {
-                                        aggregatedFiles.isNullOrEmpty()
-                                    } else {
-                                        shouldDeferMessageArtifacts(
-                                            message = entry.message,
-                                            activeRunId = state.activeRunId,
-                                            runs = state.runs,
-                                            turnEnded = turnEnded,
-                                            activeRunStartOrdinal = activeRunStartOrdinal,
-                                            isTrailingMessage = entry.message.id == lastMessageId,
-                                        )
-                                    }
-                                    val isMoved = entry.message.role == "user" && isThreadMoveMessage(entry.message.id, entry.message.linkedSender)
-                                    val movedMachineName = if (isMoved) {
-                                        entry.message.linkedSenderEnvironmentId?.let(handoff.machineNames::get)
-                                    } else null
-                                    val entryEntranceStyle = entranceTracker.styleFor(entry.key, entranceSnapshot)
-                                    TimelineMessageEntryItem(
-                                        message = entry.message,
-                                        stacked = entry.stacked,
-                                        topSpacing = afterSpacings[index],
-                                        entranceStyle = entryEntranceStyle,
-                                        entranceInitialProgress = entranceTracker.initialProgressFor(entry.key, entryEntranceStyle, entranceSnapshot),
-                                        onEntranceRevealed = if (entryEntranceStyle != null) ({ entranceTracker.markPlayed(entry.key) }) else null,
-                                        reducedMotion = reducedMotion,
-                                        showMetadata = entryShowsMetadata(entry, metadataIds) || (waveBridge.forkReply != null && entry.message.id == waveBridge.forkReply.messageId),
-                                        showStreamingIndicator = showStreamingIndicator && entry.message.streaming,
-                                        deliveryStatus = entryDeliveryStatus(entry, userDeliveryStatuses),
-                                        shareTitle = threadShareTitle,
-                                        deferArtifacts = defer,
-                                        overrideArtifactFiles = aggregatedFiles,
-                                        isMovedDivider = isMoved,
-                                        movedMachineName = movedMachineName,
-                                        continuesSteer = entry.continuesSteer,
-                                    )
-                                } else {
-                                    TimelineEntryItem(
-                                        entry = entry,
-                                        topSpacing = afterSpacings[index],
-                                        handoff = handoff,
-                                        readOnly = readOnly,
-                                        canInteractRequests = canInteractRequests,
-                                        connected = connectedNow,
-                                        selectedThreadId = state.selectedThreadId,
-                                        activeRunId = state.activeRunId,
-                                        providerSubagent = providerSubagent,
-                                        effectiveAgents = effectiveAgents,
-                                        canLoadActivity = canLoadActivity,
-                                        onLoadActivity = onLoadActivity,
-                                        onOpenThread = onOpenThread,
-                                        onOpenAgents = onOpenAgents,
-                                        models = state.models,
-                                        isTrailingLiveGroup = entry.key == trailingLiveGroupKey,
-                                    )
-                                }
-                            }
-                        }
-                        optimisticPostTurn?.let { pendingMsg ->
-                            item(key = uniqueKeys.optimistic ?: pendingMsg.id, contentType = "optimistic-user") {
-                                val topPad = when {
-                                    hasVisibleAfter -> 18.dp
-                                    headerAt != null -> 4.dp // WorkingTurnHeader bottom (14.dp) + 4.dp = 18.dp
-                                    hasVisibleEntries -> 18.dp
-                                    else -> 0.dp
-                                }
-                                val pendingEntrance = entranceTracker.optimisticStyleFor(pendingMsg.id)
-                                Box(Modifier.padding(top = topPad).testTag("optimistic-user-message")) {
-                                    SentMessageReveal(
-                                        style = pendingEntrance,
-                                        reducedMotion = reducedMotion,
-                                        onRevealed = if (pendingEntrance != null) ({ entranceTracker.markPlayed(pendingMsg.id) }) else null,
-                                        onProgressChanged = if (pendingEntrance != null) entranceTracker::onOptimisticProgress else null,
-                                    ) {
-                                        MessageRow(
-                                            message = pendingMsg,
-                                            stacked = false,
-                                            showMetadata = true,
-                                            showStreamingIndicator = false,
-                                            deliveryStatus = optimisticDeliveryStatus,
-                                            shareTitle = threadShareTitle,
-                                            deferArtifacts = false,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (liveTurn.orphanSubagents.isNotEmpty()) {
-                            val orphanTop = when {
-                                optimisticPostTurn != null || hasVisibleAfter -> 16.dp
-                                headerAt != null -> 0.dp // WorkingTurnHeader bottom already provides 14.dp
-                                hasAnyAboveTail -> 16.dp
-                                else -> 0.dp
-                            }
-                            item(key = "orphan-subagents", contentType = "orphan-subagents") {
-                                Box(if (orphanTop > 0.dp) Modifier.padding(top = orphanTop) else Modifier) {
-                                    ProseBlock { SubagentGroupRows(liveTurn.orphanSubagents, orphanSubagentGroupKey(state.activeRunId, liveTurn.orphanSubagents), onOpenThread, onOpenAgents, state.models) }
-                                }
-                            }
-                        }
-                        if (compactionUi.needsSyntheticDivider) {
-                            item(key = "synthetic-compacting", contentType = "synthetic-compacting") {
-                                SyntheticCompactionDivider(
-                                    hasVisibleEntries = hasAnyAboveTail,
-                                    hasVisibleAfter = hasVisibleAfter || optimisticPostTurn != null,
-                                    headerVisible = headerAt != null,
-                                )
-                            }
-                        }
-                        if (showThinkingItem) {
-                            val status = unifiedLiveStatus ?: lastThinkingStatus.value!!
-                            val thinkingTop = when {
-                                liveTurn.orphanSubagents.isNotEmpty() -> 12.dp
-                                optimisticPostTurn != null || hasVisibleAfter -> 16.dp
-                                headerAt != null -> 0.dp // WorkingTurnHeader bottom already provides 14.dp
-                                hasAnyAboveTail -> 16.dp
-                                else -> 0.dp
-                            }
-                            item(key = "thinking", contentType = "thinking") {
-                                AnimatedVisibility(
-                                    visibleState = thinkingVisibleState,
-                                    enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(140, easing = ComposerEmphasizedDecelerate)) + expandVertically(tween(160, easing = ComposerEmphasizedDecelerate)),
-                                    exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(140, easing = ComposerEmphasizedAccelerate)) + shrinkVertically(tween(160, easing = ComposerEmphasizedAccelerate)),
-                                ) {
-                                    Box(if (thinkingTop > 0.dp) Modifier.padding(top = thinkingTop) else Modifier) {
-                                        ProseBlock {
-                                            ThinkingRow(
-                                                label = status.label,
-                                                icon = status.icon ?: TfIcons.Reasoning,
-                                                accent = streaming,
-                                                providerDriver = status.providerDriver,
-                                                lowPower = isWatchMode,
-                                                entranceKey = thinkingEntranceKey,
-                                            )
+                                if (warmSlots.size >= DESKTOP_WARM_TIMELINE_SLOTS) {
+                                    val victim = warmSlots.minByOrNull { it.lastUsedSeq }
+                                    if (victim != null) {
+                                        slotMemory.getOrNull(victim.key)?.let { victimSlot ->
+                                            val victimList = victim.renderState.value.list
+                                            victimSlot.scrollIndex = victimList.firstVisibleItemIndex
+                                            victimSlot.scrollOffset = victimList.firstVisibleItemScrollOffset
+                                            victimSlot.hasSavedScroll = true
+                                            victimSlot.warmListState = null
                                         }
+                                        warmSlots.remove(victim)
                                     }
                                 }
+                                warmSlots.add(WarmTimelineSlot(slotMemoryKey, ++warmSeq[0], timelineRender))
                             }
                         }
-                        backgroundWork?.let { work ->
-                            val bgTop = when {
-                                unifiedLiveStatus != null || liveTurn.orphanSubagents.isNotEmpty() || optimisticPostTurn != null || hasVisibleAfter -> 16.dp
-                                headerAt != null -> 2.dp // WorkingTurnHeader bottom (14.dp) + 2.dp = 16.dp
-                                hasAnyAboveTail -> 18.dp
-                                else -> 0.dp
-                            }
-                            item(key = "background-work", contentType = "background-work") {
-                                Box(if (bgTop > 0.dp) Modifier.padding(top = bgTop) else Modifier) {
-                                    ProseBlock { BackgroundWorkRow(work, onOpenThread, onOpenAgents, live = state.canRead && connectedNow, subagents = effectiveAgents) }
-                                }
-                            }
-                        }
-                        itemsIndexed(state.requests, key = { idx, _ -> uniqueKeys.requests[idx] }, contentType = { _, _ -> "request" }) { index, request ->
-                            val reqTop = when {
-                                index > 0 || backgroundWork != null || unifiedLiveStatus != null || liveTurn.orphanSubagents.isNotEmpty() || optimisticPostTurn != null || hasVisibleAfter -> 18.dp
-                                headerAt != null -> 4.dp // WorkingTurnHeader bottom (14.dp) + 4.dp = 18.dp
-                                hasAnyAboveTail -> 18.dp
-                                else -> 0.dp
-                            }
-                            Box(if (reqTop > 0.dp) Modifier.padding(top = reqTop) else Modifier) {
-                                ProseBlock {
-                                    if (readOnly) ReadOnlyRequestNotice(request)
-                                    else ConversationRequestRow(
-                                        request = request,
-                                        answerController = answerController,
-                                        canSend = canSend,
-                                        answersPending = pendingAnswerUi.pendingIds,
-                                        answerRequest = answerRequest,
-                                        answerHandler = answerHandler,
-                                        respond = respond,
-                                        onDisplacedAnswers = { displaced ->
-                                            textHolder.displacedAnswers = textHolder.displacedAnswers + displaced
-                                            keepDisplacedAnswers()
-                                        },
+                        Box(Modifier.fillMaxSize()) {
+                            warmSlots.forEach { slot ->
+                                key(slot.key) {
+                                    WarmTimelineSlotHost(
+                                        slot = slot,
+                                        active = canPoolCurrent && slot.key == slotMemoryKey,
+                                        callbacks = timelineCallbacks,
                                     )
                                 }
                             }
+                            if (!canPoolCurrent) {
+                                ConversationTimelineViewportContent(
+                                    render = timelineRender,
+                                    callbacks = timelineCallbacks,
+                                    viewportModifier = keyboardViewport,
+                                    listModifier = listModifier,
+                                    thinkingVisibleState = thinkingVisibleState,
+                                    lastThinkingStatus = lastThinkingStatus,
+                                    entranceArmedProvider = entranceArmedProvider,
+                                )
+                            }
                         }
-                        // An out-of-range scroll target is clamped to the START of the last item.
-                        // Make the existing bottom padding that item so the first measure lays out
-                        // backwards from the end, even when the last reply is taller than the viewport.
-                        item(key = "timeline-end", contentType = "timeline-end") {
-                            Spacer(Modifier.height(listBottomPad))
-                        }
+                    } else {
+                        ConversationTimelineViewportContent(
+                            render = timelineRender,
+                            callbacks = timelineCallbacks,
+                            viewportModifier = keyboardViewport,
+                            listModifier = listModifier,
+                            thinkingVisibleState = thinkingVisibleState,
+                            lastThinkingStatus = lastThinkingStatus,
+                            entranceArmedProvider = entranceArmedProvider,
+                        )
                     }
                     val pillEnter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) +
                         scaleIn(TfMotion.SpatialSpring, initialScale = 0.88f) +
@@ -2723,6 +3461,16 @@ private fun ConversationHeader(
 ) {
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
+    val workingEnter = remember(animationsOff) {
+        if (animationsOff) EnterTransition.None else fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
+            scaleIn(TfMotion.RevealSpring, initialScale = 0.72f) +
+            expandHorizontally(TfMotion.SpatialIntSizeSpring, expandFrom = Alignment.Start)
+    }
+    val workingExit = remember(animationsOff) {
+        if (animationsOff) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
+            scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.72f) +
+            shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start)
+    }
     val leading = onBack != null || navigationIcon != null
     val layout = LocalConversationLayout.current
     val wide = layout.wide
@@ -2971,12 +3719,8 @@ private fun ConversationHeader(
                     )
                     AnimatedVisibility(
                         visible = working,
-                        enter = if (animationsOff) EnterTransition.None else fadeIn(tween(150, easing = ComposerEmphasizedDecelerate)) +
-                            scaleIn(TfMotion.RevealSpring, initialScale = 0.72f) +
-                            expandHorizontally(TfMotion.SpatialIntSizeSpring, expandFrom = Alignment.Start),
-                        exit = if (animationsOff) ExitTransition.None else fadeOut(tween(120, easing = ComposerEmphasizedAccelerate)) +
-                            scaleOut(tween(120, easing = ComposerEmphasizedAccelerate), targetScale = 0.72f) +
-                            shrinkHorizontally(tween(140, easing = ComposerEmphasizedAccelerate), shrinkTowards = Alignment.Start),
+                        enter = workingEnter,
+                        exit = workingExit,
                     ) {
                         Box(
                             modifier = Modifier
@@ -3523,12 +4267,31 @@ internal fun ConversationComposer(
     // The field edits a TextFieldValue (selection, IME composition) that follows the caller's text: a change made elsewhere
     // (a settled send clears it, a restored draft fills it) replaces the value and puts the cursor at the end.
     // Only the caret is saved, never the text (that is the caller's draft), so a rotation or fold keeps the cursor where it was.
-    var caretStart by rememberSaveable(envId, composerKey) { mutableIntStateOf(text.length) }
-    var caretEnd by rememberSaveable(envId, composerKey) { mutableIntStateOf(text.length) }
+    val slotMemory = LocalConversationSlotMemory.current
+    val composerSlotKey = remember(envId, composerKey) { "${envId.orEmpty()}:${composerKey.orEmpty()}" }
+    val composerSlotState = remember(slotMemory, composerSlotKey) { slotMemory?.getOrNull(composerSlotKey) }
+    var caretStart by if (slotMemory != null) {
+        remember(envId, composerKey) {
+            mutableIntStateOf(composerSlotState?.caretStart?.takeIf { it >= 0 } ?: text.length)
+        }
+    } else {
+        rememberSaveable(envId, composerKey) { mutableIntStateOf(text.length) }
+    }
+    var caretEnd by if (slotMemory != null) {
+        remember(envId, composerKey) {
+            mutableIntStateOf(composerSlotState?.caretEnd?.takeIf { it >= 0 } ?: text.length)
+        }
+    } else {
+        rememberSaveable(envId, composerKey) { mutableIntStateOf(text.length) }
+    }
     var edit by remember(envId, composerKey) { mutableStateOf(TextFieldValue(text, TextRange(caretStart.coerceIn(0, text.length), caretEnd.coerceIn(0, text.length)))) }
     val value = if (edit.text == text) edit else TextFieldValue(text, TextRange(text.length))
     // An explicit key: the picker's saved state must not depend on where the composer sits in the (wide or narrow) layout tree.
-    var modelOpen by rememberSaveable(envId, composerKey, key = "composer-model-open") { mutableStateOf(false) }
+    var modelOpen by if (slotMemory != null) {
+        remember(envId, composerKey) { mutableStateOf(false) }
+    } else {
+        rememberSaveable(envId, composerKey, key = "composer-model-open") { mutableStateOf(false) }
+    }
     // Ctrl+Shift+L stays registered even while the composer is collapsed in single-line pill state.
     val modelPickerWriteEnabled = state.canWrite && !state.busy
     RegisterShortcut(
@@ -3536,8 +4299,8 @@ internal fun ConversationComposer(
         enabled = !modelOpen && (modelPickerLoading(state.models, state.connection) || (modelPickerWriteEnabled && state.models.isNotEmpty())),
     ) { modelOpen = true }
     val extras = LocalConversationExtras.current
-    var dismissedSlash by remember { mutableStateOf<SlashTrigger?>(null) }
-    var dismissedMention by remember { mutableStateOf<MentionTrigger?>(null) }
+    var dismissedSlash by remember(envId, composerKey) { mutableStateOf<SlashTrigger?>(null) }
+    var dismissedMention by remember(envId, composerKey) { mutableStateOf<MentionTrigger?>(null) }
     val latestEditRef = remember(envId, composerKey) {
         object {
             var value: TextFieldValue = edit
@@ -3556,6 +4319,10 @@ internal fun ConversationComposer(
         edit = next
         caretStart = next.selection.start
         caretEnd = next.selection.end
+        composerSlotState?.let {
+            it.caretStart = next.selection.start
+            it.caretEnd = next.selection.end
+        }
         if (next.text != prevText) {
             val liveSplit = latestEditRef.split
             onFullText(joinComposerText(next.text, liveSplit.citations, liveSplit.references))
@@ -3589,11 +4356,13 @@ internal fun ConversationComposer(
             onFullText(joinComposerText(kept, liveSplit.citations, liveSplit.references))
         }
     }
-    LaunchedEffect(keyOffer) {
-        if (keyOffer?.status == PastedKeyStatus.Saved && pastedKeys.onTake(keyOffer)) {
-            latestEditRef.offerPending = false
-            val (nextText, cursor) = keyOffer.withReferences(latestEditRef.value.text)
-            edited(TextFieldValue(nextText, TextRange(cursor.coerceIn(0, nextText.length))))
+    if (keyOffer?.status == PastedKeyStatus.Saved) {
+        LaunchedEffect(keyOffer) {
+            if (pastedKeys.onTake(keyOffer)) {
+                latestEditRef.offerPending = false
+                val (nextText, cursor) = keyOffer.withReferences(latestEditRef.value.text)
+                edited(TextFieldValue(nextText, TextRange(cursor.coerceIn(0, nextText.length))))
+            }
         }
     }
     val slashTrigger = if (state.canWrite && !waiting && keyOffer == null && value.selection.collapsed) detectSlashTrigger(value.text, value.selection.end) else null
@@ -3606,7 +4375,7 @@ internal fun ConversationComposer(
     val slashItems = rememberComposerSlashItems(slashTrigger, state, draft, hasAttachments, activeProjectPath)
     val mentionTrigger = if (!slashMenuVisible && state.canWrite && !waiting && keyOffer == null && value.selection.collapsed) detectMentionTrigger(value.text, value.selection.end) else null
     val activeMentionTrigger = mentionTrigger?.takeIf { it != dismissedMention }
-    val menuSelection = remember { ComposerMenuSelectionState() }
+    val menuSelection = remember(envId, composerKey) { ComposerMenuSelectionState() }
     menuSelection.sync(slashTrigger, slashItems.size, activeMentionTrigger)
     fun selectMentionItem(item: MentionMenuItem) {
         val trigger = activeMentionTrigger ?: return
@@ -3737,8 +4506,8 @@ internal fun ConversationComposer(
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val latestConsumeFocus by rememberUpdatedState(onFocusRequestConsumed)
-    LaunchedEffect(requestFocusOnExpand) {
-        if (requestFocusOnExpand) {
+    if (requestFocusOnExpand) {
+        LaunchedEffect(envId, composerKey, requestFocusOnExpand) {
             latestConsumeFocus()
             val focused = runCatching { focus.requestFocus() }.getOrDefault(false)
             if (!focused) {
@@ -3749,9 +4518,9 @@ internal fun ConversationComposer(
         }
     }
     val haptics = LocalHapticFeedback.current
-    var dragX by remember { mutableFloatStateOf(0f) }
+    var dragX by remember(envId, composerKey) { mutableFloatStateOf(0f) }
     // 0 -> 1 while an accepted suggestion turns from ghost colour into the draft's colour.
-    val solidify = remember { Animatable(1f) }
+    val solidify = remember(envId, composerKey) { Animatable(1f) }
     fun acceptSuggestion() {
         val accepted = promptSuggestionToAccept(hint.display?.text.takeIf { ghostOn }, text) ?: return
         dragX = 0f
@@ -4055,16 +4824,26 @@ internal fun ConversationComposer(
         }
         val composerShape = if (fusedTopHeader != null) RoundedCornerShape(24.dp) else interpolatedComposerShape
         val targetFieldTop = if (compactHeight) 11.dp else 14.dp
+        val hasFusedTopHeader = fusedTopHeader != null
+        val composerBorder = remember(hasFusedTopHeader, c.line) {
+            BorderStroke(
+                width = if (hasFusedTopHeader) 0.5.dp else 1.dp,
+                color = if (hasFusedTopHeader) c.line.copy(alpha = 0.85f) else c.line,
+            )
+        }
+        val everHadCitations = remember(envId, composerKey) { booleanArrayOf(false) }
+        val everHadReferences = remember(envId, composerKey) { booleanArrayOf(false) }
+        val everHadAttachments = remember(envId, composerKey) { booleanArrayOf(false) }
+        if (split.citations.isNotEmpty()) everHadCitations[0] = true
+        if (split.references.isNotEmpty()) everHadReferences[0] = true
+        if (pendingAttachments.isNotEmpty()) everHadAttachments[0] = true
         Box(Modifier.fillMaxWidth()) {
             Surface(
                 Modifier.fillMaxWidth().composerPillPadding(showAnyBorderPill, reducedMotion).testTag("composer-capsule"),
                 shape = composerShape,
                 color = c.s1,
                 contentColor = c.text,
-                border = BorderStroke(
-                    width = if (fusedTopHeader != null) 0.5.dp else 1.dp,
-                    color = if (fusedTopHeader != null) c.line.copy(alpha = 0.85f) else c.line,
-                ),
+                border = composerBorder,
             ) {
                 Column {
                     if (fusedTopHeader != null) {
@@ -4078,43 +4857,57 @@ internal fun ConversationComposer(
                         if (reducedMotion) ExitTransition.None
                         else shrinkVertically(TfMotion.ComposerStageSizeSpring, shrinkTowards = Alignment.Bottom) + fadeOut(tween(90))
                     }
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = split.citations.isNotEmpty(),
-                        enter = chipStripEnter,
-                        exit = chipStripExit,
-                        label = "composer-citations-strip",
-                    ) {
-                        val shownCitations = split.citations.ifEmpty { chipRowSnapshot.citations }
-                        if (shownCitations.isNotEmpty()) {
-                            CitationChips(shownCitations, { openCitation = it }, { onFullText(removeCitation(fullText, it)) })
+                    val compactControlsEnter = remember(reducedMotion) {
+                        if (reducedMotion) EnterTransition.None
+                        else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring)
+                    }
+                    val compactControlsExit = remember(reducedMotion) {
+                        if (reducedMotion) ExitTransition.None
+                        else fadeOut(tween(65))
+                    }
+                    if (everHadCitations[0]) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = split.citations.isNotEmpty(),
+                            enter = chipStripEnter,
+                            exit = chipStripExit,
+                            label = "composer-citations-strip",
+                        ) {
+                            val shownCitations = split.citations.ifEmpty { chipRowSnapshot.citations }
+                            if (shownCitations.isNotEmpty()) {
+                                CitationChips(shownCitations, { openCitation = it }, { onFullText(removeCitation(fullText, it)) })
+                            }
                         }
                     }
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = split.references.isNotEmpty(),
-                        enter = chipStripEnter,
-                        exit = chipStripExit,
-                        label = "composer-references-strip",
-                    ) {
-                        val shownReferences = split.references.ifEmpty { chipRowSnapshot.references }
-                        if (shownReferences.isNotEmpty()) {
-                            ThreadReferenceChips(shownReferences, { onFullText(removeThreadReference(fullText, it.contextId)) })
+                    if (everHadReferences[0]) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = split.references.isNotEmpty(),
+                            enter = chipStripEnter,
+                            exit = chipStripExit,
+                            label = "composer-references-strip",
+                        ) {
+                            val shownReferences = split.references.ifEmpty { chipRowSnapshot.references }
+                            if (shownReferences.isNotEmpty()) {
+                                ThreadReferenceChips(shownReferences, { onFullText(removeThreadReference(fullText, it.contextId)) })
+                            }
                         }
                     }
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = pendingAttachments.isNotEmpty(),
-                        enter = chipStripEnter,
-                        exit = chipStripExit,
-                        label = "composer-attachments-strip",
-                    ) {
-                        val shownAttachments = pendingAttachments.ifEmpty { chipRowSnapshot.attachments }
-                        if (shownAttachments.isNotEmpty()) {
-                            PendingAttachmentChips(
-                                shownAttachments,
-                                enabled = !waiting,
-                                onRemove = onRemoveAttachment,
-                                uploadProgress = uploadProgress,
-                                onReplace = onReplaceAttachment,
-                            )
+                    if (everHadAttachments[0]) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = pendingAttachments.isNotEmpty(),
+                            enter = chipStripEnter,
+                            exit = chipStripExit,
+                            label = "composer-attachments-strip",
+                        ) {
+                            val shownAttachments = pendingAttachments.ifEmpty { chipRowSnapshot.attachments }
+                            if (shownAttachments.isNotEmpty()) {
+                                PendingAttachmentChips(
+                                    shownAttachments,
+                                    enabled = !waiting,
+                                    onRemove = onRemoveAttachment,
+                                    uploadProgress = uploadProgress,
+                                    onReplace = onReplaceAttachment,
+                                )
+                            }
                         }
                     }
                     Row(
@@ -4135,8 +4928,8 @@ internal fun ConversationComposer(
                     ) {
                         AnimatedVisibility(
                             visible = !composerExpanded,
-                            enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring),
-                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(65)),
+                            enter = compactControlsEnter,
+                            exit = compactControlsExit,
                         ) {
                             Box(Modifier.padding(end = 2.dp)) {
                                 ComposerAttachButton(
@@ -4226,8 +5019,8 @@ internal fun ConversationComposer(
                         )
                         AnimatedVisibility(
                             visible = !composerExpanded,
-                            enter = if (reducedMotion) EnterTransition.None else fadeIn(TfMotion.ComposerStageFloatSpring) + expandHorizontally(TfMotion.ComposerStageSizeSpring),
-                            exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(65)),
+                            enter = compactControlsEnter,
+                            exit = compactControlsExit,
                         ) {
                             val compactModel = if (draft != null) draft.model else state.selectedModel
                             val compactShown = catalogModel(compactModel, state.models)
@@ -4645,7 +5438,9 @@ private fun PrimaryComposerButton(
     val canMoveOn = onSendAndMoveOn != null && button.enabled && button.action != ComposerPrimary.Stop && button.action != ComposerPrimary.Resume
     val hasLongPressMenu = (button.offersAlternate || canMoveOn) && button.enabled
     // The menu only makes sense while at least one long-press option is available.
-    LaunchedEffect(hasLongPressMenu) { if (!hasLongPressMenu) menu = false }
+    if (menu && !hasLongPressMenu) {
+        SideEffect { menu = false }
+    }
     val actionDescription = when (button.action) {
         ComposerPrimary.Send -> tr("Send message", "发送消息")
         ComposerPrimary.Steer -> tr("Steer message", "转向引导消息")
@@ -4817,7 +5612,7 @@ internal fun QueuedMessagesStrip(
     onReorder: (String, String?) -> Unit = { _, _ -> },
 ) {
     val c = Tf.colors
-    var editingQueued by remember { mutableStateOf<QueuedMessage?>(null) }
+    var editingQueued by remember(state.environment?.id, state.selectedThreadId) { mutableStateOf<QueuedMessage?>(null) }
     editingQueued?.let { target ->
         QueuedMessageEditDialog(
             initialText = target.text,
@@ -6672,8 +7467,11 @@ private fun AnswerComposerBar(
     val c = Tf.colors
     val compactHeight = LocalCompactHeight.current
     val layout = LocalConversationLayout.current
-    var modelOpen by rememberSaveable(key = "answer-composer-model-open") { mutableStateOf(false) }
-    var edit by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
+    val answerScopeKey = remember(state.environment?.id, state.selectedThreadId, mode.placeholder) {
+        "${state.environment?.id}:${state.selectedThreadId}"
+    }
+    var modelOpen by rememberSaveable(answerScopeKey, key = "answer-composer-model-open") { mutableStateOf(false) }
+    var edit by remember(answerScopeKey) { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
     val value = if (edit.text == text) edit else TextFieldValue(text, TextRange(text.length))
     fun edited(next: TextFieldValue) {
         edit = next
@@ -6841,7 +7639,7 @@ private class StableSetMemo<T> {
  * `[fromIndex, toIndex)` is referentially identical (`===`), scanning from the trailing end first so
  * streaming tail updates mismatch in O(1) while settled prefixes short-circuit downstream `remember(shownBefore)`.
  */
-private class TimelineSliceMemo {
+internal class TimelineSliceMemo {
     private var lastSlice: List<ConversationEntry> = emptyList()
 
     fun slice(source: List<ConversationEntry>, fromIndex: Int, toIndex: Int): List<ConversationEntry> {
@@ -6879,7 +7677,7 @@ private class TimelineSliceMemo {
  * Caches `entries.count { it.startsUserTurn }` across streaming tail updates when only the trailing
  * entry instance changed and its `startsUserTurn` flag is unchanged (e.g. assistant token deltas).
  */
-private class TurnCountMemo {
+internal class TurnCountMemo {
     private var lastEntries: List<ConversationEntry> = emptyList()
     private var lastCount: Int = 0
 
@@ -6907,7 +7705,7 @@ private class TurnCountMemo {
  * Memoizes [liveTimelineIndex] across streaming tail updates when only the trailing entry instance
  * changed without altering its run ownership or streaming flag.
  */
-private class LiveTimelineIndexMemo {
+internal class LiveTimelineIndexMemo {
     private var lastEntries: List<ConversationEntry> = emptyList()
     private var lastActiveRunId: String? = null
     private var lastHeaderIndex: Int? = null
@@ -6961,7 +7759,7 @@ private fun ConversationEntry.belongsToRunId(runId: String): Boolean = when (thi
  * trailing entry instance changed and `entries.size`, `liveIndex`, and visible turn bounds are
  * unchanged, avoiding per-frame `entries.indices.filter` allocations.
  */
-private class TimelineWindowMemo {
+internal class TimelineWindowMemo {
     private var lastEntries: List<ConversationEntry> = emptyList()
     private var lastVisibleTurns: Int = -1
     private var lastKeepFrom: Int? = null
@@ -7012,7 +7810,7 @@ private class TimelineWindowMemo {
  * (e.g. streaming assistant message text delta or in-place tool output delta) without changing
  * the trailing item's spacing relative to the last visible entry before it.
  */
-private class TimelineTopSpacingsMemo {
+internal class TimelineTopSpacingsMemo {
     private var lastEntries: List<ConversationEntry> = emptyList()
     private var lastSpacings: List<Dp> = emptyList()
 
@@ -7145,13 +7943,17 @@ private fun ComposerBasicTextField(
     readOnly: Boolean = false,
     decorationBox: @Composable (@Composable () -> Unit) -> Unit,
 ) {
-    val fieldColor = lerp(ghostColor, textColor, solidifyState.value)
+    val progress = solidifyState.value
+    val fieldColor = if (progress >= 1f) textColor else lerp(ghostColor, textColor, progress)
+    val textStyle = remember(baseTextStyle, fieldColor) {
+        if (baseTextStyle.color == fieldColor) baseTextStyle else baseTextStyle.copy(color = fieldColor)
+    }
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
         readOnly = readOnly,
         maxLines = maxLines,
-        textStyle = baseTextStyle.copy(color = fieldColor),
+        textStyle = textStyle,
         cursorBrush = cursorBrush,
         onTextLayout = onTextLayout,
         modifier = modifier,
@@ -7344,7 +8146,7 @@ internal fun isNearConversationBottom(
  * Memoizes the start ordinal of [activeRunId] across streaming text deltas so steady-state token
  * updates avoid three full linear scans over `messages` and `activities` on every frame.
  */
-private class ActiveRunStartOrdinalMemo {
+internal class ActiveRunStartOrdinalMemo {
     private var lastRunId: String? = null
     private var lastRunsSize: Int = -1
     private var lastMessagesSize: Int = -1
@@ -7412,7 +8214,7 @@ private class ActiveRunStartOrdinalMemo {
  * when only the trailing streaming assistant message's text grew and its ID/role/runId did not change,
  * the metadata ID set cannot change, so we reuse the exact previous [Set] instance without scanning.
  */
-private class MessageMetadataIdsMemo {
+internal class MessageMetadataIdsMemo {
     private val setMemo = StableSetMemo<String>()
     private var lastEntries: List<ConversationEntry>? = null
     private var lastMessages: List<ConversationMessage>? = null
@@ -7452,7 +8254,7 @@ private class MessageMetadataIdsMemo {
  * 3-point prefix streaming-tail guard, and a rolling structural hash fallback over every item's
  * `(id, role, ordinal)` so mid-list replacements never hit stale cache.
  */
-private class AssistantMessageCountMemo {
+internal class AssistantMessageCountMemo {
     private var lastMessages: List<ConversationMessage>? = null
     private var lastSize: Int = -1
     private var lastHash: Int = 0
@@ -7503,21 +8305,22 @@ private fun rememberAssistantMessageCount(
     environmentId: String?,
     composerKey: String?,
     messages: List<ConversationMessage>,
+    memoOverride: AssistantMessageCountMemo? = null,
 ): Int {
-    val memo = remember(environmentId, composerKey) { AssistantMessageCountMemo() }
+    val memo = memoOverride ?: remember(environmentId, composerKey) { AssistantMessageCountMemo() }
     return if (enabled) memo.resolve(messages) else 0
 }
 
 /**
  * Stable summary of user-message identity and max ordinal, immune to streaming assistant text deltas.
  */
-private data class UserMessagesFingerprint(
+internal data class UserMessagesFingerprint(
     val lastUserId: String?,
     val lastUserText: String?,
     val maxUserOrdinal: Int?,
 )
 
-private class UserMessagesFingerprintMemo {
+internal class UserMessagesFingerprintMemo {
     private var lastMessages: List<ConversationMessage>? = null
     private var lastSize: Int = -1
     private var lastHash: Int = 0
@@ -7762,16 +8565,20 @@ private data class BottomFollowSample(
 private fun ConversationBottomFollowEffect(
     list: LazyListState,
     followingState: MutableState<Boolean>,
+    threadKey: String,
     showJumpToLatest: Boolean,
     nearBottomThresholdPx: Int,
     reducedMotion: Boolean,
     programmaticScroll: BooleanArray,
 ) {
+    val latestFollowingState by rememberUpdatedState(followingState)
+    val latestThreadKey by rememberUpdatedState(threadKey)
     val latestShowJumpToLatest by rememberUpdatedState(showJumpToLatest)
     val latestReducedMotion by rememberUpdatedState(reducedMotion)
     val fallbackOffscreenItemPx = with(LocalDensity.current) { 56.dp.toPx() }
     LaunchedEffect(list) {
         var lastHeight = -1
+        var lastThread = latestThreadKey
         var wasNearBottom = true
         var imeShrinkingUntilMillis = 0L
         var smoothChaseJob: kotlinx.coroutines.Job? = null
@@ -7780,9 +8587,10 @@ private fun ConversationBottomFollowEffect(
             if (smoothChaseJob?.isActive == true) return
             smoothChaseJob = launch {
                 var prevFrameNanos = 0L
+                val chaseThread = latestThreadKey
                 while (true) {
                     val frameNanos = withFrameNanos { it }
-                    if (!followingState.value || latestShowJumpToLatest || list.isScrollInProgress || !list.canScrollForward) {
+                    if (latestThreadKey != chaseThread || !latestFollowingState.value || latestShowJumpToLatest || list.isScrollInProgress || !list.canScrollForward) {
                         break
                     }
                     val info = list.layoutInfo
@@ -7831,7 +8639,8 @@ private fun ConversationBottomFollowEffect(
             val height = info.viewportSize.height
             val total = info.totalItemsCount
             val atEnd = !list.canScrollForward
-            val canFollow = followingState.value && !latestShowJumpToLatest && !list.isScrollInProgress
+            val threadNow = latestThreadKey
+            val canFollow = latestFollowingState.value && !latestShowJumpToLatest && !list.isScrollInProgress
             val last = if (canFollow) info.visibleItemsInfo.lastOrNull() else null
             val lastIndex = last?.index ?: -1
             val overflow = when {
@@ -7840,7 +8649,7 @@ private fun ConversationBottomFollowEffect(
                 else -> -1
             }
             val nearBottom = atEnd || (overflow in 0..nearBottomThresholdPx)
-            BottomFollowSample(
+            threadNow to BottomFollowSample(
                 height = height,
                 total = total,
                 atEnd = atEnd,
@@ -7849,7 +8658,15 @@ private fun ConversationBottomFollowEffect(
                 overflow = overflow,
                 canFollow = canFollow,
             )
-        }.collect { sample ->
+        }.collect { (threadNow, sample) ->
+            val switchedThread = threadNow != lastThread
+            if (switchedThread) {
+                lastThread = threadNow
+                if (smoothChaseJob?.isActive == true) smoothChaseJob?.cancel()
+                wasNearBottom = sample.nearBottom
+                lastHeight = sample.height
+                return@collect
+            }
             val nowMs = System.currentTimeMillis()
             val shrinkingNow = sample.height < lastHeight && lastHeight > 0
             if (shrinkingNow) {
@@ -7910,7 +8727,14 @@ private fun ComposerDraftHydrationEffect(
     textHolder: ComposerTextHolder,
     edited: Boolean,
 ) {
-    LaunchedEffect(editorKey, composerDrafts.loaded) {
+    val loaded = composerDrafts.loaded
+    if (!loaded || editorKey == null) return
+    val loadedTextNow = composerDrafts.get(editorKey)?.text.orEmpty()
+    val needsHydration = textHolder.pendingCitationsBeforeHydration.isNotEmpty() ||
+        textHolder.editedBeforeHydration ||
+        (!edited && textHolder.text == textHolder.syncedDraft && textHolder.syncedDraft != loadedTextNow)
+    if (!needsHydration) return
+    LaunchedEffect(editorKey, loaded) {
         if (!composerDrafts.loaded) return@LaunchedEffect
         val key = editorKey ?: return@LaunchedEffect
         val loadedText = composerDrafts.get(key)?.text.orEmpty()
@@ -8054,7 +8878,7 @@ private val TIMELINE_RESERVED_KEYS: Set<String> = setOf(
     "bottom",
 )
 
-private class TimelineUniqueKeys(
+internal data class TimelineUniqueKeys(
     val before: List<String>,
     val after: List<String>,
     val requests: List<String>,
@@ -8074,12 +8898,38 @@ private fun allocateUniqueTimelineKey(base: String, used: MutableSet<String>): S
 
 private val EmptyTimelineUniqueKeys = TimelineUniqueKeys(emptyList(), emptyList(), emptyList(), null, null)
 
-private class BeforeTimelineUniqueKeysCache(
+internal class BeforeTimelineUniqueKeysCache(
     val keys: List<String>,
     val used: Set<String>,
 )
 
-private class TimelineUniqueKeysTailMemo {
+internal class BeforeTimelineUniqueKeysMemo {
+    private var lastBefore: List<ConversationEntry>? = null
+    private var cached: BeforeTimelineUniqueKeysCache = BeforeTimelineUniqueKeysCache(emptyList(), TIMELINE_RESERVED_KEYS)
+
+    fun resolve(entries: List<ConversationEntry>): BeforeTimelineUniqueKeysCache {
+        val prev = lastBefore
+        if (prev != null &&
+            (prev === entries ||
+                (isSameListPrefixByThreePointSample(prev, entries) && prev.last().key == entries.last().key))
+        ) {
+            lastBefore = entries
+            return cached
+        }
+        val used = HashSet<String>(entries.size + TIMELINE_RESERVED_KEYS.size + 4)
+        used.addAll(TIMELINE_RESERVED_KEYS)
+        val beforeKeys = ArrayList<String>(entries.size)
+        for (i in entries.indices) {
+            beforeKeys.add(allocateUniqueTimelineKey(entries[i].key, used))
+        }
+        val next = BeforeTimelineUniqueKeysCache(beforeKeys, used)
+        lastBefore = entries
+        cached = next
+        return next
+    }
+}
+
+internal class TimelineUniqueKeysTailMemo {
     private var lastBeforeCache: BeforeTimelineUniqueKeysCache? = null
     private var lastAfter: List<ConversationEntry>? = null
     private var lastRequests: List<RuntimeRequest>? = null
@@ -8138,34 +8988,11 @@ private fun rememberTimelineUniqueKeys(
     requests: List<RuntimeRequest>,
     headerKeyBase: String?,
     optimisticKeyBase: String?,
+    beforeMemoOverride: BeforeTimelineUniqueKeysMemo? = null,
+    tailMemoOverride: TimelineUniqueKeysTailMemo? = null,
 ): TimelineUniqueKeys {
-    val beforeMemo = remember {
-        object {
-            var lastBefore: List<ConversationEntry>? = null
-            var cached: BeforeTimelineUniqueKeysCache = BeforeTimelineUniqueKeysCache(emptyList(), TIMELINE_RESERVED_KEYS)
-            fun resolve(entries: List<ConversationEntry>): BeforeTimelineUniqueKeysCache {
-                val prev = lastBefore
-                if (prev != null &&
-                    (prev === entries ||
-                        (isSameListPrefixByThreePointSample(prev, entries) && prev.last().key == entries.last().key))
-                ) {
-                    lastBefore = entries
-                    return cached
-                }
-                val used = HashSet<String>(entries.size + TIMELINE_RESERVED_KEYS.size + 4)
-                used.addAll(TIMELINE_RESERVED_KEYS)
-                val beforeKeys = ArrayList<String>(entries.size)
-                for (i in entries.indices) {
-                    beforeKeys.add(allocateUniqueTimelineKey(entries[i].key, used))
-                }
-                val next = BeforeTimelineUniqueKeysCache(beforeKeys, used)
-                lastBefore = entries
-                cached = next
-                return next
-            }
-        }
-    }
-    val tailMemo = remember { TimelineUniqueKeysTailMemo() }
+    val beforeMemo = beforeMemoOverride ?: remember { BeforeTimelineUniqueKeysMemo() }
+    val tailMemo = tailMemoOverride ?: remember { TimelineUniqueKeysTailMemo() }
     if (!enabled) return EmptyTimelineUniqueKeys
     val beforeCache = remember(beforeMemo, shownBefore) { beforeMemo.resolve(shownBefore) }
     return remember(tailMemo, beforeCache, shownAfter, requests, headerKeyBase, optimisticKeyBase) {
