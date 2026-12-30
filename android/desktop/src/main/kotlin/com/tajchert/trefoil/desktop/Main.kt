@@ -351,14 +351,27 @@ private class DesktopAppUpdatePrefsStore(
     }
 }
 
+private fun startupRefreshRate(geometry: ResolvedWindowGeometry): Int = runCatching {
+    val environment = GraphicsEnvironment.getLocalGraphicsEnvironment()
+    val screen = if (geometry.savedX != null && geometry.savedY != null) {
+        val x = geometry.savedX + geometry.width / 2
+        val y = geometry.savedY + geometry.height / 2
+        environment.screenDevices.firstOrNull { it.defaultConfiguration.bounds.contains(x, y) }
+    } else null
+    (screen ?: environment.defaultScreenDevice).displayMode.refreshRate
+}.getOrDefault(0)
+
 fun main() {
-    // Load persisted render settings before initializing any Compose/AWT window.
-    // External JVM -D overrides always take precedence via putIfAbsent.
-    val renderConfigStore = DesktopRenderConfigStore()
-    applyDesktopRenderProperties(renderConfigStore.load(), isWindows = IS_WINDOWS)
     System.setProperty("awt.useSystemAAFontSettings", "on")
     System.setProperty("swing.aatext", "true")
     val model = DesktopAppModel()
+    val initialGeometry = resolveInitialWindowGeometry(model.loadWindowGeometry())
+    val renderConfigStore = DesktopRenderConfigStore()
+    // Resolve the actual startup monitor before Compose creates the first Skia layer.
+    applyDesktopRenderProperties(
+        renderConfigStore.load(), isWindows = IS_WINDOWS,
+        refreshHz = if (IS_WINDOWS) startupRefreshRate(initialGeometry) else 0,
+    )
     val appUpdateScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val appUpdateHttp = OkHttpClient()
     val appUpdatePlatform = when {
@@ -375,7 +388,6 @@ fun main() {
     val paneLayoutStore = DesktopPaneLayoutStore()
     val useJbrTitleBar = IS_WINDOWS && isJbrCustomTitleBarAvailable()
     val useUndecoratedWindows = IS_WINDOWS && !useJbrTitleBar
-    val initialGeometry = resolveInitialWindowGeometry(model.loadWindowGeometry())
     application {
         val windowState = rememberWindowState(
             placement = if (initialGeometry.maximized) WindowPlacement.Maximized else WindowPlacement.Floating,
@@ -1614,7 +1626,6 @@ private fun DesktopAppContent(
                 onPair = model::pair,
                 onConnect = model::selectMachine,
                 onSelectThread = model::selectThread,
-                onSelectThreadFast = model::selectThreadFast,
                 onSend = model::send,
                 onSubmitMessage = model::submitMessage,
                 onConsumeSendOutcome = model::consumeSendOutcome,

@@ -899,9 +899,21 @@ internal fun applyDesktopRenderProperties(
     config: DesktopRenderConfig,
     properties: Properties = System.getProperties(),
     isWindows: Boolean = IS_WINDOWS_OS,
+    refreshHz: Int = 0,
+    architecture: String = System.getProperty("os.arch", ""),
 ) {
-    config.renderApi.skikoValue?.let { api ->
-        properties.putIfAbsent(DesktopRenderConfigStore.SKIKO_RENDER_API_PROP, api)
+    // Skiko batches Windows GL swaps and waits for the compositor via DwmFlush.
+    // Prefer that path on fast displays, leaving ordinary and unknown rates on
+    // the platform default. Windows ARM has no Skiko OpenGL backend.
+    val windowsX64 = isWindows && isX64(architecture)
+    val api = when {
+        isWindows && !windowsX64 && config.renderApi == DesktopRenderApi.OPENGL -> DesktopRenderApi.AUTO
+        config.renderApi != DesktopRenderApi.AUTO -> config.renderApi
+        windowsX64 && refreshHz >= 90 -> DesktopRenderApi.OPENGL
+        else -> DesktopRenderApi.AUTO
+    }
+    api.skikoValue?.let { value ->
+        properties.putIfAbsent(DesktopRenderConfigStore.SKIKO_RENDER_API_PROP, value)
     }
     if (isWindows) {
         properties.putIfAbsent(
@@ -910,6 +922,9 @@ internal fun applyDesktopRenderProperties(
         )
     }
 }
+
+internal fun isX64(architecture: String = System.getProperty("os.arch", "")): Boolean =
+    architecture.equals("amd64", ignoreCase = true) || architecture.equals("x86_64", ignoreCase = true)
 
 private val HEX_CHARS = "0123456789abcdef".toCharArray()
 

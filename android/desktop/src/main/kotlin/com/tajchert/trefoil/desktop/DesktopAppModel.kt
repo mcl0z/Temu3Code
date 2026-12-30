@@ -1956,27 +1956,19 @@ internal class DesktopAppModel(
         _working.value = false; _connectionAttempt.value = ConnectionAttempt()
     }
 
-    fun selectThreadFast(id: String): ClientState? {
-        selectThread(id)
-        val latest = state.value
-        return latest.takeIf { it.selectedThreadId == id }
-    }
-
     fun selectThread(id: String) {
         dropPendingOpen()
         drafts.clear()
         _notice.value = null
         val target = client
         val envId = target.state.value.environment?.id
-        // Synchronous in-memory cache fast path: populates selectedThreadId and cached messages on frame 0.
-        val cached = clientSlot.trySelectCachedThread(id)
-        if (envId != null) {
-            // DesktopPrefs coalesces disk writes on its own executor. Keep the in-memory edits in tap order.
-            prefs.setLastThreadId(envId, id)
-            if (!cached) restoreThreadSnapshotInBackground(envId, id)
-        }
+        // Persist the user's last choice in click order. The session publishes the selected
+        // projection through ActiveClientSlot's generation-checked state forwarder.
+        if (envId != null) prefs.setLastThreadId(envId, id)
         threadSelection.start(
             isCurrent = { client === target && target.state.value.environment?.id == envId },
+            tryCache = { target.trySelectCachedThread(id) },
+            onCacheMiss = { if (envId != null) restoreThreadSnapshotInBackground(envId, id) },
             open = { target.selectThread(id) },
             onFailure = { _notice.value = l10n("Could not open the thread.", "无法打开该会话。") },
         )

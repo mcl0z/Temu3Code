@@ -2,12 +2,60 @@ package com.tajchert.trefoil.desktop
 
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.ui.dispatchThreadSelection
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
 
 class DesktopThreadSelectionTest {
+    @Test fun supersededBlockingCacheHitNeverSubscribesOrRestores() = runBlocking {
+        val ui = Thread.currentThread()
+        val started = CompletableDeferred<Thread>()
+        val release = CountDownLatch(1)
+        val events = mutableListOf<String>()
+        coroutineScope {
+            val selection = DesktopThreadSelection(this)
+            selection.start(
+                isCurrent = { true },
+                tryCache = {
+                    started.complete(Thread.currentThread())
+                    check(release.await(5, TimeUnit.SECONDS))
+                    true
+                },
+                open = { events += "stale" },
+                onFailure = { fail("Failed cache read") },
+            )
+            try {
+                assertNotSame(ui, withTimeout(5_000) { started.await() })
+                selection.start(
+                    isCurrent = { true },
+                    tryCache = { assertNotSame(ui, Thread.currentThread()); false },
+                    onCacheMiss = { assertSame(ui, Thread.currentThread()); events += "restore" },
+                    open = { assertNotSame(ui, Thread.currentThread()); events += "current" },
+                    onFailure = { fail("Failed latest open") },
+                )
+            } finally {
+                release.countDown()
+            }
+        }
+        assertEquals(listOf("restore", "current"), events)
+    }
+
+    @Test fun changingMachineDuringCacheReadDoesNotReopenOnNewMachine() = runBlocking {
+        var active = true
+        coroutineScope {
+            DesktopThreadSelection(this).start(
+                isCurrent = { active },
+                tryCache = { active = false; false },
+                onCacheMiss = { fail("Wrong machine") },
+                open = { fail("Wrong machine") },
+                onFailure = { fail("Stale notification") },
+            )
+        }
+    }
+
     @Test fun cacheMissDispatchesOnlyOnceAndCacheHitReturnsSameFrame() {
         val selected = ClientState(selectedThreadId = "cached")
         val requests = mutableListOf<String>()

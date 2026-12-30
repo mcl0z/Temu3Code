@@ -15,11 +15,29 @@ internal class DesktopThreadSelection(
         job = null
     }
 
-    fun start(isCurrent: () -> Boolean, open: suspend () -> Unit, onFailure: () -> Unit) {
+    fun start(
+        isCurrent: () -> Boolean,
+        open: suspend () -> Unit,
+        onFailure: () -> Unit,
+        tryCache: () -> Boolean = { false },
+        onCacheMiss: (() -> Unit)? = null,
+    ) {
         cancel()
         job = scope.launch {
             try {
-                withContext(dispatcher) { if (isCurrent()) open() }
+                val ui = coroutineContext
+                withContext(dispatcher) {
+                    if (!isCurrent()) return@withContext
+                    // A hit can block on the session lock and reproject a full conversation.
+                    // The sidebar already shows openingThreadId, so neither path needs the EDT.
+                    val cached = tryCache()
+                    ensureActive()
+                    if (!cached && onCacheMiss != null && isCurrent()) {
+                        withContext(ui.minusKey(Job)) { if (isCurrent()) onCacheMiss() }
+                    }
+                    ensureActive()
+                    if (isCurrent()) open()
+                }
             } catch (_: Exception) {
                 // Superseded clicks must never replace a newer thread's notice.
                 ensureActive()

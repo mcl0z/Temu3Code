@@ -7,7 +7,13 @@ $prefix = "Temu3Code-windows-$Arch"
 
 # Check the actual PE headers. A native runner can still have an emulated x64 JDK.
 $expectedMachine = if ($Arch -eq 'arm64') { 0xAA64 } else { 0x8664 }
-foreach ($file in @('Temu3Code.exe', 'runtime/bin/server/jvm.dll', "app/skiko-windows-$Arch.dll")) {
+$binaries = @('Temu3Code.exe', 'runtime/bin/server/jvm.dll', "app/skiko-windows-$Arch.dll",
+              "app/skiko-platform-windows-$Arch.dll", "app/skiko-ganesh-windows-$Arch.dll")
+if ($Arch -eq 'x64') {
+    $binaries += 'app/resources/PresentMon.exe'
+    if (-not (Test-Path (Join-Path $appDir 'app/resources/PresentMon-LICENSE.txt'))) { throw 'Missing PresentMon license.' }
+}
+foreach ($file in $binaries) {
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Join-Path $appDir $file)))
     try {
         $reader.BaseStream.Position = 0x3C

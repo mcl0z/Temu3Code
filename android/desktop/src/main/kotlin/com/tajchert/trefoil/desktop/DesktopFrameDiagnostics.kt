@@ -19,7 +19,14 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.swing.Swing
 import java.util.Locale
 
-/** Compose frame clock intervals, not GPU presentation timestamps. No continuous polling when idle. */
+private data class DesktopSample(
+    val draws: FrameSample?,
+    val displayed: FrameSample?,
+    val gaps: Int,
+    val uiWait: Long,
+    val clickToDraw: Long,
+)
+
 internal data class FrameSample(val median: Long, val p95: Long, val longest: Long, val uiWait: Long)
 
 internal fun summarizeFrames(intervals: List<Long>, uiWait: Long): FrameSample? {
@@ -40,7 +47,9 @@ internal class DesktopFrameDiagnostics(
     private val initialRenderConfig: DesktopRenderConfig = renderConfigStore.load()
     private var renderConfig by mutableStateOf(initialRenderConfig)
     private var running by mutableStateOf(false)
-    private var result by mutableStateOf<FrameSample?>(null)
+    private var result by mutableStateOf<DesktopSample?>(null)
+    private val measureDisplay = isWindows && isX64()
+    private val settingsWriter = Dispatchers.IO.limitedParallelism(1)
     private var job: Job? = null
 
     fun cancel() = job?.cancel()
@@ -48,7 +57,7 @@ internal class DesktopFrameDiagnostics(
     private fun updateRenderConfig(next: DesktopRenderConfig) {
         if (next == renderConfig) return
         renderConfig = next
-        scope.launch(Dispatchers.IO) {
+        scope.launch(settingsWriter) {
             runCatching { renderConfigStore.save(next) }
         }
     }
@@ -57,28 +66,35 @@ internal class DesktopFrameDiagnostics(
         if (running) return
         running = true
         result = null
-        job = scope.launch {
+        job = scope.launch(Dispatchers.Swing) {
+            val probe = DrawProbe()
             try {
-                val intervals = ArrayList<Long>(1500)
+                val display = if (measureDisplay) async { samplePresentedFrames() } else null
                 var maxWait = 0L
-                withTimeoutOrNull(10_000L) {
-                    // Probe queueing separately from frame cadence. Sample on the same AWT
-                    // thread as the window, without updating Compose state every frame.
-                    launch(Dispatchers.Default) {
-                        while (isActive) {
-                            delay(50)
-                            val queued = System.nanoTime()
-                            withContext(Dispatchers.Swing) { maxWait = maxOf(maxWait, System.nanoTime() - queued) }
+                val detach = probe.attach(window.contentPane)
+                try {
+                    // Dispatch a no-op to time the event queue. Never request a frame:
+                    // the old frame-clock loop could keep an idle VRR display awake.
+                    withTimeoutOrNull(SAMPLE_SECONDS * 1000) {
+                        withContext(Dispatchers.Default) {
+                            while (isActive) {
+                                delay(50)
+                                val queued = System.nanoTime()
+                                withContext(Dispatchers.Swing) { maxWait = maxOf(maxWait, System.nanoTime() - queued) }
+                            }
                         }
                     }
-                    var last = withFrameNanos { it }
-                    while (isActive) {
-                        val now = withFrameNanos { it }
-                        if (now > last) intervals.add(now - last)
-                        last = now
-                    }
+                } finally {
+                    detach()
                 }
-                result = summarizeFrames(intervals, maxWait)
+                val presented = display?.await()
+                result = DesktopSample(
+                    draws = summarizeFrames(probe.intervals.active, maxWait),
+                    displayed = presented?.let { summarizeFrames(it.active, maxWait) },
+                    gaps = probe.intervals.gaps,
+                    uiWait = maxWait,
+                    clickToDraw = probe.longestClickNs,
+                )
             } finally {
                 running = false
             }
@@ -111,10 +127,17 @@ internal class DesktopFrameDiagnostics(
                         selected = renderConfig.renderApi == DesktopRenderApi.DIRECT3D,
                         onClick = { updateRenderConfig(renderConfig.copy(renderApi = DesktopRenderApi.DIRECT3D)) },
                     )
-                    RenderBackendOption(
+                    if (isX64()) RenderBackendOption(
                         label = "OpenGL",
                         selected = renderConfig.renderApi == DesktopRenderApi.OPENGL,
                         onClick = { updateRenderConfig(renderConfig.copy(renderApi = DesktopRenderApi.OPENGL)) },
+                    )
+                }
+                if (isX64() && renderConfig.renderApi == DesktopRenderApi.AUTO) {
+                    Text(
+                        tr("Auto prefers OpenGL on startup displays at 90 Hz or above.",
+                            "自动模式在启动屏幕刷新率达到 90 Hz 时优先使用 OpenGL。"),
+                        style = TrefoilType.meta, color = Tf.colors.muted,
                     )
                 }
                 SettingsSwitchRow(
@@ -138,16 +161,38 @@ internal class DesktopFrameDiagnostics(
             }
             Text(
                 tr(
-                    "Start a 10-second sample, switch chats or scroll, then return here. Measures Compose frame intervals and UI queue waits locally.",
-                    "开始采样后，在 10 秒内切换会话或滚动，再回这里查看。仅在本机统计 Compose 帧间隔和界面线程排队时间。",
+                    "Switch chats or scroll during the 10-second sample. Gaps over 250 ms are counted separately.",
+                    "采样 10 秒，期间可以切换会话或滚动。超过 250 毫秒的绘制间隔单独计数。",
                 ),
+                style = TrefoilType.meta, color = Tf.colors.muted,
+            )
+            if (measureDisplay) Text(
+                tr("PresentMon measures this app’s displayed frames locally during sampling only.",
+                    "仅在采样时用 PresentMon 在本机测量本应用的上屏帧。"),
                 style = TrefoilType.meta, color = Tf.colors.muted,
             )
             result?.let { sample ->
                 fun ms(ns: Long) = String.format(Locale.getDefault(), "%.1f ms", ns / 1e6)
-                SettingsInfoRow(tr("Median frame interval", "帧间隔中位数"), ms(sample.median))
-                SettingsInfoRow(tr("95th percentile interval", "帧间隔 P95"), ms(sample.p95))
-                SettingsInfoRow(tr("Longest interval", "最长帧间隔"), ms(sample.longest))
+                if (measureDisplay) {
+                    val presented = sample.displayed
+                    if (presented != null) {
+                        SettingsInfoRow(tr("Display interval · median", "上屏间隔中位数"), ms(presented.median))
+                        SettingsInfoRow(tr("Display interval · P95", "上屏间隔 P95"), ms(presented.p95))
+                    } else {
+                        SettingsInfoRow(tr("Display intervals", "上屏间隔"), tr("Unavailable", "未采集到"))
+                    }
+                }
+                if (sample.draws != null) {
+                    SettingsInfoRow(tr("Draw interval · median", "绘制间隔中位数"), ms(sample.draws.median))
+                    SettingsInfoRow(tr("Draw interval · P95", "绘制间隔 P95"), ms(sample.draws.p95))
+                    SettingsInfoRow(tr("Longest active interval", "最长连续绘制间隔"), ms(sample.draws.longest))
+                } else {
+                    SettingsInfoRow(tr("Draw intervals", "绘制间隔"), tr("No active frames", "无连续绘制"))
+                }
+                SettingsInfoRow(tr("Draw gaps over 250 ms", "绘制间隔超过 250 毫秒"), sample.gaps.toString())
+                if (sample.clickToDraw > 0) {
+                    SettingsInfoRow(tr("Longest release to draw", "松开鼠标到下次绘制最长耗时"), ms(sample.clickToDraw))
+                }
                 SettingsInfoRow(tr("Longest UI queue wait", "界面线程最长排队"), ms(sample.uiWait))
             }
             OutlinedButton(onClick = ::sample, enabled = !running) {

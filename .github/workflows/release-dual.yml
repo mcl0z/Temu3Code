@@ -68,11 +68,25 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-home-cache-cleanup: true
+      - name: Stage verified PresentMon console and license
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $dir = 'android/desktop/build/diagnostics/windows-x64'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Invoke-WebRequest -Uri 'https://github.com/GameTechDev/PresentMon/releases/download/v2.6.1/PresentMon-2.6.1-x64.exe' -OutFile "$dir/PresentMon.exe"
+          if ((Get-FileHash "$dir/PresentMon.exe").Hash -ne '809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a') {
+            throw 'Unexpected PresentMon binary'
+          }
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/GameTechDev/PresentMon/v2.6.1/LICENSE.txt' -OutFile "$dir/PresentMon-LICENSE.txt"
+          if ((Get-FileHash "$dir/PresentMon-LICENSE.txt").Hash -ne '4c949341b1893c8c6ad82f7fb4eedf622cd1fd9c22a9af8f19b2dac19d1947b6') {
+            throw 'Unexpected PresentMon license'
+          }
       - name: Build native Windows application
         shell: pwsh
         working-directory: android
         run: |
-          $tasks = @(':desktop:createDistributable')
+          $tasks = @(':desktop:test', ':desktop:createDistributable')
           if ($env:WINDOWS_ARCH -eq 'x64') { $tasks += ':desktop:packageMsi' }
           .\gradlew.bat @tasks --no-daemon --configure-on-demand "-Dorg.gradle.jvmargs=-Xmx3g" "-Dkotlin.daemon.jvm.options=-Xmx7g"
       - name: Verify native binaries and package ZIP and MSI
