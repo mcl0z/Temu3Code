@@ -60,6 +60,40 @@ class UsageScreenTest {
         compose.onNodeWithText("Input 1.2K · Output 300 · Cached 200").assertExists()
     }
 
+    @Test fun repeatedSourceIssuesShowOncePerProviderAndStatusOnBothHistoryTabs() {
+        val today = report.copy(
+            range = UsageRange.Today, providers = emptyList(), models = emptyList(),
+            sources = listOf(
+                UsageSourceState("antigravity", "missing", "Instance A"),
+                UsageSourceState("antigravity", "missing", "Instance B"),
+                UsageSourceState("antigravity", "partial"),
+                UsageSourceState("codex", "missing"),
+                UsageSourceState("codex", "ok"),
+            ),
+        )
+        val usage = UsageUiState(range = UsageRange.Today, reports = mapOf(UsageRange.Today to today))
+        compose.setContent { TrefoilTheme { UsageScreen(state, usage, {}, {}, {}, {}) } }
+        for (tab in listOf("Cost", "Tokens")) {
+            compose.onNodeWithText(tab).performClick()
+            compose.onAllNodesWithText("Antigravity usage: missing").assertCountEquals(1)
+            compose.onNodeWithText("Antigravity usage: partial").assertExists()
+            compose.onNodeWithText("Codex usage: missing").assertExists()
+            compose.onNodeWithText("Codex usage: ok").assertDoesNotExist()
+        }
+    }
+
+    @Test fun modelRowsWithColonsInDifferentPartsOfTheKeyBothRender() {
+        val today = report.copy(
+            range = UsageRange.Today, providers = emptyList(),
+            models = listOf(UsageBreakdown("p:x", "m", 1.0), UsageBreakdown("p", "x:m", 2.0)),
+        )
+        val usage = UsageUiState(range = UsageRange.Today, reports = mapOf(UsageRange.Today to today))
+        compose.setContent { TrefoilTheme { UsageScreen(state, usage, {}, {}, {}, {}) } }
+        compose.onNodeWithText("Cost").performClick()
+        compose.onNodeWithText("m").assertExists()
+        compose.onNodeWithText("x:m").assertExists()
+    }
+
     @Test fun rangeChipAndToolbarInvokeCallbacks() {
         var selected: UsageRange? = null
         var backs = 0

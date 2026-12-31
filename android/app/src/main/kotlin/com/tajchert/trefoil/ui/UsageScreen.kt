@@ -793,11 +793,15 @@ private fun LazyListScope.historyItems(usage: UsageUiState, range: UsageRange, o
         if (report.providers.isNotEmpty()) item(key = "providers-heading", contentType = "section-label") { SectionLabel(tr("Providers", "服务商")) }
         items(report.providers, key = { "provider:${it.provider}" }, contentType = { "breakdown-row" }) { UsageBreakdownRow(it, report, cost) }
         if (report.models.isNotEmpty()) item(key = "models-heading", contentType = "section-label") { SectionLabel(tr("Models", "模型")) }
-        items(report.models, key = { "model:${it.provider}:${it.model.orEmpty()}" }, contentType = { "breakdown-row" }) { UsageBreakdownRow(it, report, cost) }
+        items(report.models, key = { "model:${it.provider.length}:${it.provider}:${it.model.orEmpty()}" }, contentType = { "breakdown-row" }) { UsageBreakdownRow(it, report, cost) }
     }
     if (report.unpricedRecords > 0) item(key = "unpriced-note", contentType = "note") { UsageNote(tr("${report.unpricedRecords} unpriced records; estimated cost may be incomplete.", "${report.unpricedRecords} 条记录暂无定价，预估费用可能不完整。")) }
     if (report.pricingStatus == "unavailable") item(key = "pricing-unavailable", contentType = "note") { UsageNote(tr("Model pricing is unavailable.", "模型定价暂不可用。")) }
-    val sourceIssues = report.sources.filter { it.status in setOf("missing", "partial", "failed") }
+    // Multiple instances can report the same issue. The note only displays provider and status.
+    val sourceIssues = report.sources.asSequence()
+        .filter { it.status == "missing" || it.status == "partial" || it.status == "failed" }
+        .distinctBy { it.provider to it.status }
+        .toList()
     items(sourceIssues, key = { "source:${it.provider}:${it.status}" }, contentType = { "note" }) {
         val statusText = when (it.status) {
             "missing" -> tr("missing", "缺失")
