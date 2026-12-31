@@ -576,12 +576,23 @@ internal fun MessageFileCards(
         }
     }
     if (files.isEmpty()) return
+    val edits = LocalArtifactEdits.current
+    val counts = remember(edits, message.runId, message.role, files) {
+        if (message.role == "assistant") edits?.counts(message.runId, files).orEmpty() else emptyMap()
+    }
+    CompositionLocalProvider(LocalArtifactCounts provides counts) {
+        MessageFileCardContent(message.role, files, modifier)
+    }
+}
+
+@Composable
+private fun MessageFileCardContent(role: String, files: List<RemoteFileReference>, modifier: Modifier) {
     val partition = remember(files) { partitionMessageFiles(files) }
-    if (showsArtifactTray(message.role, files.size, partition)) {
+    if (showsArtifactTray(role, files.size, partition)) {
         ArtifactTray(files, partition, modifier.padding(top = 10.dp))
         return
     }
-    val alignEnd = message.role == "user"
+    val alignEnd = role == "user"
     Column(
         modifier.padding(top = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -817,6 +828,8 @@ internal fun CompactFileGroupCard(
         }
         downloading to saved
     }
+    val counts = LocalArtifactCounts.current
+    val deltas = remember(files, counts) { files.mapNotNull { counts[it] } }
     val baseTitle = tr("${files.size} files", "${files.size} 个文件")
     val statusParts = buildList {
         if (downloadingCount > 0) add(tr("$downloadingCount downloading", "$downloadingCount 个下载中"))
@@ -860,6 +873,16 @@ internal fun CompactFileGroupCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (deltas.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            EditLineCounts(deltas.sumOf { it.first }, deltas.sumOf { it.second })
+                            if (deltas.size < files.size) {
+                                Text("${deltas.size}/${files.size}", style = TrefoilType.meta.copy(fontSize = 11.sp), color = c.muted)
+                            }
+                        }
+                    } else if (expanded && LocalArtifactEdits.current != null && files.any { it.path != null }) {
+                        Text(tr("No line counts available", "暂无增删行数记录"), style = TrefoilType.meta.copy(fontSize = 11.sp), color = c.muted)
+                    }
                     if (!expanded) {
                         Text(
                             compactFilePreviewText(files),
@@ -1021,6 +1044,12 @@ private fun TransferBar(state: FileDownloadState, modifier: Modifier = Modifier)
 }
 
 @Composable
+private fun ArtifactLineCounts(reference: RemoteFileReference) {
+    val counts = LocalArtifactCounts.current[reference] ?: return
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { EditLineCounts(counts.first, counts.second) }
+}
+
+@Composable
 internal fun CompactFileRow(reference: RemoteFileReference, modifier: Modifier = Modifier, superseded: Boolean = false) {
     val ui = LocalFileDownloadUi.current
     val state = ui.downloads[ui.keyFor(reference)]
@@ -1058,6 +1087,7 @@ internal fun CompactFileRow(reference: RemoteFileReference, modifier: Modifier =
                     )
                 }
             }
+            ArtifactLineCounts(reference)
             if (subtitle != null) {
                 Text(
                     subtitle,
@@ -1115,6 +1145,7 @@ internal fun FileTile(reference: RemoteFileReference, modifier: Modifier = Modif
                 maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis,
             )
+            ArtifactLineCounts(reference)
             if (downloading) TransferBar(state, Modifier.padding(top = 6.dp, end = 6.dp))
             if (subtitle != null) {
                 Text(
@@ -1244,6 +1275,7 @@ internal fun DownloadFileCard(
                         maxLines = 1,
                         overflow = TextOverflow.MiddleEllipsis,
                     )
+                    ArtifactLineCounts(reference)
                     when {
                         downloading -> {
                             RollingNumericText(

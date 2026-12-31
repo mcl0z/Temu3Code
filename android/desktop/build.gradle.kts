@@ -147,7 +147,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Deb)
             packageName = "Temu3Code"
-            packageVersion = "1.15.7"
+            packageVersion = "1.15.8"
             // Windows CI stages the optional, pinned PresentMon console here.
             appResourcesRootDir.set(layout.buildDirectory.dir("diagnostics"))
             description = "Temu3Code Desktop Client for T3 Code"

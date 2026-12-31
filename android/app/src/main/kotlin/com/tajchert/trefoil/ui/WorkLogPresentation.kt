@@ -1462,7 +1462,7 @@ private fun computeReadPath(activity: ToolActivity): String? = with(activity) {
 }
 
 /** Edit target: explicit `fileName`, or path extracted from JSON tool input. */
-private val ToolActivity.editPath: String? get() =
+internal val ToolActivity.editPath: String? get() =
     ToolFieldExtractCache.getOrCompute(this).editPath
 
 private fun computeEditPath(activity: ToolActivity): String? = with(activity) {

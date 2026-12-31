@@ -586,3 +586,5 @@ internal class ConversationSlotMemory(private val maxEntries: Int = 48) {
 }
 
 internal val LocalConversationSlotMemory = staticCompositionLocalOf<ConversationSlotMemory?> { null }
+// An outgoing desktop page can remain composed during a parent/child transition.
+internal val LocalDesktopInputRoute = staticCompositionLocalOf<State<ConversationRouteKey>?> { null }

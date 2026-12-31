@@ -137,7 +137,7 @@ private fun EditFileRow(path: String, stats: Pair<Int, Int>?, expanded: Boolean?
 }
 
 @Composable
-private fun EditLineCounts(added: Int, removed: Int) {
+internal fun EditLineCounts(added: Int, removed: Int) {
     val style = TrefoilType.mono.copy(fontSize = 12.sp)
     Text("+$added", style = style, color = Tf.colors.green)
     Text("−$removed", style = style, color = Tf.colors.red)

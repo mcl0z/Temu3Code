@@ -199,6 +199,8 @@ data class ToolActivity(
     val savedOutputPath: String? = null,
     /** `error` items only: the provider retried the request; the item's status says how that is going. */
     val providerRetry: ProviderRetry? = null,
+    /** Non-null for batch changes. Never assign a batch total to its first file. */
+    val batchFiles: List<CheckpointFile>? = null,
 )
 /** T3 `OrchestrationV2ProviderRetryMetadata` of an `error` item, with whether its failure class is `usage_limit`. */
 data class ProviderRetry(val attempt: Int, val maxAttempts: Int? = null, val delayMillis: Long? = null, val usageLimit: Boolean = false)

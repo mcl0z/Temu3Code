@@ -670,6 +670,20 @@ private fun extractWireFileChangeCounts(item: JsonObject, changes: List<JsonObje
     return if (totalAdd + totalDel > 0) totalAdd to totalDel else null
 }
 
+// Keep only per-path counts across a compact refresh, never the original patch bodies.
+private fun batchStats(item: JsonObject, changes: List<JsonObject>): List<CheckpointFile>? {
+    val rows = if (changes.size > 1) changes else item.objects("_trefoilBatchStats")
+    if (rows.isEmpty() && item["_trefoilBatchStats"] == null) return null
+    val commonPath = item.optionalText("fileName")?.takeIf {
+        rows.none { row -> row.optionalText("fileName") != null || row.optionalText("path") != null }
+    }
+    return rows.mapNotNull { row ->
+        val path = row.optionalText("fileName") ?: row.optionalText("path") ?: commonPath ?: return@mapNotNull null
+        val counts = extractWireFileChangeCounts(row, listOf(row)) ?: return@mapNotNull null
+        CheckpointFile(path, "modified", counts.first, counts.second)
+    }
+}
+
 private fun extractRetainableFileStats(item: JsonObject): Pair<Int, Int>? {
     if (item.string("type") != "file_change") return null
     val status = item.string("status")
@@ -724,6 +738,7 @@ internal fun retainHydratedActivities(incoming: JsonObject, previous: JsonObject
     if (candidates.isEmpty()) return incoming
     val incomingItems = presentationItems(incoming).associateBy { it.string("id") }
     val hydratedById = HashMap<String, JsonObject>(candidates.size * 2)
+    val retainedBatch = mutableMapOf<String, JsonArray>()
     val retainedStatsById = HashMap<String, Pair<Int, Int>>(candidates.size)
     for (old in candidates) {
         val id = old.string("id")
@@ -742,7 +757,18 @@ internal fun retainHydratedActivities(incoming: JsonObject, previous: JsonObject
             old["updatedAt"] == current["updatedAt"] &&
             extractRetainableFileStats(current) == null
         ) {
-            extractRetainableFileStats(old)?.let { retainedStatsById[id] = it }
+            extractRetainableFileStats(old)?.let {
+                retainedStatsById[id] = it
+                batchStats(old, old.objects("changes"))?.let { files ->
+                    retainedBatch[id] = JsonArray(files.map { file ->
+                        buildJsonObject {
+                            put("path", file.path)
+                            put("additions", file.additions)
+                            put("deletions", file.deletions)
+                        }
+                    })
+                }
+            }
         }
     }
     if (hydratedById.isEmpty() && retainedStatsById.isEmpty()) return incoming
@@ -754,7 +780,7 @@ internal fun retainHydratedActivities(incoming: JsonObject, previous: JsonObject
                 item + mapOf(
                     "_trefoilAdditions" to JsonPrimitive(add),
                     "_trefoilDeletions" to JsonPrimitive(del),
-                ),
+                ) + retainedBatch[id]?.let { mapOf("_trefoilBatchStats" to it) }.orEmpty(),
             )
         }
         return null
@@ -1256,6 +1282,7 @@ internal fun projectToolActivity(
         providerRetry = if (kind == "error") providerRetry(item) else null,
         detailsOmitted = fileDetailsOmitted(item),
         fileName = resolvedFileName, diffStr = resolvedDiffStr,
+        batchFiles = batchStats(normalized, changesList),
         oldStr = oldStrText, newStr = newStrText,
         additions = wireLineCounts?.first, deletions = wireLineCounts?.second,
         searchResults = resultsText, failure = failure,

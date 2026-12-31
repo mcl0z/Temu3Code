@@ -614,6 +614,21 @@ class PresentationProjectionTest {
         assertFalse(parseServerSettings(fixture("""{"threadGroupsEnabled":true}""")).sidebarThreadGroupTint)
     }
 
+    @Test fun batchEditsRetainSeparateCountsWithoutCopyingPatches() {
+        val live = fixture("""{"turnItems":[{"id":"batch","type":"file_change","status":"completed",
+            "changes":[{"path":"a/File.kt","additions":4,"deletions":2},
+                       {"fileName":"b/File.kt","oldStr":"old","newStr":"new"}]}]}""")
+        val compact = fixture("""{"turnItems":[{"id":"batch","type":"file_change","status":"completed"}]}""")
+        val retained = retainHydratedActivities(compact, live)
+        for (projection in listOf(live, retained, retainHydratedActivities(compact, retained))) {
+            val files = toolActivities(projection).single().batchFiles.orEmpty()
+            assertEquals(listOf("a/File.kt", "b/File.kt"), files.map { it.path })
+            assertEquals(listOf(4, 1), files.map { it.additions })
+            assertEquals(listOf(2, 1), files.map { it.deletions })
+        }
+        assertFalse(retained.toString().contains("oldStr"))
+    }
+
     @Test fun fileChangeStatsSurviveStrippedSnapshotsAndBackfillFromUniqueCheckpoints() {
         val liveProjection = fixture("""{"turnItems":[
             {"id":"f1","type":"file_change","fileName":"App.kt","status":"completed","updatedAt":"2026-12-25T10:00:00Z",

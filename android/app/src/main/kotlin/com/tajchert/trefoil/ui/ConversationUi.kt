@@ -78,6 +78,7 @@ import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.node.invalidateSemantics
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -434,6 +435,7 @@ private data class WarmTimelineRenderState(
     val fileLinksWorkspaceCwd: String?,
     val fileLinksHasViewer: Boolean,
     val fileLinksCheckpoints: List<ThreadCheckpoint>,
+    val artifactEdits: ArtifactEdits,
     val fileLinksHostPreviewEnabled: Boolean,
     val commandOutputs: CommandOutputConversation?,
     val handoffMachineNames: Map<String, String>,
@@ -735,6 +737,7 @@ private fun ConversationTimelineViewportContent(
         LocalAssistantForking provides assistantForking,
         LocalForkReply provides forkReply,
         LocalFileLinks provides conversationFileLinks,
+        LocalArtifactEdits provides render.artifactEdits,
         LocalThreadReferenceLinks provides referenceLinks,
         LocalMessageRewind provides rewindHandler,
         LocalRewindableMessageIds provides render.rewindableIds,
@@ -2528,7 +2531,7 @@ internal fun Conversation(
                         edited = edited,
                         composerDrafts = composerDrafts,
                         editorKey = editorKey,
-                        editText = ::editText,
+                        editText = { editText(it) },
                         onAdded = { citingMessageId = null },
                     )
                 }
@@ -2977,6 +2980,9 @@ internal fun Conversation(
                         fileLinksWorkspaceCwd = fileLinksWorkspaceCwd,
                         fileLinksHasViewer = fileLinksHasViewer,
                         fileLinksCheckpoints = fileLinksCheckpoints,
+                        artifactEdits = remember(activityKey, state.runs, state.checkpoints, fileLinksWorkspaceCwd, project, thread) {
+                            ArtifactEdits(fileLinksWorkspaceCwd ?: thread?.workspaceCwd(project), state.runs, state.checkpoints, state.activities)
+                        },
                         fileLinksHostPreviewEnabled = fileLinksHostPreviewEnabled,
                         commandOutputs = commandOutputs,
                         handoffMachineNames = handoff.machineNames,
@@ -3201,7 +3207,9 @@ internal fun Conversation(
                     answersPending = pendingAnswerUi.pendingIds,
                     answerHandler = answerHandler,
                     textHolder = textHolder,
-                    editText = ::editText,
+                    // A local ::editText reference can compare equal across peer switches,
+                    // leaving rememberUpdatedState bound to the previous draft holder.
+                    editText = { editText(it) },
                     waiting = submitted != null || composerAttachments.uploading,
                     uploadingAttachments = uploadingSubmittedAttachments,
                     awaitingTurnStart = ((optimisticMessage != null && effectiveOptimisticStartsTurn) || sendStarting) && !uploadingSubmittedAttachments && state.activeRunId == null && draft == null,
@@ -4305,8 +4313,27 @@ internal fun ConversationComposer(
         object {
             var value: TextFieldValue = edit
             var split: ComposerParts = split
+            var attached = false
             var offerPending: Boolean = false
         }
+    }
+    // Desktop reuses the page for peer chats. Give each visit a fresh native input
+    // session, even on A -> B -> A, without resetting the timeline or Android IME.
+    val desktop = LocalDesktopWindowChrome.current != null
+    val focus = remember(if (desktop) latestEditRef else null) { FocusRequester() }
+    val windowInfo = LocalWindowInfo.current
+    val inputRoute = LocalDesktopInputRoute.current
+    if (desktop) {
+        DisposableEffect(latestEditRef) {
+            latestEditRef.attached = true
+            onDispose { latestEditRef.attached = false }
+        }
+    }
+    fun acceptsInput(): Boolean {
+        if (!desktop) return true
+        if (!latestEditRef.attached || !windowInfo.isWindowFocused) return false
+        val active = inputRoute?.value ?: return true
+        return active.environmentId == envId && (active.draftKey ?: active.threadId) == composerKey
     }
     latestEditRef.value = value
     latestEditRef.split = split
@@ -4330,7 +4357,7 @@ internal fun ConversationComposer(
     }
     /** Field edits: intercepts pasted API keys before they enter the persisted draft when private storage is available. */
     fun typed(next: TextFieldValue) {
-        if (keyOffer != null || latestEditRef.offerPending) return
+        if (!acceptsInput() || keyOffer != null || latestEditRef.offerPending) return
         val currentText = latestEditRef.value.text
         val paste = if (draft != null || state.selectedThreadId == null || !pastedKeys.canStore) null else pastedSecretsInEdit(currentText, next.text)
         if (paste == null) {
@@ -4503,15 +4530,16 @@ internal fun ConversationComposer(
     val ghostOn = hint.shown
     val reducedMotion = rememberAnimationsOff()
     val scope = rememberCoroutineScope()
-    val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val latestConsumeFocus by rememberUpdatedState(onFocusRequestConsumed)
     if (requestFocusOnExpand) {
         LaunchedEffect(envId, composerKey, requestFocusOnExpand) {
             latestConsumeFocus()
+            if (!acceptsInput()) return@LaunchedEffect
             val focused = runCatching { focus.requestFocus() }.getOrDefault(false)
             if (!focused) {
                 withFrameNanos { }
+                if (!acceptsInput()) return@LaunchedEffect
                 runCatching { focus.requestFocus() }
             }
             keyboard?.show()
@@ -4940,83 +4968,86 @@ internal fun ConversationComposer(
                                 )
                             }
                         }
-                        val fieldScroll = rememberMultilineFieldScroll(
-                            value = value,
-                            maxLines = if (compactHeight) 2 else 6,
-                            textStyle = MaterialTheme.typography.bodyLarge,
-                            verticalPadding = targetFieldTop + 2.dp,
-                        )
-                        ComposerBasicTextField(
-                            value = value,
-                            onValueChange = ::typed,
-                            readOnly = keyOffer != null,
-                            maxLines = Int.MAX_VALUE,
-                            baseTextStyle = MaterialTheme.typography.bodyLarge,
-                            solidifyState = solidifyState,
-                            ghostColor = c.muted,
-                            textColor = c.text,
-                            cursorBrush = SolidColor(c.accent),
-                            onTextLayout = fieldScroll.onTextLayout,
-                            modifier = pasteAttachmentKeys.then(slashKeys).then(suggestionKeys).then(enterKeys).then(suggestionSwipe)
-                                .weight(1f)
-                                .then(fieldScroll.modifier(enabled = true))
-                                .focusRequester(focus)
-                                .onFocusChanged { fieldFocused = it.hasFocus },
-                            decorationBox = { inner ->
-                                Box(
-                                    Modifier.interpolatedPadding(
-                                        progress = stageProgressState,
-                                        startStart = 4.dp,
-                                        endStart = 16.dp,
-                                        startTop = 10.dp,
-                                        endTop = targetFieldTop,
-                                        startEnd = 4.dp,
-                                        endEnd = 16.dp,
-                                        startBottom = 10.dp,
-                                        endBottom = 2.dp,
-                                    ),
-                                ) {
-                                    if (text.isEmpty()) Text(
-                                        composerPlaceholder(
-                                            state = state,
-                                            isDraft = draft != null,
-                                            compacting = compacting,
-                                            uploadingAttachments = uploadingAttachments,
-                                            awaitingTurnStart = awaitingTurnStart,
-                                            providerStarting = providerStarting,
-                                        ),
-                                        Modifier.graphicsLayer { alpha = placeholderAlphaState.value }.then(if (ghostOn) Modifier.clearAndSetSemantics {} else Modifier),
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = c.muted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    PromptSuggestionPresence(ghostOn, reducedMotion) {
-                                        hint.display?.let {
-                                            PromptSuggestionGhost(
-                                                it,
-                                                if (!composerExpanded) 1 else promptSuggestionMaxLines(compactHeight),
-                                                ::acceptSuggestion,
-                                                ::dismissSuggestion,
-                                                offset = { dragX },
-                                            )
-                                        }
-                                    }
+                        key(focus) {
+                            val fieldScroll = rememberMultilineFieldScroll(
+                                value = value,
+                                maxLines = if (compactHeight) 2 else 6,
+                                textStyle = MaterialTheme.typography.bodyLarge,
+                                verticalPadding = targetFieldTop + 2.dp,
+                            )
+                            ComposerBasicTextField(
+                                value = value,
+                                onValueChange = { typed(it) },
+                                readOnly = keyOffer != null,
+                                maxLines = Int.MAX_VALUE,
+                                baseTextStyle = MaterialTheme.typography.bodyLarge,
+                                solidifyState = solidifyState,
+                                ghostColor = c.muted,
+                                textColor = c.text,
+                                cursorBrush = SolidColor(c.accent),
+                                onTextLayout = fieldScroll.onTextLayout,
+                                modifier = Modifier.onPreviewKeyEvent { !acceptsInput() }
+                                    .then(pasteAttachmentKeys).then(slashKeys).then(suggestionKeys).then(enterKeys).then(suggestionSwipe)
+                                    .weight(1f)
+                                    .then(fieldScroll.modifier(enabled = true))
+                                    .focusRequester(focus)
+                                    .onFocusChanged { fieldFocused = it.hasFocus },
+                                decorationBox = { inner ->
                                     Box(
-                                        Modifier
-                                            .layout { measurable, constraints ->
-                                                val startPx = fieldIndentState.value.roundToPx().coerceAtLeast(0)
-                                                val placeable = measurable.measure(constraints.offset(horizontal = -startPx))
-                                                val width = constraints.constrainWidth(placeable.width + startPx)
-                                                layout(width, placeable.height) {
-                                                    placeable.placeRelative(startPx, 0)
-                                                }
+                                        Modifier.interpolatedPadding(
+                                            progress = stageProgressState,
+                                            startStart = 4.dp,
+                                            endStart = 16.dp,
+                                            startTop = 10.dp,
+                                            endTop = targetFieldTop,
+                                            startEnd = 4.dp,
+                                            endEnd = 16.dp,
+                                            startBottom = 10.dp,
+                                            endBottom = 2.dp,
+                                        ),
+                                    ) {
+                                        if (text.isEmpty()) Text(
+                                            composerPlaceholder(
+                                                state = state,
+                                                isDraft = draft != null,
+                                                compacting = compacting,
+                                                uploadingAttachments = uploadingAttachments,
+                                                awaitingTurnStart = awaitingTurnStart,
+                                                providerStarting = providerStarting,
+                                            ),
+                                            Modifier.graphicsLayer { alpha = placeholderAlphaState.value }.then(if (ghostOn) Modifier.clearAndSetSemantics {} else Modifier),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = c.muted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        PromptSuggestionPresence(ghostOn, reducedMotion) {
+                                            hint.display?.let {
+                                                PromptSuggestionGhost(
+                                                    it,
+                                                    if (!composerExpanded) 1 else promptSuggestionMaxLines(compactHeight),
+                                                    ::acceptSuggestion,
+                                                    ::dismissSuggestion,
+                                                    offset = { dragX },
+                                                )
                                             }
-                                            .then(fieldScroll.textModifier),
-                                    ) { inner() }
-                                }
-                            },
-                        )
+                                        }
+                                        Box(
+                                            Modifier
+                                                .layout { measurable, constraints ->
+                                                    val startPx = fieldIndentState.value.roundToPx().coerceAtLeast(0)
+                                                    val placeable = measurable.measure(constraints.offset(horizontal = -startPx))
+                                                    val width = constraints.constrainWidth(placeable.width + startPx)
+                                                    layout(width, placeable.height) {
+                                                        placeable.placeRelative(startPx, 0)
+                                                    }
+                                                }
+                                                .then(fieldScroll.textModifier),
+                                        ) { inner() }
+                                    }
+                                },
+                            )
+                        }
                         AnimatedVisibility(
                             visible = !composerExpanded,
                             enter = compactControlsEnter,

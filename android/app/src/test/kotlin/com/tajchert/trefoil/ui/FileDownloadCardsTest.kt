@@ -186,6 +186,56 @@ class FileDownloadCardsTest {
         compose.onNodeWithContentDescription("Download Two.kt").assertExists()
     }
 
+    @Test fun messageGroupShowsLiveEditCountsThenReplacesThemWithCheckpointTotals() {
+        val message = ConversationMessage("answer", "assistant",
+            "Files: `/repo/version.json` `/repo/src/Update.kt` `/repo/keystore.properties`", runId = "run")
+        val edits = listOf(
+            ToolActivity("e", "edit_file", kind = "dynamic_tool", status = "completed", runId = "run",
+                input = """{"Path":"/repo/version.json","Target":"old","Replacement":"new"}"""),
+            ToolActivity("k", "File change", kind = "file_change", status = "completed", runId = "run",
+                fileName = "src/Update.kt", additions = 7, deletions = 2),
+        )
+        val checkpoints = androidx.compose.runtime.mutableStateOf(emptyList<ThreadCheckpoint>())
+        compose.setContent {
+            TrefoilTheme {
+                CompositionLocalProvider(
+                    LocalFileDownloadUi provides FileDownloadUi("environment", "thread", true),
+                    LocalArtifactEdits provides ArtifactEdits("/repo", listOf(ConversationRun("run", "running", ordinal = 39)), checkpoints.value, edits),
+                ) { MessageFileCards(message) }
+            }
+        }
+        compose.onNodeWithText("+8").assertExists()
+        compose.onNodeWithText("−3").assertExists()
+        compose.onNodeWithTag("file-group-toggle").performClick()
+        compose.onNodeWithText("+7").assertIsDisplayed()
+        compose.onNodeWithText("−2").assertIsDisplayed()
+        compose.onNodeWithText("keystore.properties").assertExists()
+        compose.runOnIdle {
+            checkpoints.value = listOf(ThreadCheckpoint("cp", 39, CheckpointStatus.Ready, listOf(
+                CheckpointFile("version.json", "modified", 3, 2),
+                CheckpointFile("src/Update.kt", "modified", 5, 4),
+                CheckpointFile("other/Update.kt", "modified", 50, 30),
+            )))
+        }
+        compose.onNodeWithText("+7").assertDoesNotExist()
+        compose.onNodeWithText("+5").assertIsDisplayed()
+        compose.onNodeWithText("−6").assertExists()
+        compose.onNodeWithText("+8").assertExists()
+    }
+
+    @Test fun editCountsDoNotLeakAcrossTurnsOrSameNameFiles() {
+        val file = RemoteFileReference(path = "/repo/src/A.kt", fileName = "A.kt")
+        val edit = ToolActivity("a", "File change", kind = "file_change", status = "completed",
+            fileName = "src/A.kt", runId = "first", additions = 3, deletions = 1)
+        val index = ArtifactEdits("/repo", emptyList(), emptyList(), listOf(
+            edit, edit.copy(id = "b"), edit.copy(id = "c", status = "failed"),
+            edit.copy(id = "d", fileName = "other/A.kt"), edit.copy(id = "e", kind = "read", title = "Read"),
+        ))
+        assertEquals(6 to 2, index.counts("first", listOf(file))[file])
+        assertTrue(index.counts("second", listOf(file)).isEmpty())
+        assertTrue(index.counts(null, listOf(file)).isEmpty())
+    }
+
     @Test fun eightSourceFilesCollapseByDefaultAndExpandProgressively() {
         Locale.setDefault(Locale.US)
         val enConfig = Configuration().apply { setLocale(Locale.US) }

@@ -4057,6 +4057,7 @@ private fun TrefoilDetailPane(
                     LocalFileLinks provides fileLinks,
                     LocalKnownConversationWidthDp provides knownConversationWidthDp,
                     LocalConversationSlotMemory provides conversationSlotMemory,
+                    LocalDesktopInputRoute provides if (useInPlaceSlot) rememberUpdatedState(routeKey) else null,
                 ) {
                     val lastSlotRef = remember { arrayOf<ConversationPageSlot?>(null) }
                     val lastMotionRef = remember { arrayOf(TransitionMotion.None) }

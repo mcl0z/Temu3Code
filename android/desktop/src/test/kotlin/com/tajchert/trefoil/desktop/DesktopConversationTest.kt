@@ -4,7 +4,10 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.AnnotatedString
 import com.tajchert.trefoil.core.model.*
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.diff.ChangesUi
@@ -46,13 +49,22 @@ class DesktopConversationTest {
         }
     }
 
+    private var windowFocused = true
+
     private fun withScene(test: ImageComposeScene.() -> Unit) {
         val saved = listOf(environment)
         val probe: (String) -> Unit = { counts[it] = (counts[it] ?: 0) + 1 }
         val settings = SettingsActions(isDesktop = true)
         val drafts = ComposerDraftUi()
         val scene = ImageComposeScene(1280, 820) {
+            val original = LocalWindowInfo.current
+            val window = remember(original) {
+                object : WindowInfo by original {
+                    override val isWindowFocused get() = windowFocused
+                }
+            }
             CompositionLocalProvider(
+                LocalWindowInfo provides window,
                 LocalAppUpdateUi provides update,
                 LocalDesktopWindowChrome provides DesktopWindowChrome(isWindows = true),
                 LocalDesktopWindowMetrics provides DesktopWindowMetrics(widthDp = 1280, heightDp = 820),
@@ -89,6 +101,48 @@ class DesktopConversationTest {
             .firstNotNullOf { it.config.getOrNull(SemanticsActions.OnClick)?.action }
         assertTrue(action())
         frames(24)
+    }
+
+    @Test fun switchingPeersDetachesTheOldInputSessionAndKeepsDraftsSeparate() = withScene {
+        // The other editable field is the sidebar search box.
+        fun editor() = nodes().filter { it.config.contains(SemanticsActions.SetText) }
+            .maxBy { it.boundsInRoot.center.y }
+        fun switch(id: String) {
+            state = state.copy(selectedThreadId = id, messages = listOf(ConversationMessage(id, "assistant", "Message $id")))
+            frames()
+        }
+        fun type(text: String) {
+            assertTrue(editor().config[SemanticsActions.RequestFocus].action!!.invoke())
+            frames()
+            assertTrue(editor().config[SemanticsProperties.Focused])
+            editor().config[SemanticsActions.SetText].action!!.invoke(AnnotatedString(text))
+            frames()
+            assertEquals(text, editor().config[SemanticsProperties.EditableText].text)
+        }
+        switch("t1")
+        type("draft A")
+        val first = editor()
+        val lateCommit = first.config[SemanticsActions.SetText].action!!
+        state = state.copy(messages = listOf(ConversationMessage("stream", "assistant", "Updating")))
+        frames()
+        assertEquals(first.id, editor().id)
+        assertTrue(editor().config[SemanticsProperties.Focused])
+        windowFocused = false
+        lateCommit(AnnotatedString("background edit"))
+        frames()
+        assertEquals("draft A", editor().config[SemanticsProperties.EditableText].text)
+        windowFocused = true
+        switch("t2")
+        assertNotEquals(first.id, editor().id)
+        assertFalse(editor().config[SemanticsProperties.Focused])
+        type("draft B")
+        lateCommit(AnnotatedString("late commit"))
+        frames()
+        assertEquals("draft B", editor().config[SemanticsProperties.EditableText].text)
+        switch("t1")
+        lateCommit(AnnotatedString("stale after return"))
+        frames()
+        assertEquals("draft A", editor().config[SemanticsProperties.EditableText].text)
     }
 
     @Test fun switchingPeersRebuildsOnlyTheIncomingComposerAndTheTwoSelectedRows() = withScene {
