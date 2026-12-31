@@ -131,6 +131,38 @@ class MultiMachineLivePoolTest {
     }
 
     @Test
+    fun switchingPrimaryKeepsLiveWorkingRowsUntilThePoolTakesOver() {
+        val root = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val controller = MultiMachineInboxController(
+            scope = root, shellCache = InMemoryShellCacheStore(),
+            createShortClient = { error("No network during handoff") },
+            isNetworkAvailable = { false },
+        )
+        try {
+            val a = SavedEnvironment("a", "A", "https://a.invalid", "fixture")
+            val b = SavedEnvironment("b", "B", "https://b.invalid", "fixture")
+            val running = ThreadSummary("same-id", "project", "Work", status = "running")
+            val idle = running.copy(status = "idle")
+            val live = ClientState(environment = a, connection = ConnectionStatus.Connected,
+                shellLive = true, shellLoaded = true, threads = listOf(running))
+            controller.onEnvironmentsChanged(listOf(a, b))
+            controller.onClientState(live)
+            controller.setScopedMachineIds(setOf(a.id, b.id))
+            controller.onClientState(live.copy(environment = b, threads = listOf(idle)))
+            controller.onCurrentRefreshingChanged(true)
+            val snapshots = controller.result.value.snapshots.associateBy { it.environmentId }
+            assertEquals(running, snapshots.getValue(a.id).threads.single())
+            assertEquals(idle, snapshots.getValue(b.id).threads.single())
+            controller.onClientState(live.copy(threads = listOf(idle)))
+            controller.onCurrentRefreshingChanged(false)
+            assertEquals(idle, controller.result.value.snapshots.single { it.environmentId == a.id }.threads.single())
+        } finally {
+            controller.close()
+            root.cancel()
+        }
+    }
+
+    @Test
     fun parkAndCheckoutLiveSessionPreservesHandleWithoutClosingSshTunnel() = runBlocking {
         val rootScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {

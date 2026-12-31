@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicBoolean
 
 class SshHostKeyException(val presented: SshHostKey, val changed: Boolean) : Exception(if (changed) "SSH host key changed. Verify it independently before reconnecting." else "Confirm the SSH host key before connecting.")
-class SshConnectionException(message: String) : Exception(message)
+class SshConnectionException(message: String, val transientNetworkFailure: Boolean = false) : Exception(message)
 internal fun remoteQuote(value: String): String { require('\u0000' !in value); return "'" + value.replace("'", "'\\''") + "'" }
 internal fun remotePath(value: String): String = if (value.startsWith("~/")) "\"\$HOME\"/" + remoteQuote(value.drop(2)) else remoteQuote(value)
 private fun JsonObject.string(key: String) = this[key]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -200,7 +200,7 @@ class SshTunnelConnector internal constructor(private val keyLoader: KeyLoader) 
                 is ConnectException -> "SSH connection was refused. Check the address, SSH port and that SSH is enabled on the server."
                 is SocketTimeoutException -> "SSH connection timed out. Check the address, port and network."
                 else -> "SSH connection failed during login or server discovery. Check the address, credentials and running T3 installation."
-            })
+            }, transientNetworkFailure = e is UnknownHostException || e is ConnectException || e is SocketTimeoutException)
         } finally { keyLoad?.let { it.cancel(true); keyPool.remove(it as Runnable) } }
     }
 }

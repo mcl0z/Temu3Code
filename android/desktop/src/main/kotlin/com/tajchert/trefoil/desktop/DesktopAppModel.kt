@@ -73,6 +73,22 @@ internal fun Flow<Map<ComposerDraftKey, ComposerDraft>>.replyPreviews(): Flow<Ma
     }
 }
 
+internal fun retryDesktopConnection(error: Exception): Boolean = when (error) {
+    is SshHostKeyException -> false
+    is SshConnectionException -> error.transientNetworkFailure
+    is PairingException -> error.failure == ConnectFailure.Unreachable || error.failure == ConnectFailure.AfterSession
+    is java.io.IOException -> true
+    else -> false
+}
+
+internal fun desktopReconnectDelayMillis(attempt: Int): Long = when (attempt) {
+    0 -> 300L
+    1 -> 2_000L
+    2 -> 5_000L
+    3 -> 15_000L
+    else -> 30_000L
+}
+
 /**
  * Desktop application state & session controller driving the exact same shared [TrefoilApp] UI
  * as Android, backed by [T3Client], shared pure-JVM controllers, and [DesktopStorage].
@@ -105,11 +121,13 @@ internal class DesktopAppModel(
         set(value) {
             foregroundState.value = value
             client.setAppForeground(value)
+            // AWT focus also changes for popups, other apps and the tray. Scoped
+            // sockets belong to the desktop process and are closed by close().
             alertDriver.setForeground(value)
-            inboxController.setForegroundActive(value)
         }
     private val clientSlot = ActiveClientSlot(clientScope) { childScope ->
-        T3Client(childScope, tokens = tokens, http = http, clientActivityId = prefs.clientActivityId).apply {
+        T3Client(childScope, tokens = tokens, http = http, clientActivityId = prefs.clientActivityId,
+            heartbeatIntervalMillis = 10_000L, persistentDesktopSocket = true).apply {
             setAppForeground(foregroundState.value)
         }
     }
@@ -214,7 +232,8 @@ internal class DesktopAppModel(
         scope = scope,
         shellCache = shellCache,
         createShortClient = { s ->
-            T3Client(s, tokens = tokens, http = http, clientActivityId = prefs.clientActivityId).apply {
+            T3Client(s, tokens = tokens, http = http, clientActivityId = prefs.clientActivityId,
+            heartbeatIntervalMillis = 10_000L, persistentDesktopSocket = true).apply {
                 setAppForeground(false)
             }
         },
@@ -1392,7 +1411,12 @@ internal class DesktopAppModel(
             }
         }
         scope.launch {
-            state.map { it.connection to it.environment?.id }.distinctUntilChanged().collect { (connection, id) ->
+            // A socket can fail while a switch is still completing. Recheck when
+            // the action settles instead of losing that single disconnect event.
+            combine(state.map { it.connection to it.environment?.id }.distinctUntilChanged(), _working) { link, busy ->
+                if (busy) null else link
+            }.collect { link ->
+                val (connection, id) = link ?: return@collect
                 if (id != null && (connection == ConnectionStatus.Disconnected || connection == ConnectionStatus.Error)) {
                     shellCacheWriter.flush(id)
                     connectionDropped(id)
@@ -1633,8 +1657,8 @@ internal class DesktopAppModel(
         val fresh = clientSlot.newFreshHandle()
         fresh.client.setAppForeground(foreground)
         val previous = clientSlot.swap(fresh)
-        inboxController.onClientState(state.value)
         inboxController.parkLiveSession(currentEnv!!, previous)
+        inboxController.onClientState(state.value)
     }
 
     /**
@@ -1647,7 +1671,6 @@ internal class DesktopAppModel(
         val kind = if (environment.ssh != null) ConnectionKind.Ssh else ConnectionKind.Saved
         val failure = l10n("Could not connect to ${environment.name}.", "无法连接到 ${environment.name}。")
         connectionAction(failure, kind) {
-            val epoch = connectionEpoch
             val target = _environments.value.firstOrNull { it.id == environment.id } ?: throw DesktopMachineRemovedException()
             val pooled = inboxController.checkoutLiveSession(target.id, requireConnected = true)
             val pooledState = pooled?.client?.state?.value
@@ -1676,18 +1699,25 @@ internal class DesktopAppModel(
             }
             pooled.client.setBackgroundPoolMode(false)
             pooled.client.setAppForeground(foreground)
-            val previous = clientSlot.swap(pooled)
+            // swap publishes immediately. Do not dial a second socket for the
+            // outgoing machine while its already-connected handle is being parked.
             val latestEnv = target.forStorage()
+            inboxController.setPrimaryConnecting(true)
+            try {
+                val previous = clientSlot.swap(pooled)
+                if (shouldParkCurrent) {
+                    inboxController.parkLiveSession(currentEnv!!, previous)
+                } else {
+                    scope.launch(NonCancellable + Dispatchers.IO) { runCatching { previous.close() } }
+                }
+                inboxController.onClientState(state.value)
+            } finally {
+                inboxController.setPrimaryConnecting(false)
+            }
             selectedEnvironment = latestEnv
             liveEnvironment = latestEnv
             prefs.lastEnvironmentId = target.id
             _authRejected.update { it - target.id }
-            inboxController.onClientState(state.value)
-            if (shouldParkCurrent) {
-                inboxController.parkLiveSession(currentEnv!!, previous)
-            } else {
-                scope.launch(NonCancellable + Dispatchers.IO) { runCatching { previous.close() } }
-            }
             val endpoint = pooled.sshEndpoint
             val endpointActive = endpoint?.active
             if (endpoint != null && endpointActive != null) {
@@ -1708,13 +1738,9 @@ internal class DesktopAppModel(
             }
             val lastPong = pooled.client.millisSinceLastPong()
             if (lastPong == null || lastPong > 20_000L) {
-                val swapEpoch = epoch
-                scope.launch {
-                    val ok = pooled.client.verifyLink(5_000L)
-                    if (!ok && connectionEpoch == swapEpoch && foreground && clientSlot.handle === pooled) {
-                        connectMachineInternal(target)
-                    }
-                }
+                // Any inbound frame proves liveness. Let the single drop observer
+                // own retries instead of racing it with a second connectionAction.
+                scope.launch { pooled.client.verifyResumedLink(15_000L) }
             }
         }
         return true
@@ -1836,21 +1862,35 @@ internal class DesktopAppModel(
 
     private fun connectionDropped(environmentId: String) {
         val live = liveEnvironment ?: return
-        if (live.id != environmentId || _working.value || _sshLogin.value != null) return
+        if (live.id != environmentId || _working.value || _sshLogin.value != null ||
+            state.value.environment?.id != environmentId || state.value.connection == ConnectionStatus.Connected
+        ) return
         liveEnvironment = null
         autoReconnectJob?.cancel()
         autoReconnectJob = scope.launch {
             var epoch = connectionEpoch
-            for (wait in listOf(300L, 2_000L, 5_000L, 15_000L)) {
-                delay(wait)
-                if (epoch != connectionEpoch || _sshLogin.value != null || _environments.value.none { it.id == live.id }) return@launch
+            var retry = 0
+            while (isActive) {
+                delay(desktopReconnectDelayMillis(retry++))
+                if (epoch != connectionEpoch || _sshLogin.value != null || _sshHostKey.value != null ||
+                    live.id in _authRejected.value || _environments.value.none { it.id == live.id } ||
+                    state.value.connection == ConnectionStatus.Connected
+                ) return@launch
+                var retryAllowed = true
                 val attempt = connectionAction(
                     failure = l10n("Connection lost.", "连接已断开。"),
                     cancelAutoReconnect = false,
-                ) { connectThroughPlan(live, interactive = false) }
+                ) {
+                    try {
+                        connectThroughPlan(live, interactive = false)
+                    } catch (e: Exception) {
+                        retryAllowed = retryDesktopConnection(e)
+                        throw e
+                    }
+                }
                 epoch = connectionEpoch
                 attempt.join()
-                if (epoch != connectionEpoch) return@launch
+                if (!retryAllowed || epoch != connectionEpoch) return@launch
                 if (state.value.connection == ConnectionStatus.Connected && state.value.environment?.id == live.id) return@launch
             }
         }

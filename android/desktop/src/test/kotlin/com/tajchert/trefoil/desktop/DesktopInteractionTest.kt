@@ -5,11 +5,29 @@ import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import com.tajchert.trefoil.ui.shell.ShortcutId
 import com.tajchert.trefoil.ui.shell.ShortcutTable
+import com.tajchert.trefoil.core.model.ConnectFailure
+import com.tajchert.trefoil.core.model.PairingException
+import com.tajchert.trefoil.core.ssh.SshConnectionException
 import java.awt.Rectangle
 import org.junit.Assert.*
 import org.junit.Test
 
 class DesktopInteractionTest {
+    @Test fun retryNetworkLossButStopOnRejectedCredentialsAndIdentityChanges() {
+        assertTrue(retryDesktopConnection(PairingException("offline", ConnectFailure.Unreachable)))
+        assertTrue(retryDesktopConnection(SshConnectionException("timeout", transientNetworkFailure = true)))
+        assertFalse(retryDesktopConnection(SshConnectionException("login")))
+        for (reason in listOf(ConnectFailure.AuthRejected, ConnectFailure.Identity, ConnectFailure.Denied, ConnectFailure.UrlPolicy)) {
+            assertFalse(retryDesktopConnection(PairingException("stop", reason)))
+        }
+    }
+
+    @Test fun reconnectBackoffContinuesAfterLongOutages() {
+        assertEquals(listOf(300L, 2000L, 5000L, 15000L, 30000L, 30000L),
+            (0..5).map(::desktopReconnectDelayMillis))
+        assertEquals(30000L, desktopReconnectDelayMillis(100))
+    }
+
     @Test fun disconnectedMonitorFallsBackInsideUsableScreen() {
         val saved = DesktopWindowGeometry(1600, 960, 2000, 50)
         val primary = Rectangle(0, 0, 1024, 700)

@@ -255,8 +255,9 @@ class MultiMachineInboxController(
             }
             val prevEnvId = liveState.environment?.id
             val prevProjection = lastLiveProjection
-            liveState = state
             envIdChanged = prevEnvId != state.environment?.id
+            if (envIdChanged) rememberHandoffRowsLocked(liveState)
+            liveState = state
             if (prevProjection == nextProjection) {
                 changed = false
                 streamDeltaOnly = false
@@ -272,6 +273,14 @@ class MultiMachineInboxController(
         if (changed) {
             recomputeOrThrottle(streamDeltaOnly && !envIdChanged, isBackgroundMachine = false)
         }
+    }
+
+    // A pool checkout and the foreground publication are separate events. Keep
+    // the last live rows through that gap, never restoring an older disk snapshot.
+    private fun rememberHandoffRowsLocked(state: ClientState) {
+        val id = state.environment?.id ?: return
+        if (closed || !state.shellLive || id !in scopedMachineIds || savedEnvironments.none { it.id == id }) return
+        cachedShells[id] = CachedShell(id, state.projects, state.threads, cursor = null, savedAtMillis = clockMillis())
     }
 
     private fun connectionConfigChanged(old: SavedEnvironment, new: SavedEnvironment): Boolean =
@@ -444,6 +453,7 @@ class MultiMachineInboxController(
             ) {
                 return null
             }
+            rememberHandoffRowsLocked(candidate.handle.client.state.value)
             candidate.checkedOut.set(true)
             liveSessions.remove(environmentId)
         } ?: return null

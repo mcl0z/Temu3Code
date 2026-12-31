@@ -570,6 +570,33 @@ class RouteConnectTest {
         assertEquals("Nothing answered within the probe timeout", ConnectionStatus.Error, client.state.value.connection)
     }
 
+    @Test fun desktopChatSurvivesSlowDispatchEvenWhenHttpAnswersImmediately() = runBlocking {
+        val host = Host()
+        val client = connected(host, RouteKind.Lan,
+            T3Client(scope, persistentDesktopSocket = true).also { clients += it })
+        host.answerDispatch = false
+        host.answerPings = false
+        val send = scope.async { runCatching { client.sendMessage("fixture") } }
+        val id = withTimeout(30_000) { host.dispatched.receive() }
+        withTimeout(5_000) { host.pingsSeen.receive() }
+        delay(SILENT_SOCKET_CHECK_AFTER_MS + 900)
+        assertEquals(ConnectionStatus.Connected, client.state.value.connection)
+        host.socket.await().send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":{"sequence":1}}}""")
+        assertTrue(withTimeout(5_000) { send.await() }.isSuccess)
+        assertNull(host.dispatched.tryReceive().getOrNull())
+    }
+
+    @Test fun desktopIdleHeartbeatRetriesOnceAndDetectsRealSilence() = runBlocking {
+        val host = Host()
+        val client = connected(host, RouteKind.Lan,
+            T3Client(scope, heartbeatIntervalMillis = 500L, persistentDesktopSocket = true).also { clients += it })
+        host.answerPings = false
+        withTimeout(5_000) { repeat(2) { host.pingsSeen.receive() } }
+        assertEquals(ConnectionStatus.Connected, client.state.value.connection)
+        withTimeout(5_000) { client.state.first { it.connection == ConnectionStatus.Error } }
+        assertTrue(client.state.value.error.orEmpty().contains("timed out"))
+    }
+
     @Test fun aSlowReplyOnALiveSocketKeepsTheConnection() = runBlocking {
         val host = Host(); host.answerDispatch = false
         val client = connected(host, RouteKind.Tunnel)

@@ -159,6 +159,8 @@ class T3Client(
     private val releaseCheckTimeoutMillis: Long = 20_000,
     /** How long [updateServer] follows the server's download and install before its outcome counts as unknown. */
     private val serverUpdateTimeoutMillis: Long = 900_000,
+    /** Persistent desktop sessions tolerate a busy RPC queue even when HTTP is still fast. */
+    private val persistentDesktopSocket: Boolean = false,
 ) : TrefoilClient, ServerToolRunner, AdvancedSettingsRunner {
     private val ownsDiskCache = threadDiskCache == null && threadDiskStore != null
     private val threadDiskCache: ThreadDiskCache? = threadDiskCache ?: threadDiskStore?.let { ThreadDiskCache(it, scope) }
@@ -1012,13 +1014,21 @@ class T3Client(
                 fun traffic() = inboundFrames.value - pongs.value
                 var trafficAtTick = traffic()
                 var framesAtPing: Long? = null
+                var retriedPing = false
                 while (isActive && epoch == generation) {
                     delay(effectiveHeartbeatIntervalMillis())
                     // A socket torn down between the delay and the ping must not crash the app scope.
                     synchronized(lifecycleLock) {
                         if (epoch != generation) return@launch
                         val frames = inboundFrames.value
-                        if (framesAtPing == frames) { fail(epoch, "Connection timed out; any pending command outcome is uncertain. Reconnect to refresh."); return@launch }
+                        // Give a desktop socket one more ping after a missed interval.
+                        // Any inbound frame (including a partial message) resets the budget.
+                        val unanswered = framesAtPing == frames
+                        if (unanswered && (!persistentDesktopSocket || retriedPing)) {
+                            fail(epoch, "Connection timed out; any pending command outcome is uncertain. Reconnect to refresh.")
+                            return@launch
+                        }
+                        retriedPing = unanswered
                         framesAtPing = null
                         val traffic = traffic()
                         val idle = traffic == trafficAtTick
@@ -1697,6 +1707,17 @@ class T3Client(
                 generationFlow.filter { it != probe.epoch }.map { false },
                 state.filter { it.connection != ConnectionStatus.Connected }.map { false },
                 flow {
+                    if (persistentDesktopSocket) {
+                        // Don't evict shared HTTP connections or infer socket loss from
+                        // a quicker HTTP response. Retry once within the same deadline.
+                        delay(timeoutMillis / 2)
+                        synchronized(lifecycleLock) {
+                            if (!answered() && probe.epoch == generation) {
+                                socket?.send(EffectRpc.signal("Ping").toString())
+                            }
+                        }
+                        return@flow
+                    }
                     delay(RESUME_REPLACEMENT_AFTER_MS)
                     if (answered() || probe.epoch != generation) return@flow
                     if (probe.base == null || probe.environmentId == null) return@flow
@@ -1802,7 +1823,9 @@ class T3Client(
                 inboundFrames.filter { it != probe.frames }.map { epoch == generation },
                 generationFlow.filter { it != epoch }.map { false },
                 flow {
-                    if (probe.base == null || probe.environmentId == null) return@flow
+                    // HTTP can bypass the chat queue. On desktop wait for socket
+                    // traffic or the full probe timeout instead of racing the two.
+                    if (persistentDesktopSocket || probe.base == null || probe.environmentId == null) return@flow
                     delay(SILENT_SOCKET_CHECK_AFTER_MS)
                     // Only the check that got an answer times the link, not the ones that failed before it.
                     var checkedAt = System.nanoTime()
