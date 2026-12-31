@@ -8,6 +8,8 @@ deb=Temu3Code-debian12-arm64.deb
 cp "${packages[0]}" "$deb"
 dpkg-deb --info "$deb"
 [[ $(dpkg-deb -f "$deb" Architecture) == arm64 ]]
+# debian:12-slim lacks the XDG menu directories provided by a desktop session.
+install -d /usr/share/desktop-directories /usr/share/applications
 apt-get install -y --no-install-recommends "./$deb"
 launchers=(/opt/*/bin/Temu3Code)
 [[ ${#launchers[@]} == 1 && -x ${launchers[0]} ]]
