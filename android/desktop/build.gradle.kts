@@ -163,6 +163,7 @@ compose.desktop {
                 iconFile.set(project.file("src/main/resources/icons/temu3code.icns"))
             }
             linux {
+                shortcut = true
                 iconFile.set(project.file("src/main/resources/icons/temu3code.png"))
             }
         }
