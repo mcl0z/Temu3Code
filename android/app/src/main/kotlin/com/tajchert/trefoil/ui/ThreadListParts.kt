@@ -1058,7 +1058,8 @@ internal fun DesktopThreadListChrome(
                     tooltip = selectLabel,
                 )
             }
-            if (embedDesktopControlsHere && onCreate != null) {
+            // Windows uses its native title bar and skips DesktopSidebarHeaderChrome.
+            if ((embedDesktopControlsHere || desktopChrome?.isWindows == true) && onCreate != null) {
                 val newLabel = tr("New thread", "新建对话")
                 TfIconButton(
                     TfIcons.Plus,

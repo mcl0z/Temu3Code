@@ -1482,6 +1482,7 @@ private fun ProvideAppUpdateLocal(
             onOpenHistory = controller::openReleaseHistory,
             onDismissModal = controller::dismissModal,
             onSkipVersion = controller::skipVersion,
+            claimMachinePrompt = controller.startupMachinePrompt::claim,
         )
     }
     CompositionLocalProvider(com.tajchert.trefoil.ui.LocalAppUpdateUi provides appUpdateUi, content = content)

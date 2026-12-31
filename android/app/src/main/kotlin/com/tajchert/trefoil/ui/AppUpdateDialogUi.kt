@@ -46,8 +46,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tajchert.trefoil.core.model.ClientState
-import com.tajchert.trefoil.core.model.ConnectionStatus
-import com.tajchert.trefoil.core.model.ServerUpdateState
 import com.tajchert.trefoil.ui.adaptive.TfAdaptiveSheet
 import com.tajchert.trefoil.ui.adaptive.TfTooltip
 import com.tajchert.trefoil.ui.adaptive.focusRing
@@ -66,23 +64,12 @@ internal fun AppUpdateLaunchHost(
 ) {
     val appUpdate = LocalAppUpdateUi.current
     val machineUpdateCount = currentMachineUpdateCount(clientState)
-    var showMachineUpdateSheet by rememberSaveable { mutableStateOf(false) }
-
     val envId = clientState.environment?.id
-    val serverTarget = (LocalServerUpdate.current?.view?.update as? ServerUpdateState.Checked)?.check?.targetVersion.orEmpty()
-    val machinePromptSignature = if (envId != null && clientState.connection == ConnectionStatus.Connected && machineUpdateCount > 0) {
-        "$envId:$serverTarget:$machineUpdateCount"
-    } else {
-        ""
-    }
-    var lastAutoPromptedMachineSig by rememberSaveable { mutableStateOf("") }
+    var showMachineUpdateSheet by rememberSaveable(envId) { mutableStateOf(false) }
 
-    LaunchedEffect(machinePromptSignature, appUpdate?.state?.checkedOnce, appUpdate?.state?.modalMode) {
-        if (machinePromptSignature.isNotEmpty() &&
-            machinePromptSignature != lastAutoPromptedMachineSig &&
-            (appUpdate == null || (appUpdate.state.checkedOnce && appUpdate.state.modalMode == AppUpdateModalMode.Hidden && !appUpdate.state.hasAppUpdate))
-        ) {
-            lastAutoPromptedMachineSig = machinePromptSignature
+    // Observe the first device even when its checks are still pending or it has no updates.
+    LaunchedEffect(envId, machineUpdateCount, appUpdate) {
+        if (appUpdate != null && appUpdate.claimMachinePrompt(envId, machineUpdateCount > 0, appUpdate.state)) {
             showMachineUpdateSheet = true
         }
     }

@@ -103,6 +103,16 @@ class DesktopConversationTest {
         frames(24)
     }
 
+    @Test fun windowsSidebarHasAVisibleNewThreadActionWithoutHover() = withScene {
+        state = state.copy(models = listOf(ModelOption("fixture", "test-model")))
+        frames()
+        val tag = "desktop-new-thread-button"
+        val button = nodes().single { it.config.getOrNull(SemanticsProperties.TestTag) == tag }
+        assertFalse(button.boundsInRoot.isEmpty)
+        assertFalse(button.config.contains(SemanticsProperties.Disabled))
+        click(tag)
+    }
+
     @Test fun switchingPeersDetachesTheOldInputSessionAndKeepsDraftsSeparate() = withScene {
         // The other editable field is the sidebar search box.
         fun editor() = nodes().filter { it.config.contains(SemanticsActions.SetText) }

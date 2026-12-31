@@ -1275,6 +1275,7 @@ private fun ProvideDynamicDesktopLocals(
             onOpenHistory = appUpdateController::openReleaseHistory,
             onDismissModal = appUpdateController::dismissModal,
             onSkipVersion = appUpdateController::skipVersion,
+            claimMachinePrompt = appUpdateController.startupMachinePrompt::claim,
         )
     }
     CompositionLocalProvider(

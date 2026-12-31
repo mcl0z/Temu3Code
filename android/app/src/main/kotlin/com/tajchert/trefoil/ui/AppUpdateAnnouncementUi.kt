@@ -288,6 +288,7 @@ class AppUpdateController(
     )
     val state: StateFlow<AppUpdateUiState> = _state.asStateFlow()
 
+    internal val startupMachinePrompt = StartupMachinePrompt()
     private var launchChecked = false
     private var checkJob: Job? = null
 
@@ -457,6 +458,30 @@ class AppUpdateController(
     }
 }
 
+/** Owned by the launch controller, not by a connection or a recomposable dialog. */
+internal class StartupMachinePrompt(private val clockNanos: () -> Long = System::nanoTime) {
+    // Allow asynchronous startup checks, but never interrupt later work with a late result.
+    private val startedAt = clockNanos()
+    private var initialMachine: String? = null
+    private var closed = false
+
+    fun claim(machine: String?, hasUpdates: Boolean, app: AppUpdateUiState): Boolean {
+        if (closed) return false
+        if (clockNanos() - startedAt >= 30_000_000_000L ||
+            (initialMachine != null && initialMachine != machine) ||
+            app.modalMode != AppUpdateModalMode.Hidden || app.hasAppUpdate
+        ) {
+            closed = true
+            return false
+        }
+        if (machine == null) return false
+        initialMachine = machine
+        if (!app.checkedOnce || !hasUpdates) return false
+        closed = true
+        return true
+    }
+}
+
 @Immutable
 data class AppUpdateUi(
     val state: AppUpdateUiState,
@@ -465,6 +490,7 @@ data class AppUpdateUi(
     val onOpenHistory: () -> Unit,
     val onDismissModal: () -> Unit,
     val onSkipVersion: (String) -> Unit,
+    val claimMachinePrompt: (String?, Boolean, AppUpdateUiState) -> Boolean = StartupMachinePrompt()::claim,
 )
 
 // Status checks can finish during an interaction. Invalidate only consumers of the update state.
