@@ -153,39 +153,55 @@ class DesktopConversationTest {
         node.config.contains(SemanticsActions.ScrollToIndex) && node.boundsInRoot.left == 0f
     }
 
+    private fun SemanticsNode.threadRow() =
+        generateSequence(this) { it.parent }.first { it.config.contains(SemanticsProperties.Selected) }
+
     private fun ImageComposeScene.visibleLabels(): List<SemanticsNode> {
-        val listId = sidebar().id
-        return nodes().filter {
-            it.text().startsWith("Row ") && !it.boundsInRoot.isEmpty &&
-                generateSequence(it.parent) { parent -> parent.parent }.any { ancestor -> ancestor.id == listId }
+        val list = sidebar()
+        return nodes().filter { node ->
+            node.text().startsWith("Row ") &&
+                generateSequence(node.parent) { it.parent }.any { it.id == list.id } &&
+                node.threadRow().boundsInRoot.let { !it.isEmpty && it.overlaps(list.boundsInRoot) }
         }
     }
 
-    private fun ImageComposeScene.visibleRows() = visibleLabels().associate { it.text() to it.boundsInRoot.top }
+    // Track the scroll position and the rows themselves. A title can be clipped at the
+    // viewport edge or change font weight when selected, independently of its row.
+    private data class SidebarPosition(val scroll: Float, val rows: Map<String, Float>)
+
+    private fun ImageComposeScene.sidebarPosition() = SidebarPosition(
+        sidebar().config[SemanticsProperties.VerticalScrollAxisRange].value(),
+        visibleLabels().associate { it.text() to it.threadRow().boundsInRoot.top },
+    )
 
     private fun ImageComposeScene.scrollSidebar() {
-        assertTrue(sidebar().config[SemanticsActions.ScrollBy].action!!.invoke(0f, 1427f))
+        assertTrue(sidebar().config[SemanticsActions.ScrollToIndex].action!!.invoke(19))
+        frames()
+        val aligned = sidebarPosition()
+        assertTrue(sidebar().config[SemanticsActions.ScrollBy].action!!.invoke(0f, 25f))
         frames(48)
-        assertTrue(visibleRows().size >= 4)
-        assertFalse("Row fixture 49" in visibleRows())
+        val scrolled = sidebarPosition()
+        assertEquals(aligned.scroll + 25f, scrolled.scroll, 0f)
+        assertTrue(scrolled.rows.size >= 4)
+        assertFalse("Row fixture 49" in scrolled.rows)
     }
 
     @Test fun switchingMachinesKeepsTheMergedSidebarAndItsScrollOffset() = withMergedSidebar {
         scrollSidebar()
         val listId = sidebar().id
-        val before = visibleRows()
+        val before = sidebarPosition()
         for (machine in listOf(other, environment)) {
-            val title = before.keys.first { it.startsWith("Row ${machine.id} ") && before.getValue(it) > 250f }
+            val title = before.rows.keys.first { it.startsWith("Row ${machine.id} ") && before.rows.getValue(it) > 250f }
             counts.clear()
             click(title)
             assertEquals(machine.id, state.environment?.id)
             assertEquals("t" + title.substringAfterLast(' '), state.selectedThreadId)
             assertEquals(listId, sidebar().id)
-            assertEquals(before, visibleRows())
+            assertEquals(before, sidebarPosition())
             assertTrue("Recompositions: $counts", counts.getOrDefault("ThreadRow", 0) <= 2)
             for (label in visibleLabels()) {
                 val row = label.text()
-                val target = generateSequence(label) { it.parent }.first { it.config.contains(SemanticsProperties.Selected) }
+                val target = label.threadRow()
                 assertEquals(row == title, target.config[SemanticsProperties.Selected])
                 assertEquals(row.startsWith("Row ${machine.id} "), target.config.contains(SemanticsActions.CustomActions))
             }
@@ -195,23 +211,23 @@ class DesktopConversationTest {
     @Test fun aColdOpenKeepsTheSidebarUntilTheNewShellArrives() = withMergedSidebar {
         scrollSidebar()
         val listId = sidebar().id
-        val before = visibleRows()
+        val before = sidebarPosition()
         // A cold connection can publish an empty primary slot before the new shell is ready.
         val targetId = "t39"
         inbox = inbox.copy(openingEnvironmentId = other.id, openingThreadId = targetId)
         state = ClientState()
         frames(24)
         assertEquals(listId, sidebar().id)
-        assertEquals(before, visibleRows())
+        assertEquals(before, sidebarPosition())
         state = ClientState(environment = other, connection = ConnectionStatus.Connecting)
         frames(24)
         assertEquals(listId, sidebar().id)
-        assertEquals(before, visibleRows())
+        assertEquals(before, sidebarPosition())
         inbox.onOpenEntry(other.id, targetId)
         inbox = inbox.copy(openingEnvironmentId = null, openingThreadId = null)
         frames(32)
         assertEquals(listId, sidebar().id)
-        assertEquals(before, visibleRows())
+        assertEquals(before, sidebarPosition())
 
         state = ClientState()
         frames(36)
@@ -223,14 +239,14 @@ class DesktopConversationTest {
         val query = "Row other"
         assertTrue(search().config[SemanticsActions.SetText].action!!.invoke(AnnotatedString(query)))
         frames(24)
-        val match = visibleRows().keys.first { it.startsWith(query) }
+        val match = sidebarPosition().rows.keys.first { it.startsWith(query) }
         click(match)
         assertEquals(other.id, state.environment?.id)
         assertEquals(query, search().config[SemanticsProperties.EditableText].text)
         val updatedTitle = "$match edited"
         state = state.copy(threads = state.threads.map { if (it.title == match) it.copy(title = updatedTitle) else it })
         frames()
-        assertTrue(updatedTitle in visibleRows())
+        assertTrue(updatedTitle in sidebarPosition().rows)
     }
 
     @Test fun switchingPeersDetachesTheOldInputSessionAndKeepsDraftsSeparate() = withScene {
