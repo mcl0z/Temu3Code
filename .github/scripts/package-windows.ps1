@@ -5,6 +5,11 @@ $buildDir = Resolve-Path 'android/desktop/build/compose/binaries/main'
 $appDir = Join-Path $buildDir 'app/Temu3Code'
 $prefix = "Temu3Code-windows-$Arch"
 
+# The preview bridge is a managed AnyCPU executable on both Windows architectures.
+if (-not (Test-Path -PathType Leaf (Join-Path $appDir 'app/resources/Temu3CodePreviewPipe.exe'))) {
+    throw 'Missing HTML preview bridge.'
+}
+
 # Check the actual PE headers. A native runner can still have an emulated x64 JDK.
 $expectedMachine = if ($Arch -eq 'arm64') { 0xAA64 } else { 0x8664 }
 $binaries = @('Temu3Code.exe', 'runtime/bin/server/jvm.dll', "app/skiko-windows-$Arch.dll",

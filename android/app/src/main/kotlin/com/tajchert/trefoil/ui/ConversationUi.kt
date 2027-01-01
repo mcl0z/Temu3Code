@@ -169,6 +169,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.platform.testTag
 import com.tajchert.trefoil.ui.htmlrender.HtmlRenderCard
+import com.tajchert.trefoil.ui.htmlrender.LocalPreviewVisible
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -656,15 +657,17 @@ private fun WarmTimelineSlotHost(
         .zIndex(if (active) 1f else 0f)
         .then(WarmSlotParkingElement(active))
     Box(hostModifier) {
-        ConversationTimelineViewportContent(
-            render = render,
-            callbacks = callbacks,
-            viewportModifier = slotKeyboardViewport,
-            listModifier = slotListModifier,
-            thinkingVisibleState = slot.thinkingVisibleState,
-            lastThinkingStatus = slot.lastThinkingStatus,
-            entranceArmedProvider = slot.entranceArmedProvider,
-        )
+        CompositionLocalProvider(LocalPreviewVisible provides active) {
+            ConversationTimelineViewportContent(
+                render = render,
+                callbacks = callbacks,
+                viewportModifier = slotKeyboardViewport,
+                listModifier = slotListModifier,
+                thinkingVisibleState = slot.thinkingVisibleState,
+                lastThinkingStatus = slot.lastThinkingStatus,
+                entranceArmedProvider = slot.entranceArmedProvider,
+            )
+        }
     }
 }
 

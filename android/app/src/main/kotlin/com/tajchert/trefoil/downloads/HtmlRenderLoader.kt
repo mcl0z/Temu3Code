@@ -3,6 +3,7 @@ package com.tajchert.trefoil.downloads
 import com.tajchert.trefoil.core.model.ClientState
 import com.tajchert.trefoil.core.model.ConnectionStatus
 import com.tajchert.trefoil.core.model.HtmlRenderReference
+import com.tajchert.trefoil.core.model.RemoteFileReference
 import com.tajchert.trefoil.core.model.TrefoilClient
 import com.tajchert.trefoil.ui.htmlrender.HtmlRenderNetworkAccess
 import com.tajchert.trefoil.ui.htmlrender.HtmlRenderSubresourceFetcher
@@ -132,16 +133,24 @@ class HtmlRenderLoader internal constructor(
         environmentId: String,
         threadId: String,
         allowOversized: Boolean = false,
+    ): HtmlRenderFetch = loadFile(reference.file, environmentId, threadId, allowOversized)
+
+    /** A file preview uses the original asset kind and selection guards. A path may change between opens. */
+    internal suspend fun loadFile(
+        reference: RemoteFileReference,
+        environmentId: String,
+        threadId: String,
+        allowOversized: Boolean = false,
     ): HtmlRenderFetch {
-        cached(reference, environmentId, threadId)?.let { return HtmlRenderFetch.Ready(it) }
+        val cacheKey = Key(environmentId, threadId, if (reference.workspaceFile) "workspace:${reference.identity}" else reference.identity)
+        cache.get(cacheKey)?.let { return HtmlRenderFetch.Ready(it.html) }
         if (!isCurrent(environmentId, threadId)) return HtmlRenderFetch.NotCurrent
         val effectiveOversizedCap = maxOversizedBytes.coerceAtLeast(maxSourceBytes)
-        val knownSize = reference.file.sizeBytes
+        val knownSize = reference.sizeBytes
         if (knownSize != null) {
             if (knownSize > effectiveOversizedCap) return HtmlRenderFetch.TooLargeUnforceable
             if (!allowOversized && knownSize > maxSourceBytes) return HtmlRenderFetch.TooLarge
         }
-        val cacheKey = key(reference, environmentId, threadId)
         val inFlightKey = InFlightKey(cacheKey, allowOversized)
         while (true) {
             currentCoroutineContext().ensureActive()
@@ -181,7 +190,7 @@ class HtmlRenderLoader internal constructor(
     }
 
     private fun launchSingleFlight(
-        reference: HtmlRenderReference,
+        reference: RemoteFileReference,
         environmentId: String,
         threadId: String,
         allowOversized: Boolean,
@@ -193,15 +202,15 @@ class HtmlRenderLoader internal constructor(
         lateinit var entry: InFlightEntry
         val deferred = loaderScope.async(start = CoroutineStart.LAZY) {
             try {
-                cached(reference, environmentId, threadId)?.let { return@async HtmlRenderFetch.Ready(it) }
+                cache.get(cacheKey)?.let { return@async HtmlRenderFetch.Ready(it.html) }
                 loadSemaphore.withPermit {
-                    cached(reference, environmentId, threadId)?.let { return@withPermit HtmlRenderFetch.Ready(it) }
+                    cache.get(cacheKey)?.let { return@withPermit HtmlRenderFetch.Ready(it.html) }
                     if (!isCurrent(environmentId, threadId)) return@withPermit HtmlRenderFetch.NotCurrent
                     val limit = if (allowOversized) effectiveOversizedCap else maxSourceBytes
                     val initialCapacity = knownSize?.takeIf { it in 1L..limit }?.coerceAtMost(MAX_INITIAL_BUFFER_BYTES.toLong())?.toInt() ?: INITIAL_BUFFER_BYTES
                     val sink = LimitedSink(limit, initialCapacity) { isCurrent(environmentId, threadId) }
                     try {
-                        client.downloadFile(reference.file, sink, environmentId, threadId)
+                        client.downloadFile(reference, sink, environmentId, threadId)
                         currentCoroutineContext().ensureActive()
                         if (!isCurrent(environmentId, threadId)) return@withPermit HtmlRenderFetch.NotCurrent
                         // Decoding up to 10-50 MiB directly from the sink buffer (without toByteArray copy) must stay off the main thread.
@@ -209,7 +218,7 @@ class HtmlRenderLoader internal constructor(
                         if (!isCurrent(environmentId, threadId)) return@withPermit HtmlRenderFetch.NotCurrent
                         val cost = html.length.toLong() * 2
                         // A page over the cap is shown but not cached: LruCache would evict everything else to make room.
-                        if (cost <= cacheBytes) cache.put(cacheKey, Page(html, cost.toInt()))
+                        if (reference.attachmentId != null && cost <= cacheBytes) cache.put(cacheKey, Page(html, cost.toInt()))
                         HtmlRenderFetch.Ready(html)
                     } catch (cancelled: CancellationException) {
                         if (sink.contextChanged || !isCurrent(environmentId, threadId)) return@withPermit HtmlRenderFetch.NotCurrent

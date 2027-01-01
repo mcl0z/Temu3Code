@@ -40,6 +40,9 @@ import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.focusRing
 import com.tajchert.trefoil.ui.adaptive.handPointer
 import com.tajchert.trefoil.ui.adaptive.zoomedWindowSizeDp
+import com.tajchert.trefoil.ui.htmlrender.HtmlFilePreview
+import com.tajchert.trefoil.ui.htmlrender.LocalPreviewVisible
+import com.tajchert.trefoil.ui.shell.LocalDesktopWindowChrome
 import com.tajchert.trefoil.ui.platform.platformScreenWidthDp
 import com.tajchert.trefoil.ui.watch.LocalWatchConversationChrome
 import com.tajchert.trefoil.ui.watch.LocalWatchEnv
@@ -950,6 +953,26 @@ internal fun CompactFileGroupCard(
     }
 }
 
+internal fun RemoteFileReference.isHtmlDocument(): Boolean =
+    fileName.endsWith(".html", ignoreCase = true) || fileName.endsWith(".htm", ignoreCase = true) ||
+        mimeType?.substringBefore(';')?.trim().equals("text/html", ignoreCase = true)
+
+@Composable
+private fun HtmlPreviewAction(reference: RemoteFileReference, ui: FileDownloadUi, buttonSize: androidx.compose.ui.unit.Dp) {
+    if (!reference.isHtmlDocument() || ui.htmlLoader == null || LocalDesktopWindowChrome.current == null ||
+        ui.threadId == null || ui.environmentId == null || !LocalPreviewVisible.current) return
+    var open by remember(reference.identity, ui.environmentId, ui.threadId) { mutableStateOf(false) }
+    TfIconButton(
+        Icons.Default.Visibility,
+        tr("Preview ${reference.fileName}", "预览 ${reference.fileName}"),
+        { open = true },
+        modifier = Modifier.size(buttonSize).testTag("html-file-preview"),
+        iconSize = 17.dp,
+        enabled = ui.canDownload,
+    )
+    if (open) HtmlFilePreview(reference) { open = false }
+}
+
 /** The compact action set shared by list rows and tiles: cancel, share + open/install, or (re)try download. */
 @Composable
 private fun FileQuickActions(reference: RemoteFileReference, buttonSize: androidx.compose.ui.unit.Dp = 34.dp) {
@@ -958,6 +981,7 @@ private fun FileQuickActions(reference: RemoteFileReference, buttonSize: android
     val state = ui.downloads[key]
     val completed = state?.completed?.takeIf { state.status == DownloadStatus.Complete }
     val iconSize = if (buttonSize < 34.dp) 15.dp else 17.dp
+    HtmlPreviewAction(reference, ui, buttonSize)
     when {
         state?.status == DownloadStatus.Downloading -> TfIconButton(
             Icons.Default.Close,
@@ -1332,6 +1356,7 @@ internal fun DownloadFileCard(
                         }
                     }
                 }
+                HtmlPreviewAction(reference, ui, 32.dp)
                 when {
                     downloading -> {
                         TfIconButton(

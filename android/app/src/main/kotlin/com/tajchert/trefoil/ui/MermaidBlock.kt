@@ -50,9 +50,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.tajchert.trefoil.ui.adaptive.TfIconButton
 import com.tajchert.trefoil.ui.adaptive.handPointer
-import com.tajchert.trefoil.ui.htmlrender.MERMAID_PLATFORM_IS_DESKTOP
+import com.tajchert.trefoil.ui.htmlrender.LocalPreviewVisible
 import com.tajchert.trefoil.ui.htmlrender.MermaidPlatformSurface
-import com.tajchert.trefoil.ui.htmlrender.platformOpenMermaidExternal
 import kotlinx.coroutines.delay
 import java.util.UUID
 
@@ -416,15 +415,9 @@ internal fun MermaidBlockCard(
                 if (showDiagram) {
                     CodeHeaderActionButton(
                         icon = CodeBlockIcons.FullScreen,
-                        label = if (MERMAID_PLATFORM_IS_DESKTOP) tr("Browser", "浏览器") else tr("Full", "全屏"),
+                        label = tr("Full", "全屏"),
                         selected = false,
-                        onClick = {
-                            if (MERMAID_PLATFORM_IS_DESKTOP) {
-                                platformOpenMermaidExternal(code, c.isDark, c)
-                            } else {
-                                fullScreen = true
-                            }
-                        },
+                        onClick = { fullScreen = true },
                     )
                 } else {
                     CodeHeaderActionButton(
@@ -487,7 +480,7 @@ internal fun MermaidBlockCard(
         }
     }
 
-    if (fullScreen && !MERMAID_PLATFORM_IS_DESKTOP) {
+    if (fullScreen && LocalPreviewVisible.current) {
         MermaidFullScreenDialog(
             source = code,
             summary = summary,

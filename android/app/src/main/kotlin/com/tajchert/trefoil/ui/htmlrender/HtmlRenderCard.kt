@@ -25,6 +25,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.tajchert.trefoil.core.model.HTML_RENDER_MAX_HEIGHT
 import com.tajchert.trefoil.core.model.HtmlRenderReference
+import com.tajchert.trefoil.core.model.RemoteFileReference
 import com.tajchert.trefoil.downloads.HtmlRenderFetch
 import com.tajchert.trefoil.ui.LocalFileDownloadUi
 import com.tajchert.trefoil.ui.Md3MorphingLoadingIndicator
@@ -52,6 +53,9 @@ internal const val HTML_RENDER_PLACEHOLDER_TAG = "html-render-placeholder"
 internal const val HTML_RENDER_WEBVIEW_TAG = "html-render-webview"
 private const val MAX_NOT_CURRENT_RETRIES = 2
 
+// Desktop keeps recently visited timelines composed. Parked pages must release their renderer.
+internal val LocalPreviewVisible = compositionLocalOf { true }
+
 /**
  * Inline thread row for an agent `html_render` page. Reads environment/thread/loader from LocalFileDownloadUi.
  * Fetches only while connected and on the same environment and thread; cached pages render offline.
@@ -74,8 +78,10 @@ internal fun HtmlRenderCard(reference: HtmlRenderReference, modifier: Modifier =
     // A connection blink shorter than a recomposition can make load() answer NotCurrent while canDownload never changed.
     val canDownloadNow by rememberUpdatedState(ui.canDownload)
     var notCurrentRetries by remember(reference, environment, thread, loader) { mutableIntStateOf(0) }
-    // Leaving the thread disposes this effect, which cancels the transfer. Failures wait for an explicit Retry.
-    LaunchedEffect(reference, environment, thread, loader, ui.canDownload, attempt, allowOversized) {
+    // Desktop keeps the previous thread composed, but its page must never use the next thread's loader.
+    val visible = LocalPreviewVisible.current
+    LaunchedEffect(reference, environment, thread, loader, ui.canDownload, attempt, allowOversized, visible) {
+        if (!visible) return@LaunchedEffect
         if (loader == null || environment == null || thread == null) return@LaunchedEffect
         val current = state
         if (current is HtmlRenderState.Ready || current is HtmlRenderState.TooLargeUnforceable) return@LaunchedEffect
@@ -166,21 +172,8 @@ internal fun HtmlRenderCardContent(
     // Saveable so a rotation does not close the full-screen page.
     var fullScreen by rememberSaveable(reference) { mutableStateOf(false) }
     val ready = state as? HtmlRenderState.Ready
-    val expandAction: () -> Unit = {
-        val current = ready
-        if (current != null) {
-            if (MERMAID_PLATFORM_IS_DESKTOP) {
-                openHtmlInDesktopBrowser(reference.title, current.html)
-            } else {
-                fullScreen = true
-            }
-        }
-    }
-    val expandLabel = if (MERMAID_PLATFORM_IS_DESKTOP) {
-        tr("Open “${reference.title}” in browser", "在浏览器中打开“${reference.title}”")
-    } else {
-        tr("Open “${reference.title}” full screen", "全屏打开“${reference.title}”")
-    }
+    val expandAction: () -> Unit = { if (ready != null) fullScreen = true }
+    val expandLabel = tr("Open “${reference.title}” full screen", "全屏打开“${reference.title}”")
     Surface(modifier.fillMaxWidth(), shape = shape, color = c.s1, contentColor = c.text, border = BorderStroke(1.dp, c.line)) {
         Column {
             Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 2.dp).heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -234,7 +227,7 @@ internal fun HtmlRenderCardContent(
                                 ) {
                                     TextButton(onClick = expandAction, Modifier.padding(bottom = 4.dp)) {
                                         Text(
-                                            if (MERMAID_PLATFORM_IS_DESKTOP) tr("Open in browser", "在浏览器中打开") else tr("Open full screen", "全屏打开"),
+                                            tr("Open full screen", "全屏打开"),
                                             style = TrefoilType.meta,
                                         )
                                     }
@@ -261,20 +254,10 @@ internal fun HtmlRenderCardContent(
             }
         }
     }
-    if (fullScreen && ready != null && !MERMAID_PLATFORM_IS_DESKTOP) {
+    if (fullScreen && ready != null && LocalPreviewVisible.current) {
         HtmlRenderFullScreen(reference, ready.html, theme, network, networkKey) { fullScreen = false }
     }
 }
-
-/**
- * Invokes Desktop's `platformOpenLocalHtml` via reflection when running on JVM Desktop so this
- * shared Compose card avoids a nested placeholder Dialog without touching `PlatformUi*.kt`.
- */
-private fun openHtmlInDesktopBrowser(title: String, html: String): Boolean = runCatching {
-    val clazz = Class.forName("com.tajchert.trefoil.ui.platform.PlatformUiDesktopKt")
-    val method = clazz.getMethod("platformOpenLocalHtml", String::class.java, String::class.java)
-    method.invoke(null, title, html) as? Boolean ?: false
-}.getOrDefault(false)
 
 @Composable
 private fun StateMessage(text: String, action: @Composable () -> Unit = {}) {
@@ -294,33 +277,72 @@ private fun HtmlRenderFullScreen(
     networkKey: String? = null,
     onClose: () -> Unit,
 ) {
+    HtmlDialog(reference.title, onClose) {
+        var failed by remember { mutableStateOf(false) }
+        when {
+            failed -> StateMessage(tr("Unable to load “${reference.title}”", "无法加载“${reference.title}”"))
+            LocalInspectionMode.current -> Box(Modifier.fillMaxSize().semantics { testTag = HTML_RENDER_PLACEHOLDER_TAG })
+            else -> HtmlRenderWebView(
+                html = html,
+                attachmentId = reference.attachmentId,
+                theme = theme,
+                network = network,
+                networkKey = networkKey,
+                fullScreen = true,
+                onContentHeight = {},
+                onFailure = { failed = true },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun HtmlFilePreview(reference: RemoteFileReference, onClose: () -> Unit) {
+    val ui = LocalFileDownloadUi.current
+    val environment = ui.environmentId ?: return
+    val thread = ui.threadId ?: return
+    val loader = ui.htmlLoader ?: return
+    var attempt by remember { mutableIntStateOf(0) }
+    var page by remember(reference, environment, thread, loader, attempt) { mutableStateOf<HtmlRenderFetch?>(null) }
+    LaunchedEffect(reference, environment, thread, loader, attempt) {
+        page = loader.loadFile(reference, environment, thread)
+    }
+    HtmlDialog(reference.fileName, onClose) {
+        when (val result = page) {
+            null -> Md3MorphingLoadingIndicator(size = 20.dp)
+            is HtmlRenderFetch.Ready -> HtmlRenderWebView(
+                html = result.html,
+                attachmentId = reference.identity,
+                theme = htmlRenderTheme(Tf.colors),
+                network = HtmlRenderNetworkAccess.Offline,
+                networkKey = "$environment\u0000$thread",
+                fullScreen = true,
+                onContentHeight = {},
+                onFailure = { page = HtmlRenderFetch.Failed },
+                modifier = Modifier.fillMaxSize(),
+            )
+            HtmlRenderFetch.TooLarge, HtmlRenderFetch.TooLargeUnforceable ->
+                StateMessage(tr("File too large to preview. Download it to open.", "文件过大，请下载后打开。"))
+            else -> StateMessage(tr("Could not preview this file.", "无法预览这个文件。")) {
+                TextButton(onClick = { attempt++ }) { Text(tr("Retry", "重试")) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HtmlDialog(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val c = Tf.colors
-        var failed by remember { mutableStateOf(false) }
         Surface(Modifier.fillMaxSize(), color = c.bg, contentColor = c.text) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).background(c.s1).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TfIconButton(Icons.Default.Close, "Close", onClose, tint = c.text)
-                    Text(reference.title, Modifier.weight(1f).padding(end = 12.dp), style = TrefoilType.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TfIconButton(Icons.Default.Close, tr("Close", "关闭"), onClose, tint = c.text)
+                    Text(title, Modifier.weight(1f).padding(end = 12.dp), style = TrefoilType.rowTitle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 HorizontalDivider(color = c.line)
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    when {
-                        failed -> StateMessage("Unable to load “${reference.title}”")
-                        LocalInspectionMode.current -> Box(Modifier.fillMaxSize().semantics { testTag = HTML_RENDER_PLACEHOLDER_TAG })
-                        else -> HtmlRenderWebView(
-                            html = html,
-                            attachmentId = reference.attachmentId,
-                            theme = theme,
-                            network = network,
-                            networkKey = networkKey,
-                            fullScreen = true,
-                            onContentHeight = {},
-                            onFailure = { failed = true },
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                }
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { content() }
             }
         }
     }

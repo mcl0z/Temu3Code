@@ -27,6 +27,19 @@ class HtmlRenderLoaderTest {
         assertFalse(first.toString().contains("Fixture"))
     }
 
+    @Test fun filePreviewRespectsTheSelectionAndReopensMutablePaths() = runBlocking {
+        val client = ImageClient(html.toByteArray())
+        val loader = HtmlRenderLoader(client, maxSourceBytes = 100)
+        val file = RemoteFileReference(path = "index.html", fileName = "index.html", workspaceFile = true)
+        assertEquals(HtmlRenderFetch.NotCurrent, loader.loadFile(file, "fixture", "other"))
+        assertEquals(HtmlRenderFetch.TooLarge, loader.loadFile(file.copy(sizeBytes = 101), "fixture", "thread"))
+        assertEquals(0, client.requests)
+        repeat(2) {
+            assertEquals(html, (loader.loadFile(file, "fixture", "thread") as HtmlRenderFetch.Ready).html)
+        }
+        assertEquals(2, client.requests)
+    }
+
     @Test fun overCapIsTooLargeAndNotCached() = runBlocking {
         val client = ImageClient(ByteArray(101) { 'a'.code.toByte() })
         val loader = HtmlRenderLoader(client, maxSourceBytes = 100)

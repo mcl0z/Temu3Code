@@ -147,7 +147,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Deb)
             packageName = "Temu3Code"
-            packageVersion = "1.15.13"
+            packageVersion = "1.15.14"
             // Windows CI stages the optional, pinned PresentMon console here.
             appResourcesRootDir.set(layout.buildDirectory.dir("diagnostics"))
             description = "Temu3Code Desktop Client for T3 Code"
@@ -173,4 +173,28 @@ compose.desktop {
 // Preserve expected and actual sidebar coordinates when a headless CI assertion fails.
 tasks.withType<Test>().configureEach {
     testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+}
+
+// On Windows Chromium accepts inherited pipe handles, not POSIX descriptors 3 and 4.
+// Compile the small AnyCPU adapter with the in-box .NET Framework compiler.
+if (System.getProperty("os.name").startsWith("Windows")) {
+    val source = layout.projectDirectory.file("src/windows/PreviewPipe.cs")
+    val previewDir = layout.buildDirectory.dir("diagnostics/common")
+    val compilePreviewPipe by tasks.registering(Exec::class) {
+        inputs.file(source)
+        val output = previewDir.get().file("Temu3CodePreviewPipe.exe").asFile
+        outputs.file(output)
+        val framework = File(System.getenv("SystemRoot"), "Microsoft.NET")
+        val compiler = listOf("Framework64", "Framework").map { File(framework, "$it/v4.0.30319/csc.exe") }
+            .firstOrNull { it.isFile } ?: error("The Windows .NET Framework compiler is missing")
+        doFirst { output.parentFile.mkdirs() }
+        commandLine(compiler, "/nologo", "/target:exe", "/platform:anycpu", "/optimize+", "/out:$output", source.asFile)
+    }
+    tasks.matching { it.name == "prepareAppResources" || it.name == "createDistributable" || it.name == "run" }.configureEach {
+        dependsOn(compilePreviewPipe)
+    }
+    tasks.withType<Test>().configureEach {
+        dependsOn(compilePreviewPipe)
+        systemProperty("compose.application.resources.dir", previewDir.get().asFile.absolutePath)
+    }
 }
