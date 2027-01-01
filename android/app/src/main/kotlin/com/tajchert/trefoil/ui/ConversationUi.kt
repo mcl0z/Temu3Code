@@ -258,7 +258,11 @@ internal class IssueAwareUriHandler(private val delegate: UriHandler, private va
 
 // Only the bottom strip needs an isolated destination for DstIn. Keep the wallpaper
 // outside the mask and replay the same display list in two non-overlapping clips.
-internal fun Modifier.timelineBottomFade(background: Color): Modifier = drawWithCache {
+internal fun Modifier.timelineBottomFade(
+    background: Color,
+    enabled: () -> Boolean = { true },
+): Modifier = drawWithCache {
+    if (!enabled()) return@drawWithCache onDrawWithContent { drawContent() }
     val fadePx = 18.dp.toPx().coerceAtMost(size.height * 0.25f)
     if (fadePx <= 1f) return@drawWithCache onDrawWithContent { drawContent() }
     val top = kotlin.math.round(size.height - fadePx)
@@ -356,12 +360,37 @@ private fun TimelineViewport(
 
 private const val DESKTOP_WARM_TIMELINE_SLOTS = 10
 
+// Keep the item provider and settled rows stable while a desktop assistant is typing.
+// Only the last item reads liveTail. Keys, order, spacing and metadata still come from
+// the latest complete snapshot, including corrections to earlier messages.
+@Stable
+private class TimelineRows(
+    val structure: List<ConversationEntry>,
+    private val liveTail: State<ConversationEntry.Message>? = null,
+) {
+    fun item(index: Int): ConversationEntry =
+        if (liveTail != null && index == structure.lastIndex) liveTail.value else structure[index]
+}
+
+@Composable
+private fun rememberTimelineRows(rows: List<ConversationEntry>, slotKey: String?): TimelineRows {
+    val tail = rows.lastOrNull() as? ConversationEntry.Message
+    if (slotKey == null || tail == null || !tail.message.streaming || tail.message.role != "assistant") {
+        return remember(rows) { TimelineRows(rows) }
+    }
+    // Parked conversations can have the same message IDs. Never share an update
+    // channel between them, even when their visible prefixes are identical.
+    val current = remember(slotKey, tail.key) { mutableStateOf(tail) }
+    current.value = tail
+    return remember(current, rows.subList(0, rows.lastIndex)) { TimelineRows(rows, current) }
+}
+
 @Stable
 private data class WarmTimelineRenderState(
     val threadId: String?,
-    val entries: List<ConversationEntry>,
-    val shownBefore: List<ConversationEntry>,
-    val shownAfter: List<ConversationEntry>,
+    val entriesEmpty: Boolean,
+    val shownBefore: TimelineRows,
+    val shownAfter: TimelineRows,
     val beforeSpacings: List<Dp>,
     val afterSpacings: List<Dp>,
     val uniqueKeys: TimelineUniqueKeys,
@@ -650,11 +679,12 @@ private fun ConversationTimelineViewportContent(
     entranceArmedProvider: () -> Boolean,
 ) {
     val c = Tf.colors
-    val showTimelineBottomFade by remember(render.list, render.isWatchMode) {
-        derivedStateOf { !render.isWatchMode && render.list.canScrollForward }
-    }
-    val timelineBottomFadeMod = remember(showTimelineBottomFade, c.screenBg) {
-        if (showTimelineBottomFade) Modifier.timelineBottomFade(c.screenBg) else Modifier
+    LocalRecompositionProbe.current?.invoke("ConversationTimeline")
+    // Wrapping a streamed line can toggle the fade twice. Invalidate only the draw
+    // cache, without updating the LazyColumn item provider or measuring its rows.
+    val list = render.list
+    val timelineBottomFadeMod = remember(list, render.isWatchMode, c.screenBg) {
+        if (render.isWatchMode) Modifier else Modifier.timelineBottomFade(c.screenBg) { list.canScrollForward }
     }
     val assistantCiting = remember(render.canCite, callbacks) {
         AssistantCiting(
@@ -750,24 +780,24 @@ private fun ConversationTimelineViewportContent(
         state = render.list,
         contentPadding = PaddingValues(start = render.sidePadding, end = render.sidePadding, top = render.listTopPad),
     ) {
-        if (render.isWatchMode && render.threadError != null && render.entries.isNotEmpty()) item(key = "thread-error-banner", contentType = "thread-error-banner") {
+        if (render.isWatchMode && render.threadError != null && !render.entriesEmpty) item(key = "thread-error-banner", contentType = "thread-error-banner") {
             ThreadRetryBanner(render.threadError, "thread-error", { callbacks.onRetryThread?.invoke() })
         }
-        if (render.threadError != null && render.entries.isEmpty()) item(key = "thread-error-empty", contentType = "thread-error-empty") {
+        if (render.threadError != null && render.entriesEmpty) item(key = "thread-error-empty", contentType = "thread-error-empty") {
             Column(Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("thread-error"), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(tr("Couldn't load this conversation", "无法加载此对话"), style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
                 Text(render.threadError, Modifier.padding(top = 6.dp, bottom = 14.dp), style = TrefoilType.preview, color = c.muted, textAlign = TextAlign.Center)
                 OutlinedButton(onClick = { callbacks.onRetryThread?.invoke() }) { Text(tr("Retry", "重试")) }
             }
         }
-        if (render.isWatchMode && render.threadError == null && render.syncingEmptyWhenEmpty && render.entries.isEmpty()) item(key = "loading-bar", contentType = "loading-bar") {
+        if (render.isWatchMode && render.threadError == null && render.syncingEmptyWhenEmpty && render.entriesEmpty) item(key = "loading-bar", contentType = "loading-bar") {
             LinearProgressIndicator(
                 Modifier.fillMaxWidth().padding(bottom = 8.dp).height(3.dp),
                 color = c.accent,
                 trackColor = c.s2,
             )
         }
-        if (render.threadError == null && render.syncingEmptyWhenEmpty && render.entries.isEmpty() && render.activeRunId == null && render.providerStartingUi == null && render.optimisticMessage == null) item(key = "syncing-empty-state", contentType = "syncing-empty-state") {
+        if (render.threadError == null && render.syncingEmptyWhenEmpty && render.entriesEmpty && render.activeRunId == null && render.providerStartingUi == null && render.optimisticMessage == null) item(key = "syncing-empty-state", contentType = "syncing-empty-state") {
             Column(
                 Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-syncing-empty"),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -791,7 +821,7 @@ private fun ConversationTimelineViewportContent(
                 )
             }
         }
-        if (render.threadError == null && render.offlineEmptyWhenEmpty && render.entries.isEmpty() && render.activeRunId == null && render.providerStartingUi == null && render.optimisticMessage == null) item(key = "offline-empty-state", contentType = "offline-empty-state") {
+        if (render.threadError == null && render.offlineEmptyWhenEmpty && render.entriesEmpty && render.activeRunId == null && render.providerStartingUi == null && render.optimisticMessage == null) item(key = "offline-empty-state", contentType = "offline-empty-state") {
             Column(
                 Modifier.fillMaxWidth().padding(vertical = 56.dp).testTag("conversation-offline-empty"),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -810,7 +840,7 @@ private fun ConversationTimelineViewportContent(
                 )
             }
         }
-        if (render.threadError == null && !render.syncingEmptyWhenEmpty && !render.offlineEmptyWhenEmpty && render.entries.isEmpty() && render.activeRunId == null && render.providerStartingUi == null && render.optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
+        if (render.threadError == null && !render.syncingEmptyWhenEmpty && !render.offlineEmptyWhenEmpty && render.entriesEmpty && render.activeRunId == null && render.providerStartingUi == null && render.optimisticMessage == null) item(key = "empty-state", contentType = "empty-state") {
             Column(Modifier.fillMaxWidth().padding(vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 TrefoilMark(Modifier.size(40.dp))
                 Text(
@@ -834,7 +864,8 @@ private fun ConversationTimelineViewportContent(
         }
         if (render.hasEarlier) item(key = LOAD_EARLIER_KEY, contentType = "load-earlier") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierTurnsRow(callbacks.onLoadEarlier) } } }
         else if (render.historyRow != null) item(key = LOAD_HISTORY_KEY, contentType = "load-history") { Box(Modifier.padding(bottom = 14.dp)) { ProseBlock { LoadEarlierHistoryRow(render.historyRow, render.historyMessage, callbacks.onRetryHistory) } } }
-        itemsIndexed(render.shownBefore, key = { idx, _ -> render.uniqueKeys.before[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
+        itemsIndexed(render.shownBefore.structure, key = { idx, _ -> render.uniqueKeys.before[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, _ ->
+            val entry = render.shownBefore.item(index)
             if (entry is ConversationEntry.Message) {
                 val isAssistant = entry.message.role == "assistant"
                 val aggregatedFiles = if (isAssistant) render.assistantTurnArtifacts[entry.message.id].orEmpty() else null
@@ -941,7 +972,8 @@ private fun ConversationTimelineViewportContent(
                     }
                 }
             }
-            itemsIndexed(render.shownAfter, key = { idx, _ -> render.uniqueKeys.after[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, entry ->
+            itemsIndexed(render.shownAfter.structure, key = { idx, _ -> render.uniqueKeys.after[idx] }, contentType = { _, it -> timelineContentType(it) }) { index, _ ->
+                val entry = render.shownAfter.item(index)
                 if (entry is ConversationEntry.Message) {
                     val isAssistant = entry.message.role == "assistant"
                     val aggregatedFiles = if (isAssistant) render.assistantTurnArtifacts[entry.message.id].orEmpty() else null
@@ -1899,7 +1931,7 @@ internal fun Conversation(
     // whenever "Latest" is visible (user is reading history), auto-follow never yanks the list;
     // when "Latest" is absent (following mode), streaming text & new items stay pinned to the bottom.
     val showJumpToLatest by remember(list, nearBottomThresholdPx) {
-        derivedStateOf { !nearBottom && !latestFollowingState.value }
+        derivedStateOf { !latestFollowingState.value && !nearBottom }
     }
     val programmaticScroll = remember(list) { booleanArrayOf(false) }
     // Immediately release auto-follow on the very first upward user drag or mouse-wheel tick so neither a tall trailing
@@ -2902,11 +2934,12 @@ internal fun Conversation(
                     timelineCallbacks.keyboardDismissConnection = keyboardDismissConnection
                     timelineCallbacks.autoHideConnection = autoHideConnection
                     timelineCallbacks.imeOpening = imeOpening
+                    val streamingSlot = if (useWarmTimelinePool) slotMemoryKey else null
                     val timelineRender = WarmTimelineRenderState(
                         threadId = state.selectedThreadId,
-                        entries = entries,
-                        shownBefore = shownBefore,
-                        shownAfter = shownAfter,
+                        entriesEmpty = entries.isEmpty(),
+                        shownBefore = rememberTimelineRows(shownBefore, streamingSlot),
+                        shownAfter = rememberTimelineRows(shownAfter, streamingSlot),
                         beforeSpacings = beforeSpacings,
                         afterSpacings = afterSpacings,
                         uniqueKeys = uniqueKeys,
@@ -6428,6 +6461,7 @@ private fun TimelineMessageEntryItem(
     movedMachineName: String?,
     continuesSteer: Boolean = false,
 ) {
+    LocalRecompositionProbe.current?.invoke("TimelineMessage")
     val spacingModifier = if (topSpacing > 0.dp) Modifier.padding(top = topSpacing) else Modifier
     Box(spacingModifier) {
         if (isMovedDivider) {
@@ -8607,7 +8641,8 @@ private fun ConversationBottomFollowEffect(
     val latestShowJumpToLatest by rememberUpdatedState(showJumpToLatest)
     val latestReducedMotion by rememberUpdatedState(reducedMotion)
     val fallbackOffscreenItemPx = with(LocalDensity.current) { 56.dp.toPx() }
-    LaunchedEffect(list) {
+    val desktop = LocalDesktopWindowChrome.current != null
+    LaunchedEffect(list, desktop) {
         var lastHeight = -1
         var lastThread = latestThreadKey
         var wasNearBottom = true
@@ -8718,7 +8753,12 @@ private fun ConversationBottomFollowEffect(
             if (shouldFollow) {
                 if (inImeShrinkWindow || latestReducedMotion) {
                     if (chasingSmoothly) smoothChaseJob?.cancel()
-                    if (sample.overflow > 0) {
+                    if (desktop) {
+                        // Skiko can deliver this snapshot while the list is still measuring.
+                        // A synchronous scroll here can re-enter layout and cancel the follower.
+                        // Schedule the snap in the list's next measure, keeping the same end anchor.
+                        list.requestScrollToItem(sample.total - 1, Int.MAX_VALUE / 2)
+                    } else if (sample.overflow > 0) {
                         list.dispatchRawDelta(sample.overflow.toFloat())
                     } else {
                         val count = list.layoutInfo.totalItemsCount
@@ -8732,7 +8772,7 @@ private fun ConversationBottomFollowEffect(
                         }
                     }
                     if (!inImeShrinkWindow) {
-                        wasNearBottom = !list.canScrollForward
+                        wasNearBottom = desktop || !list.canScrollForward
                     }
                 } else {
                     wasNearBottom = true

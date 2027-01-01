@@ -408,8 +408,8 @@ internal fun foldSlidePreviewTimeline(
 
 // Markdown rows can span multiple screens. Bound prefetch by viewport distance, not a fixed row count.
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-internal fun timelineListState(index: Int, offset: Int): LazyListState = LazyListState(
-    LazyLayoutCacheWindow(aheadFraction = 0.25f, behindFraction = 0.15f), index, offset,
+internal fun timelineListState(index: Int, offset: Int, behindFraction: Float = 0.15f): LazyListState = LazyListState(
+    LazyLayoutCacheWindow(aheadFraction = 0.25f, behindFraction = behindFraction), index, offset,
 )
 
 /**
@@ -545,7 +545,8 @@ internal class ConversationSlotState(initialText: String) {
     var warmListState: LazyListState? = null
     fun getOrCreateWarmListState(initialIndex: Int, initialOffset: Int): LazyListState {
         warmListState?.let { return it }
-        return timelineListState(initialIndex, initialOffset).also { warmListState = it }
+        // Desktop wheel reversals can reuse recent Markdown and code rows without more prefetch ahead.
+        return timelineListState(initialIndex, initialOffset, behindFraction = 0.75f).also { warmListState = it }
     }
     var caretStart: Int = -1
     var caretEnd: Int = -1

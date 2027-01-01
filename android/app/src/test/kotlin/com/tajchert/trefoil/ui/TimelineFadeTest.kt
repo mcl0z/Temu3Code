@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toPixelMap
@@ -26,6 +27,26 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class TimelineFadeTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun followingTheLastLineDisablesTheFadeAndScrollingBackRestoresIt() {
+        val canScrollForward = mutableStateOf(true)
+        compose.setContent {
+            Box(Modifier.testTag("timeline").background(Color.Blue)) {
+                Box(Modifier.size(40.dp, 100.dp).timelineBottomFade(Color.Transparent) {
+                    canScrollForward.value
+                }.background(Color.Red))
+            }
+        }
+        fun bottomPixel(): Color {
+            val pixels = compose.onNodeWithTag("timeline").captureToImage().toPixelMap()
+            return pixels[pixels.width / 2, pixels.height - 1]
+        }
+        assertTrue(bottomPixel().blue > .9f)
+        compose.runOnIdle { canScrollForward.value = false }
+        assertTrue(bottomPixel().red > .98f)
+        compose.runOnIdle { canScrollForward.value = true }
+        assertTrue(bottomPixel().blue > .9f)
+    }
 
     @Test fun solidStripMatchesWallpaperMaskWithoutCoveringTheRestOfTheTimeline() {
         compose.setContent {

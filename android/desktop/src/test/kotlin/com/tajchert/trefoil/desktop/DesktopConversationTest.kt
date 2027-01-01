@@ -305,6 +305,81 @@ class DesktopConversationTest {
         assertTrue(nodes().any { it.text().contains("Message t2") })
     }
 
+    @Test fun streamingUpdatesOnlyTheLiveRowAndStillAppliesHistoryCorrections() {
+        val question = ConversationMessage("q", "user", "Question", runId = "run", ordinal = 0)
+        val response = ConversationMessage("answer", "assistant", "Part", streaming = true, runId = "run", ordinal = 1)
+        state = state.copy(messages = listOf(question, response), activeRunId = "run")
+        withScene {
+            frames(20)
+            counts.clear()
+            repeat(24) { n ->
+                val current = "Part " + "fragment ".repeat(n + 1) + "end$n"
+                state = state.copy(messages = listOf(question, response.copy(text = current)))
+                frames(2)
+                assertTrue("Missing update $n", nodes().any { it.text() == current })
+            }
+            assertEquals(0, counts.getOrDefault("ConversationTimeline", 0))
+            assertEquals(24, counts["TimelineMessage"])
+            assertNull(counts["ConversationComposer"])
+
+            state = state.copy(messages = listOf(question.copy(text = "Corrected"), response.copy(text = "Replacement")))
+            frames()
+            assertTrue(nodes().any { it.text() == "Corrected" })
+            assertTrue(nodes().any { it.text() == "Replacement" })
+            state = state.copy(messages = listOf(question, response.copy(text = "Complete", streaming = false)), activeRunId = null)
+            frames()
+            assertTrue(nodes().any { it.text() == "Complete" })
+        }
+    }
+
+    @Test fun streamingTailStaysWithItsConversationWhenMessageIdsCollide() = withScene {
+        fun show(thread: String, text: String) {
+            state = state.copy(
+                selectedThreadId = thread,
+                messages = listOf(ConversationMessage("same", "assistant", text, streaming = true)),
+            )
+            frames()
+            // The unmerged tree retains parked conversations underneath a clearing node.
+            val active = nodes().filter { node ->
+                generateSequence(node.parent) { it.parent }.none { it.config.isClearingSemantics }
+            }
+            assertEquals(listOf(text), active.map { it.text() }.filter { it.startsWith("First") || it.startsWith("Second") })
+        }
+        show("t1", "First")
+        show("t2", "Second")
+        show("t2", "Second updated")
+        show("t1", "First resumed")
+        assertEquals(1, nodes().count { it.text() == "Second updated" })
+    }
+
+    @Test fun aTallReplyArrivingDuringComposerResizeKeepsFollowingAndRendering() {
+        val history = List(24) { index ->
+            ConversationMessage("m$index", if (index % 2 == 0) "user" else "assistant", "History $index")
+        }
+        state = state.copy(messages = history)
+        withScene {
+            fun reply(text: String) {
+                state = state.copy(
+                    messages = history + ConversationMessage("live", "assistant", text, streaming = true, runId = "run"),
+                    activeRunId = "run",
+                )
+                frames(36)
+            }
+            val longReply = "Another paragraph in the new answer.\n\n".repeat(30)
+            reply(longReply)
+            reply(longReply + "Still rendering")
+            assertTrue(nodes().any { it.text() == "Still rendering" && !it.boundsInRoot.isEmpty })
+            val list = nodes().single { it.config.getOrNull(SemanticsProperties.TestTag) == "conversation-timeline" }
+            assertTrue(list.config[SemanticsActions.ScrollBy].action!!.invoke(0f, -650f))
+            frames(36)
+            val axis = list.config[SemanticsProperties.VerticalScrollAxisRange]
+            val reading = axis.value()
+            assertTrue(reading < axis.maxValue())
+            reply(longReply + "More text while reading")
+            assertEquals(reading, axis.value(), 0f)
+        }
+    }
+
     @Test fun anUpdateCheckDoesNotRecomposeTheChatAndAllVisibleSidebarRows() = withScene {
         counts.clear()
         update = update.copy(state = update.state.copy(checking = true))
