@@ -6,14 +6,18 @@ import com.tajchert.trefoil.core.model.InboxMachineSnapshot
 import com.tajchert.trefoil.core.model.InboxMachineSyncState
 import com.tajchert.trefoil.core.model.Project
 import com.tajchert.trefoil.core.model.SavedEnvironment
+import com.tajchert.trefoil.core.model.SshProfile
 import com.tajchert.trefoil.core.model.ThreadSummary
 import java.time.Instant
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -24,7 +28,7 @@ import org.junit.Test
 
 class MultiMachineLivePoolTest {
 
-    private class InMemoryShellCacheStore : ShellCacheStore {
+    internal class InMemoryShellCacheStore : ShellCacheStore {
         private val map = LinkedHashMap<String, CachedShell>()
         private var nextTicket = 0L
 
@@ -210,6 +214,71 @@ class MultiMachineLivePoolTest {
             controller.close()
         } finally {
             rootScope.cancel()
+        }
+    }
+
+    private val sshMachine = SavedEnvironment(
+        "ssh-fixture", "Fixture", "", "fixture",
+        ssh = SshProfile("fixture.invalid", username = "fixture", fingerprint = "fixture", keyType = "fixture"),
+    )
+
+    @Test fun aTimedOutBackgroundHandshakeRetriesUntilTheMachineIsRemoved() = runBlocking {
+        val root = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val attempts = java.util.concurrent.atomic.AtomicInteger()
+        val retry = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val controller = MultiMachineInboxController(
+            scope = root, shellCache = InMemoryShellCacheStore(), createShortClient = { T3Client(it) },
+            resolveRoutes = { emptyList() }, canAutoConnectSsh = { _, _ -> true },
+            openSshTunnel = { _, _ ->
+                if (attempts.incrementAndGet() == 1) withTimeout(10) { awaitCancellation() }
+                retry.complete(Unit)
+                try { awaitCancellation() } finally { cancelled.complete(Unit) }
+            },
+        )
+        try {
+            controller.onEnvironmentsChanged(listOf(sshMachine))
+            controller.setScopedMachineIds(setOf(sshMachine.id))
+            withTimeout(6_000) { retry.await() }
+            controller.setScopedMachineIds(emptySet())
+            withTimeout(2_000) { cancelled.await() }
+            assertNull(controller.pooledClientState(sshMachine.id))
+            assertEquals(2, attempts.get())
+        } finally {
+            controller.close()
+            root.cancel()
+        }
+    }
+
+    @Test fun offlineResumeAndBriefBackgroundLossBothRecoverThePool() {
+        val root = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val online = java.util.concurrent.atomic.AtomicBoolean(false)
+        val controller = MultiMachineInboxController(
+            scope = root, shellCache = InMemoryShellCacheStore(), createShortClient = { T3Client(it) },
+            resolveRoutes = { emptyList() }, isNetworkAvailable = online::get,
+        )
+        try {
+            controller.onEnvironmentsChanged(listOf(sshMachine))
+            controller.onNetworkLost()
+            controller.setScopedMachineIds(setOf(sshMachine.id))
+            controller.setForegroundActive(false)
+            controller.setForegroundActive(true)
+            assertNull(controller.pooledClientState(sshMachine.id))
+            online.set(true)
+            controller.wakeLiveSessions()
+            assertNotNull(controller.pooledClientState(sshMachine.id))
+
+            controller.setScopedMachineIds(emptySet())
+            online.set(false)
+            controller.onNetworkLost()
+            controller.setScopedMachineIds(setOf(sshMachine.id))
+            online.set(true)
+            // Network came back within the grace period, before the app disabled the live pool.
+            controller.setForegroundActive(true)
+            assertNotNull(controller.pooledClientState(sshMachine.id))
+        } finally {
+            controller.close()
+            root.cancel()
         }
     }
 

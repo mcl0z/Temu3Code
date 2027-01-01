@@ -9,8 +9,11 @@ import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
 import com.tajchert.trefoil.core.model.*
+import com.tajchert.trefoil.core.session.aggregateInbox
 import com.tajchert.trefoil.ui.*
 import com.tajchert.trefoil.ui.diff.ChangesUi
+import com.tajchert.trefoil.ui.inbox.InboxUi
+import com.tajchert.trefoil.ui.inbox.LocalInboxUi
 import com.tajchert.trefoil.ui.platform.DesktopWindowMetrics
 import com.tajchert.trefoil.ui.platform.LocalDesktopWindowMetrics
 import com.tajchert.trefoil.ui.settings.SettingsActions
@@ -51,8 +54,10 @@ class DesktopConversationTest {
 
     private var windowFocused = true
 
+    private var inbox by mutableStateOf(InboxUi())
+
     private fun withScene(test: ImageComposeScene.() -> Unit) {
-        val saved = listOf(environment)
+        val saved = inbox.savedEnvironments.ifEmpty { listOf(environment) }
         val probe: (String) -> Unit = { counts[it] = (counts[it] ?: 0) + 1 }
         val settings = SettingsActions(isDesktop = true)
         val drafts = ComposerDraftUi()
@@ -66,6 +71,7 @@ class DesktopConversationTest {
             CompositionLocalProvider(
                 LocalWindowInfo provides window,
                 LocalAppUpdateUi provides update,
+                LocalInboxUi provides inbox,
                 LocalDesktopWindowChrome provides DesktopWindowChrome(isWindows = true),
                 LocalDesktopWindowMetrics provides DesktopWindowMetrics(widthDp = 1280, heightDp = 820),
                 LocalRecompositionProbe provides probe,
@@ -111,6 +117,120 @@ class DesktopConversationTest {
         assertFalse(button.boundsInRoot.isEmpty)
         assertFalse(button.config.contains(SemanticsProperties.Disabled))
         click(tag)
+    }
+
+    private val other = environment.copy(id = "other", name = "Other", baseUrl = "https://other.invalid")
+
+    private fun withMergedSidebar(test: ImageComposeScene.() -> Unit) {
+        val machines = listOf(environment, other)
+        val connected = state
+        // Both machines use the same local thread IDs, project IDs and timestamps.
+        val rows = machines.associate { machine ->
+            machine.id to List(50) { index ->
+                val time = "2026-12-20T12:${index.toString().padStart(2, '0')}:00Z"
+                ThreadSummary("t$index", "p", "Row ${machine.id} $index", status = "idle", createdAt = time, updatedAt = time)
+            }
+        }
+        fun switch(machine: SavedEnvironment, id: String) {
+            state = connected.copy(environment = machine, threads = rows.getValue(machine.id), selectedThreadId = id)
+            inbox = inbox.copy(aggregation = aggregateInbox(machines.map {
+                InboxMachineSnapshot(
+                    it.id, it.name, it == machine, false, state.projects, rows.getValue(it.id),
+                    syncedAtMillis = 1000L, isLive = true,
+                )
+            }, nowMillis = 1000L))
+        }
+        inbox = InboxUi(
+            savedEnvironments = machines,
+            scopedMachineIds = machines.map { it.id }.toSet(),
+            onOpenEntry = { machineId, id -> switch(machines.single { it.id == machineId }, id) },
+        )
+        switch(environment, "t0")
+        withScene(test)
+    }
+
+    private fun ImageComposeScene.sidebar() = nodes().first { node ->
+        node.config.contains(SemanticsActions.ScrollToIndex) && node.boundsInRoot.left == 0f
+    }
+
+    private fun ImageComposeScene.visibleLabels(): List<SemanticsNode> {
+        val listId = sidebar().id
+        return nodes().filter {
+            it.text().startsWith("Row ") && !it.boundsInRoot.isEmpty &&
+                generateSequence(it.parent) { parent -> parent.parent }.any { ancestor -> ancestor.id == listId }
+        }
+    }
+
+    private fun ImageComposeScene.visibleRows() = visibleLabels().associate { it.text() to it.boundsInRoot.top }
+
+    private fun ImageComposeScene.scrollSidebar() {
+        assertTrue(sidebar().config[SemanticsActions.ScrollBy].action!!.invoke(0f, 1427f))
+        frames(48)
+        assertTrue(visibleRows().size >= 4)
+        assertFalse("Row fixture 49" in visibleRows())
+    }
+
+    @Test fun switchingMachinesKeepsTheMergedSidebarAndItsScrollOffset() = withMergedSidebar {
+        scrollSidebar()
+        val listId = sidebar().id
+        val before = visibleRows()
+        for (machine in listOf(other, environment)) {
+            val title = before.keys.first { it.startsWith("Row ${machine.id} ") && before.getValue(it) > 250f }
+            counts.clear()
+            click(title)
+            assertEquals(machine.id, state.environment?.id)
+            assertEquals("t" + title.substringAfterLast(' '), state.selectedThreadId)
+            assertEquals(listId, sidebar().id)
+            assertEquals(before, visibleRows())
+            assertTrue("Recompositions: $counts", counts.getOrDefault("ThreadRow", 0) <= 2)
+            for (label in visibleLabels()) {
+                val row = label.text()
+                val target = generateSequence(label) { it.parent }.first { it.config.contains(SemanticsProperties.Selected) }
+                assertEquals(row == title, target.config[SemanticsProperties.Selected])
+                assertEquals(row.startsWith("Row ${machine.id} "), target.config.contains(SemanticsActions.CustomActions))
+            }
+        }
+    }
+
+    @Test fun aColdOpenKeepsTheSidebarUntilTheNewShellArrives() = withMergedSidebar {
+        scrollSidebar()
+        val listId = sidebar().id
+        val before = visibleRows()
+        // A cold connection can publish an empty primary slot before the new shell is ready.
+        val targetId = "t39"
+        inbox = inbox.copy(openingEnvironmentId = other.id, openingThreadId = targetId)
+        state = ClientState()
+        frames(24)
+        assertEquals(listId, sidebar().id)
+        assertEquals(before, visibleRows())
+        state = ClientState(environment = other, connection = ConnectionStatus.Connecting)
+        frames(24)
+        assertEquals(listId, sidebar().id)
+        assertEquals(before, visibleRows())
+        inbox.onOpenEntry(other.id, targetId)
+        inbox = inbox.copy(openingEnvironmentId = null, openingThreadId = null)
+        frames(32)
+        assertEquals(listId, sidebar().id)
+        assertEquals(before, visibleRows())
+
+        state = ClientState()
+        frames(36)
+        assertFalse(nodes().any { it.text().startsWith("Row ") })
+    }
+
+    @Test fun crossMachineSearchSurvivesSelectionAndStillShowsLiveUpdates() = withMergedSidebar {
+        fun search() = nodes().first { it.config.contains(SemanticsActions.SetText) && it.boundsInRoot.left < 340f }
+        val query = "Row other"
+        assertTrue(search().config[SemanticsActions.SetText].action!!.invoke(AnnotatedString(query)))
+        frames(24)
+        val match = visibleRows().keys.first { it.startsWith(query) }
+        click(match)
+        assertEquals(other.id, state.environment?.id)
+        assertEquals(query, search().config[SemanticsProperties.EditableText].text)
+        val updatedTitle = "$match edited"
+        state = state.copy(threads = state.threads.map { if (it.title == match) it.copy(title = updatedTitle) else it })
+        frames()
+        assertTrue(updatedTitle in visibleRows())
     }
 
     @Test fun switchingPeersDetachesTheOldInputSessionAndKeepsDraftsSeparate() = withScene {

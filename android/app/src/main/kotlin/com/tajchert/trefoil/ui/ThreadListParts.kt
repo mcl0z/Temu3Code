@@ -1987,7 +1987,8 @@ internal fun ThreadRow(
     machineBadgeName: String? = null,
     machineBadgeIsSsh: Boolean = false,
     machineSwitching: Boolean = false,
-    actionsMenuEnabled: Boolean = true,
+    actionsMenuEnabled: State<Boolean>? = null,
+    desktopRow: Boolean = tabletChrome && LocalDesktopWindowChrome.current != null,
     swipes: SwipeActions = SwipeActions(),
     groupMenu: (@Composable () -> Unit)? = null,
     onLongPressSelect: (() -> Unit)? = null,
@@ -1999,7 +2000,6 @@ internal fun ThreadRow(
     LocalRecompositionProbe.current?.invoke("ThreadRow")
     val c = Tf.colors
     val animationsOff = rememberAnimationsOff()
-    val desktopChrome = LocalDesktopWindowChrome.current
     val indicator = remember(thread, env.connection) { threadIndicator(thread, env.connection) }
     val mark = remember(thread, indicator) { threadRowMarkFor(thread, indicator) }
     val serverAnchorMillis = remember(thread, indicator.kind) {
@@ -2023,8 +2023,7 @@ internal fun ThreadRow(
     var menu by remember { mutableStateOf(false) }
     var menuMounted by remember(env.environmentId, thread.id) { mutableStateOf(false) }
     var menuOffset by remember { mutableStateOf(RowMenuOffset) }
-    val hasMenu = actionsMenuEnabled && env.environmentId != null && !selectionMode
-    val desktopRow = tabletChrome && desktopChrome != null
+    fun menuAvailable() = env.environmentId != null && !selectionMode && actionsMenuEnabled?.value != false
     val hover = if (tabletChrome && !desktopRow) remember { MutableInteractionSource() } else null
     val hoverState = hover?.collectIsHoveredAsState()
     val desktopPointer = if (desktopRow) remember(thread.id) { DesktopRowPointerState() } else null
@@ -2034,6 +2033,7 @@ internal fun ThreadRow(
     val listScrolling = if (desktopRow) LocalThreadListScrolling.current else null
     val density = LocalDensity.current
     fun openMenu(offset: DpOffset = RowMenuOffset) {
+        if (!menuAvailable()) return
         menuOffset = offset
         menuMounted = true
         menu = true
@@ -2229,45 +2229,9 @@ internal fun ThreadRow(
                 glowAnim
             } else null
 
-            // In a touch pane the header owns bulk selection. Match the secondary-click menu on long press.
-            val longPressSelects = !selectionMode && onLongPressSelect != null && !(tabletRow && hasMenu)
-            val longPressAction: (() -> Unit)? = when {
-                longPressSelects -> onLongPressSelect
-                hasMenu -> ({ openMenu() })
-                else -> null
-            }
-            val selectActionLabel = remember(thread.title, isChineseRow) {
-                if (isChineseRow) "选择 ${thread.title}" else "Select ${thread.title}"
-            }
-            val rowContent: @Composable () -> Unit = {
-            Box(Modifier.fillMaxWidth()
-                .semantics {
-                    this.selected = if (selectionMode) checked else selected
-                    if (hasMenu) customActions = listOfNotNull(
-                        CustomAccessibilityAction(actionLabel) { openMenu(); true },
-                        onLongPressSelect?.let { selectFn -> CustomAccessibilityAction(selectActionLabel) { selectFn(); true } },
-                    )
-                }
-                .then(if (desktopPointer != null) Modifier.trackDesktopRowPointer(desktopPointer) else Modifier)
-                .then(if (tabletRow && hover != null) Modifier.hoverable(hover) else Modifier)
-                .then(if (tabletChrome && hasMenu) Modifier.pointerInput(density) { openMenuOnSecondaryPress(density) { offset -> openMenu(offset) } } else Modifier)
-                .focusRing().handPointer(rowEnabled).combinedClickable(
-                    enabled = rowEnabled,
-                    interactionSource = hover,
-                    indication = if (desktopRow) null else LocalIndication.current,
-                    onClickLabel = openLabel,
-                    onLongClickLabel = when {
-                        longPressAction == null -> null
-                        longPressSelects -> tr("Select thread", "选择对话")
-                        else -> actionsLabel
-                    },
-                    onLongClick = longPressAction,
-                    onClick = {
-                        dismissHoverCard?.value = true
-                        if (onSelectInEnv != null) onSelectInEnv(env.environmentId, thread)
-                        else onSelect(thread)
-                    },
-                )) {
+            // Changing the primary machine changes secondary-click and accessibility actions.
+            // Read that state in the input wrapper so unchanged row visuals can be skipped.
+            val rowBody: @Composable BoxScope.() -> Unit = {
                 val rowInsets = Modifier.padding(
                     start = (startInset - tintOuterPad).coerceAtLeast(0.dp),
                     end = (edgeInset - tintOuterPad).coerceAtLeast(0.dp),
@@ -2367,20 +2331,17 @@ internal fun ThreadRow(
                                 }
                                 RowSnoozeBadge(thread.snoozedUntil, minuteClock)
                                 resolvedPressureNote?.let { HostPressureRowIcon(it) }
-                                if (machineSwitching) {
-                                    Md3MorphingLoadingIndicator(size = 12.dp, color = c.accent)
-                                } else {
-                                    RowTime(
-                                        indicator = indicator,
-                                        mark = mark,
-                                        statusAnchorMillis = statusAnchorMillis,
-                                        rowTimeAnchorMillis = rowTimeAnchorMillis,
-                                        minuteClock = minuteClock,
-                                        unread = unread,
-                                        hideDoneDot = inRecentShelf && !unread,
-                                        unseenCompletion = thread.hasUnseenCompletion(),
-                                    )
-                                }
+                                RowTime(
+                                    indicator = indicator,
+                                    mark = mark,
+                                    statusAnchorMillis = statusAnchorMillis,
+                                    rowTimeAnchorMillis = rowTimeAnchorMillis,
+                                    minuteClock = minuteClock,
+                                    unread = unread,
+                                    hideDoneDot = inRecentShelf && !unread,
+                                    unseenCompletion = thread.hasUnseenCompletion(),
+                                    switching = machineSwitching,
+                                )
                             }
                             Text(
                                 title,
@@ -2659,6 +2620,46 @@ internal fun ThreadRow(
                     }
                 }
             }
+            val rowContent: @Composable () -> Unit = {
+                val hasMenu = menuAvailable()
+                // In a touch pane the header owns bulk selection. Match the secondary-click menu on long press.
+                val longPressSelects = !selectionMode && onLongPressSelect != null && !(tabletRow && hasMenu)
+                val longPressAction: (() -> Unit)? = when {
+                    longPressSelects -> onLongPressSelect
+                    hasMenu -> ({ openMenu() })
+                    else -> null
+                }
+                val selectActionLabel = remember(thread.title, isChineseRow) {
+                    if (isChineseRow) "选择 ${thread.title}" else "Select ${thread.title}"
+                }
+                Box(Modifier.fillMaxWidth()
+                    .semantics {
+                        this.selected = if (selectionMode) checked else selected
+                        if (hasMenu) customActions = listOfNotNull(
+                            CustomAccessibilityAction(actionLabel) { openMenu(); true },
+                            onLongPressSelect?.let { selectFn -> CustomAccessibilityAction(selectActionLabel) { selectFn(); true } },
+                        )
+                    }
+                    .then(if (desktopPointer != null) Modifier.trackDesktopRowPointer(desktopPointer) else Modifier)
+                    .then(if (tabletRow && hover != null) Modifier.hoverable(hover) else Modifier)
+                    .then(if (tabletChrome && hasMenu) Modifier.pointerInput(density) { openMenuOnSecondaryPress(density) { offset -> openMenu(offset) } } else Modifier)
+                    .focusRing().handPointer(rowEnabled).combinedClickable(
+                        enabled = rowEnabled,
+                        interactionSource = hover,
+                        indication = if (desktopRow) null else LocalIndication.current,
+                        onClickLabel = openLabel,
+                        onLongClickLabel = when {
+                            longPressAction == null -> null
+                            longPressSelects -> tr("Select thread", "选择对话")
+                            else -> actionsLabel
+                        },
+                        onLongClick = longPressAction,
+                        onClick = {
+                            dismissHoverCard?.value = true
+                            if (onSelectInEnv != null) onSelectInEnv(env.environmentId, thread)
+                            else onSelect(thread)
+                        },
+                    ), content = rowBody)
             }
             if (!selectionMode && env.environmentId != null && swipes != SwipeActions()) {
                 ThreadSwipeRow(env, thread, swipes, onAction, rowContent)
@@ -2685,7 +2686,12 @@ internal fun ThreadRow(
                     )
                 }
             }
-            if (hasMenu && menuMounted) {
+            if (menuMounted && !menuAvailable()) {
+                SideEffect {
+                    menu = false
+                    menuMounted = false
+                }
+            } else if (menuMounted) {
                 ThreadRowActionsMenuHost(
                     readState = readMenuState,
                     environmentId = env.environmentId,
@@ -3221,6 +3227,7 @@ private fun RowTime(
     unread: Boolean = false,
     hideDoneDot: Boolean = false,
     unseenCompletion: Boolean = false,
+    switching: Boolean = false,
 ) {
     val c = Tf.colors
     val fixedClock = LocalFixedClock.current
@@ -3263,7 +3270,11 @@ private fun RowTime(
     val description = unreadPrefix + when { status.isBlank() -> time; time.isBlank() || status.endsWith(time) -> status; else -> tr("$status, $time", "$status，$time") }
     Row(Modifier.semantics(mergeDescendants = true) { contentDescription = description },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (unread) {
+        // Keep the timestamp measured while switching. Replacing it with a smaller spinner
+        // changes the height of the entire row and nudges every conversation below it.
+        if (switching) {
+            Md3MorphingLoadingIndicator(size = 12.dp, color = c.accent)
+        } else if (unread) {
             ThreadUnreadBadge()
         } else {
             when (mark) {

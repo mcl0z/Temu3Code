@@ -757,7 +757,11 @@ class T3Client(
         watchCompactMode = enabled
     }
     /** Enables background pool mode to skip optional discovery, screen streams, and thread prefetch. */
-    fun setBackgroundPoolMode(enabled: Boolean) {
+    fun setBackgroundPoolMode(enabled: Boolean) = synchronized(lifecycleLock) {
+        if (enabled && !backgroundPoolMode) {
+            // Keep the shell subscription, but never carry local listeners into another machine.
+            stopPortForwards()
+        }
         backgroundPoolMode = enabled
     }
     private fun effectiveHeartbeatIntervalMillis(): Long =
@@ -1707,7 +1711,7 @@ class T3Client(
                 generationFlow.filter { it != probe.epoch }.map { false },
                 state.filter { it.connection != ConnectionStatus.Connected }.map { false },
                 flow {
-                    if (persistentDesktopSocket) {
+                    if (persistentDesktopSocket || backgroundPoolMode) {
                         // Don't evict shared HTTP connections or infer socket loss from
                         // a quicker HTTP response. Retry once within the same deadline.
                         delay(timeoutMillis / 2)
@@ -1823,9 +1827,9 @@ class T3Client(
                 inboundFrames.filter { it != probe.frames }.map { epoch == generation },
                 generationFlow.filter { it != epoch }.map { false },
                 flow {
-                    // HTTP can bypass the chat queue. On desktop wait for socket
-                    // traffic or the full probe timeout instead of racing the two.
-                    if (persistentDesktopSocket || probe.base == null || probe.environmentId == null) return@flow
+                    // HTTP can bypass the chat queue. Desktop and pooled sockets
+                    // use inbound traffic or the full probe deadline.
+                    if (persistentDesktopSocket || backgroundPoolMode || probe.base == null || probe.environmentId == null) return@flow
                     delay(SILENT_SOCKET_CHECK_AFTER_MS)
                     // Only the check that got an answer times the link, not the ones that failed before it.
                     var checkedAt = System.nanoTime()

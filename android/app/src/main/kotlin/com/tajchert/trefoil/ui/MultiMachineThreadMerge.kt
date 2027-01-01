@@ -226,6 +226,8 @@ internal fun mergeMultiMachineThreads(
     nowMillis: Long,
     currentRefreshing: Boolean = false,
     currentSyncing: Boolean = false,
+    preferCurrentMachine: Boolean = true,
+    resolveShelves: ((List<ThreadSummary>) -> List<ThreadShelf>)? = null,
     parseEpoch: (String?) -> Long? = ::parsedTimestamp,
 ): MultiMachineMergedList {
     val currentEnvId = currentEnvironment?.id
@@ -233,14 +235,10 @@ internal fun mergeMultiMachineThreads(
     val statusById = aggregation.machines.associateBy { it.environmentId }
     val savedById = savedEnvironments.associateBy { it.id }
 
-    val orderedIds = buildList {
-        if (currentEnvId != null && currentEnvId in effectiveScopeIds) add(currentEnvId)
-        for (env in savedEnvironments) {
-            if (env.id in effectiveScopeIds && env.id != currentEnvId) add(env.id)
-        }
-        for (id in effectiveScopeIds) {
-            if (id !in this) add(id)
-        }
+    val orderedIds = buildSet {
+        if (preferCurrentMachine && currentEnvId != null && currentEnvId in effectiveScopeIds) add(currentEnvId)
+        for (env in savedEnvironments) if (env.id in effectiveScopeIds) add(env.id)
+        addAll(effectiveScopeIds)
     }
 
     val allEntries = ArrayList<ScopedThreadEntry>()
@@ -372,7 +370,10 @@ internal fun mergeMultiMachineThreads(
         proxyThreads += proxy
     }
 
-    val shelves = threadShelves(proxyThreads, nowMillis, alreadyNormalized = true, parseEpoch = parseEpoch)
+    // Reuse the sort for unchanged scoped threads, but always bind them to the latest
+    // per-machine status, permissions and selection through entryByProxyId below.
+    val shelves = resolveShelves?.invoke(proxyThreads)
+        ?: threadShelves(proxyThreads, nowMillis, alreadyNormalized = true, parseEpoch = parseEpoch)
     val rawSections = threadSections(shelves, filter)
     val counts = threadFilterCounts(shelves)
     val scopedSections = rawSections.mapNotNull { section ->

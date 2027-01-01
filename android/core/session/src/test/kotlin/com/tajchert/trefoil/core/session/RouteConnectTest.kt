@@ -42,6 +42,7 @@ class RouteConnectTest {
         val requests = CopyOnWriteArrayList<RecordedRequest>()
         val socket = CompletableDeferred<WebSocket>()
         val configStream = CompletableDeferred<String>()
+        val shellStream = CompletableDeferred<String>()
         val dispatched = Channel<String>(Channel.UNLIMITED)
         @Volatile var answerDispatch = true
         /** A stalled socket: still open, but this host sends nothing on it (no pong, reply or chunk). */
@@ -88,6 +89,7 @@ class RouteConnectTest {
                 if (stalled) { if (frame.string("tag") == "orchestration.dispatchCommand") dispatched.trySend(frame.string("id")); return }
                 if (frame.string("_tag") != "Request") return
                 val id = frame.string("id")
+                if (frame.string("tag") == "orchestration.subscribeShell") shellStream.complete(id)
                 when (frame.string("tag")) {
                     "server.getConfig" -> webSocket.send("""{"_tag":"Exit","requestId":"$id","exit":{"_tag":"Success","value":$config}}""")
                     // Thread "t" is listed: the client drops a selection that a synchronized shell does not list, so a
@@ -528,6 +530,58 @@ class RouteConnectTest {
         return client
     }
 
+    @Test fun twoHostsKeepIndependentLiveShellsAcrossASlotSwitch() = runBlocking {
+        val first = Host("first")
+        val second = Host("second")
+        val a = environment(first.url).copy(id = first.environmentId)
+        val b = environment(second.url).copy(id = second.environmentId)
+        val slot = ActiveClientSlot(scope) { T3Client(it) }
+        val pool = MultiMachineInboxController(
+            scope, MultiMachineLivePoolTest.InMemoryShellCacheStore(),
+            createShortClient = { error("A slot switch must reuse the existing transport") },
+        )
+        try {
+            pool.onEnvironmentsChanged(listOf(a, b))
+            slot.client.connect(a, listOf(first.route(RouteKind.Lan)))
+            pool.onClientState(withTimeout(5_000) { slot.state.first { it.shellLive } })
+            pool.setPrimaryConnecting(true)
+            pool.setPrimaryTargetEnvironment(b.id)
+            pool.setScopedMachineIds(setOf(a.id, b.id))
+            val previous = slot.swap(slot.newFreshHandle())
+            pool.onClientState(slot.state.value)
+            pool.parkLiveSession(a, previous)
+            pool.setPrimaryConnecting(false)
+            slot.client.connect(b, listOf(second.route(RouteKind.Lan)))
+            pool.onClientState(withTimeout(5_000) { slot.state.first { it.shellLive } })
+
+            val fallback = EnvironmentRoute(RouteKind.Public, "https://fallback.invalid/", RouteSource.Learned)
+            pool.onEnvironmentsChanged(listOf(a.copy(routes = listOf(fallback)), b))
+            // Both hosts publish the same thread ID. Only its own machine should change.
+            suspend fun Host.sendUpdate(title: String) {
+                val stream = shellStream.await()
+                assertTrue(socket.await().send("""{"_tag":"Chunk","requestId":"$stream","values":[{"kind":"thread.updated","sequence":1,"location":"active","thread":{"id":"t","projectId":"p","title":"$title"}}]}"""))
+            }
+            first.sendUpdate("First updated")
+            second.sendUpdate("Second updated")
+            withTimeout(5_000) {
+                val foreground = slot.state.first { it.threads.singleOrNull()?.title == "Second updated" }
+                pool.onClientState(foreground)
+                pool.result.first { result ->
+                    val live = result.snapshots.filter { it.isLive }.associate { it.environmentId to it.threads.singleOrNull()?.title }
+                    live[a.id] == "First updated" && live[b.id] == "Second updated"
+                }
+            }
+            assertTrue(previous.client.verifyLink(3_000))
+            assertTrue(slot.client.verifyLink(3_000))
+            for (host in listOf(first, second)) {
+                assertEquals(1, host.requests.count { it.path.orEmpty().startsWith("/ws?") })
+            }
+        } finally {
+            pool.close()
+            slot.close()
+        }
+    }
+
     @Test fun aStalledSocketIsReplacedWithinSecondsAndItsMutationIsUncertainNotReplayed() = runBlocking {
         for ((kind, atLeast) in listOf(RouteKind.Lan to SILENT_SOCKET_CHECK_AFTER_MS, RouteKind.Tunnel to REMOTE_SILENT_SOCKET_BASE_MS)) {
             val host = Host()
@@ -718,14 +772,14 @@ class RouteConnectTest {
         connected(host, RouteKind.Lan, client)
         val socket = host.socket.await()
         val stream = host.configStream.await()
-        val checksBefore = events.size
+        val checksBefore = events.keys.toSet()
         host.stalled = true; slowBody.set(true)
         val send = scope.async { runCatching { client.sendMessage("fixture") } }
         val id = withTimeout(30_000) { host.dispatched.receive() }
         // The probe's host check got its headers and now waits on a body that trickles a byte every 5 s.
         val probe = withTimeout(30_000) {
             var found: Call? = null
-            while (found == null) { found = events.entries.drop(checksBefore).firstOrNull { "headers" in it.value }?.key; if (found == null) delay(20) }
+            while (found == null) { found = events.entries.firstOrNull { it.key !in checksBefore && "headers" in it.value }?.key; if (found == null) delay(20) }
             found
         }
         host.stalled = false

@@ -1402,6 +1402,8 @@ internal fun ThreadList(
     recentSearches: RecentSearchesUi? = null,
     initialSelection: List<String> = emptyList(),
     exitsOnSelect: Boolean = false,
+    listStateKey: String? = slice.environment?.id,
+    scopePickerState: MutableState<Boolean> = remember { mutableStateOf(false) },
 ) {
     LocalRecompositionProbe.current?.invoke("ThreadList")
     val envId = slice.environment?.id
@@ -1412,10 +1414,10 @@ internal fun ThreadList(
         resolveEffectiveScopedMachineIds(inboxUi.savedEnvironments, envId, inboxUi.scopedMachineIds)
     }
     val multiMachineMode = isMultiMachineScopeActive(effectiveScopeIds, envId)
-    var scopePickerOpen by remember { mutableStateOf(false) }
+    var scopePickerOpen by scopePickerState
     var scopedProjectKey by rememberSaveable { mutableStateOf<String?>(null) }
-    var query by rememberSaveable(envId) { mutableStateOf("") }
-    var searching by rememberSaveable(envId) { mutableStateOf(false) }
+    var query by rememberSaveable(listStateKey) { mutableStateOf("") }
+    var searching by rememberSaveable(listStateKey) { mutableStateOf(false) }
     val fallbackRecents = rememberRecentSearches(envId)
     LaunchedEffect(searching, fallbackRecents, recentSearches == null) {
         if (searching && recentSearches == null) fallbackRecents.load()
@@ -1438,9 +1440,9 @@ internal fun ThreadList(
         if (searching || query.isNotEmpty() || desktopSidebar) runCatching { searchFocus.requestFocus() } else searching = true
     }
     var projectId by rememberSaveable(envId) { mutableStateOf<String?>(null) }
-    var filter by rememberSaveable(envId) { mutableStateOf(ThreadFilter.All) }
-    var groupByProjectFolder by rememberSaveable(envId) { mutableStateOf(false) }
-    var collapsedProjectKeys by rememberSaveable(envId) { mutableStateOf(emptyList<String>()) }
+    var filter by rememberSaveable(listStateKey) { mutableStateOf(ThreadFilter.All) }
+    var groupByProjectFolder by rememberSaveable(listStateKey) { mutableStateOf(false) }
+    var collapsedProjectKeys by rememberSaveable(listStateKey) { mutableStateOf(emptyList<String>()) }
     val projects = remember(slice.projects, derivedCache) { derivedCache.projectsById(slice.projects) }
     LaunchedEffect(projects, projectId) { if (projectId != null && projectId !in projects) projectId = null }
     val listed = if (multiMachineMode) {
@@ -1457,7 +1459,7 @@ internal fun ThreadList(
             if (projectId == null) listed else listed.filter { it.projectId == projectId }
         }
     }
-    var effectiveQuery by remember(envId) { mutableStateOf(query.trim()) }
+    var effectiveQuery by remember(listStateKey) { mutableStateOf(query.trim()) }
     LaunchedEffect(query) {
         val next = query.trim()
         if (next.isEmpty()) {
@@ -1481,7 +1483,7 @@ internal fun ThreadList(
             }
         }
     }
-    var expanded by rememberSaveable(envId) { mutableStateOf(defaultExpanded) }
+    var expanded by rememberSaveable(listStateKey) { mutableStateOf(defaultExpanded) }
     val fixedClock = LocalFixedClock.current
     val sharedMinuteClock = remember(fixedClock) { mutableLongStateOf(fixedClock ?: System.currentTimeMillis()) }
     PlatformForegroundEffect(fixedClock) {
@@ -1658,7 +1660,12 @@ internal fun ThreadList(
                     nowMillis = now,
                     currentRefreshing = isRefreshing,
                     currentSyncing = currentSyncing,
-                    parseEpoch = derivedCache::parseEpoch,
+                    preferCurrentMachine = !desktopSidebar,
+                    resolveShelves = { rows ->
+                        derivedCache.shelves(rows, fixedClock, snoozeTick, isChinese, now) {
+                            threadShelves(rows, now, alreadyNormalized = true, parseEpoch = derivedCache::parseEpoch)
+                        }
+                    },
                 )
             }
         }
@@ -2142,7 +2149,14 @@ internal fun ThreadList(
             }
         }
     }
-    val multiRowEnvs = remember(multiDisplaySections, rowEnv, slice.sidebarThreadGroupTint) {
+    // A merged row has no swipe actions. Its menu reads the current permissions when opened
+    // and only a group heading needs write access in its visible content.
+    val scopedRowEnv = remember(rowEnv, desktopSidebar, multiMachineMode) {
+        if (desktopSidebar && multiMachineMode) {
+            rowEnv.copy(canWriteThreads = false, busy = false, threadActionsConfigured = false, hostPressure = null)
+        } else rowEnv
+    }
+    val multiRowEnvs = remember(multiDisplaySections, scopedRowEnv, slice.sidebarThreadGroupTint) {
         if (multiDisplaySections.isEmpty()) emptyMap()
         else {
             val map = HashMap<String, ThreadRowEnv>()
@@ -2150,7 +2164,7 @@ internal fun ThreadList(
                 for (entry in sec.entries) {
                     if (entry.environmentId in map) continue
                     map[entry.environmentId] = if (entry.isCurrentMachine) {
-                        rowEnv
+                        scopedRowEnv
                     } else {
                         val entryConnection = when (entry.syncState) {
                             InboxMachineSyncState.Live, InboxMachineSyncState.Synced -> ConnectionStatus.Connected
@@ -2173,14 +2187,14 @@ internal fun ThreadList(
             map
         }
     }
-    val multiArchivedRowEnvs = remember(archivedShelfOpen, multiArchivedEntries, rowEnv, slice.sidebarThreadGroupTint) {
+    val multiArchivedRowEnvs = remember(archivedShelfOpen, multiArchivedEntries, scopedRowEnv, slice.sidebarThreadGroupTint) {
         if (!archivedShelfOpen || multiArchivedEntries.isEmpty()) emptyMap()
         else {
             val map = HashMap<String, ThreadRowEnv>()
             for (entry in multiArchivedEntries) {
                 if (entry.environmentId in map) continue
                 map[entry.environmentId] = if (entry.isCurrentMachine) {
-                    rowEnv
+                    scopedRowEnv
                 } else {
                     val entryConnection = if (entry.syncState == InboxMachineSyncState.Live) ConnectionStatus.Connected else ConnectionStatus.Disconnected
                     ThreadRowEnv(
@@ -2199,7 +2213,7 @@ internal fun ThreadList(
         }
     }
     val latestForceExpanded = rememberUpdatedState(forceExpanded)
-    val onToggleSection: (String) -> Unit = remember(envId) {
+    val onToggleSection: (String) -> Unit = remember(listStateKey) {
         { title: String ->
             if (!latestForceExpanded.value) {
                 expanded = if (title in expanded) expanded - title else expanded + title
@@ -2399,7 +2413,7 @@ internal fun ThreadList(
             }
         }
     }
-    val onRowEditGroup = remember {
+    val onRowEditGroup = remember(envId) {
         { group: ThreadGroupRow ->
             if (latestOnUpdateGroup.value != null) {
                 editingGroup = group
@@ -2412,7 +2426,7 @@ internal fun ThreadList(
     val itemFadeOutSpec = remember(animationsOff) {
         if (animationsOff) null else tween<Float>(durationMillis = 110, easing = ComposerEmphasizedAccelerate)
     }
-    val filterEpochKey = remember(envId, filter, projectId, scopedProjectKey, effectiveScopeIds, groupByProjectFolder) { Any() }
+    val filterEpochKey = remember(listStateKey, filter, projectId, scopedProjectKey, effectiveScopeIds, groupByProjectFolder) { Any() }
     var settledFilterEpochKey by remember { mutableStateOf(filterEpochKey) }
     LaunchedEffect(filterEpochKey) {
         if (settledFilterEpochKey !== filterEpochKey) {
@@ -2587,8 +2601,15 @@ internal fun ThreadList(
                     currentSyncShortLabel = currentMachineShortLabel,
                 )
             } else {
+                // A pending open already has a spinner on the clicked row. Inserting a second
+                // indicator above the list would shift the whole viewport during the handshake.
+                val openingMachine = inboxUi.openingEnvironmentId.takeIf { inboxUi.openingThreadId != null }
+                val stripMachines = remember(multiModel.scopedMachines, openingMachine) {
+                    if (openingMachine == null) multiModel.scopedMachines
+                    else multiModel.scopedMachines.filterNot { it.environmentId == openingMachine }
+                }
                 DesktopSyncingMachinesStrip(
-                    machines = multiModel.scopedMachines,
+                    machines = stripMachines,
                     onRefreshMachine = inboxUi.onRefreshMachine,
                     onOpenPicker = { scopePickerOpen = true },
                     currentSyncShortLabel = currentMachineShortLabel,
@@ -2615,7 +2636,9 @@ internal fun ThreadList(
             }
         }
         // A loaded, empty snapshot is already usable while the live subscription catches up.
-        val loading = singleSyncing && slice.threads.isEmpty() && !threadListShowsEmpty(slice)
+        // During a handoff the cache can be empty before the machine sends its first live snapshot.
+        val awaitingSnapshot = slice.environment != null && !slice.shellLive && slice.connection in ActiveConnections
+        val loading = singleSyncing && slice.threads.isEmpty() && (awaitingSnapshot || !threadListShowsEmpty(slice))
         val pullState = rememberPullToRefreshState()
         PullToRefreshBox(
             isRefreshing = isRefreshing,
@@ -2733,7 +2756,7 @@ internal fun ThreadList(
                                     val entryEnv = multiRowEnvs[entry.environmentId] ?: rowEnv
                                     val rowUnread = entry.stableKey in multiRecentUnreadKeys
                                     val isJustMoved = !animationsOff && movedFromUnreadKey == entry.stableKey
-                                    val isSwitching = !isCurrent &&
+                                    val isSwitching = (desktopSidebar || !isCurrent) &&
                                         inboxUi.openingEnvironmentId == entry.environmentId &&
                                         inboxUi.openingThreadId == entry.thread.id
                                     ThreadRowItem(
@@ -2818,10 +2841,12 @@ internal fun ThreadList(
                             val outlines = multiSectionOutlines[section.title]
                             items(section.entries, key = { "scoped:${it.stableKey}" }, contentType = { "thread" }) { entry ->
                                 val isCurrent = entry.isCurrentMachine
-                                val entryEnv = multiRowEnvs[entry.environmentId] ?: rowEnv
+                                val outline = outlines?.get(entry)
+                                val currentHeading = isCurrent && outline?.heading != null
+                                val entryEnv = if (currentHeading) rowEnv else multiRowEnvs[entry.environmentId] ?: rowEnv
                                 val rowUnread = isUnreadSection || (isRecentSection && entry.stableKey in multiRecentUnreadKeys)
                                 val isJustMoved = !animationsOff && movedFromUnreadKey == entry.stableKey
-                                val isSwitching = !isCurrent &&
+                                val isSwitching = (desktopSidebar || !isCurrent) &&
                                     inboxUi.openingEnvironmentId == entry.environmentId &&
                                     inboxUi.openingThreadId == entry.thread.id
                                 ThreadRowItem(
@@ -2834,7 +2859,7 @@ internal fun ThreadList(
                                     readMenuState = readMenuState,
                                     replyDraft = if (isCurrent) replyDraftsByThreadId[entry.thread.id] else null,
                                     tabletChrome = isTabletChrome,
-                                    outline = outlines?.get(entry),
+                                    outline = outline,
                                     selectionMode = false,
                                     checked = false,
                                     selectable = false,
@@ -2844,8 +2869,8 @@ internal fun ThreadList(
                                     canMarkRead = rowUnread,
                                     onMarkRead = null,
                                     onMarkReadInEnv = onMultiRowMarkRead,
-                                    canEditGroup = isCurrent && canEditGroups,
-                                    onEditGroup = if (isCurrent) onRowEditGroup else null,
+                                    canEditGroup = currentHeading && canEditGroups,
+                                    onEditGroup = if (currentHeading) onRowEditGroup else null,
                                     machineBadgeName = entry.environmentName,
                                     machineBadgeIsSsh = entry.isSsh,
                                     machineSwitching = isSwitching,
@@ -2900,7 +2925,7 @@ internal fun ThreadList(
                                 items(multiArchivedEntries, key = { "scoped-archived:${it.stableKey}" }, contentType = { "thread" }) { entry ->
                                     val isCurrent = entry.isCurrentMachine
                                     val entryEnv = multiArchivedRowEnvs[entry.environmentId] ?: rowEnv
-                                    val isSwitching = !isCurrent &&
+                                    val isSwitching = (desktopSidebar || !isCurrent) &&
                                         inboxUi.openingEnvironmentId == entry.environmentId &&
                                         inboxUi.openingThreadId == entry.thread.id
                                     ThreadRowItem(
@@ -2927,6 +2952,7 @@ internal fun ThreadList(
                                         machineBadgeIsSsh = entry.isSsh,
                                         machineSwitching = isSwitching,
                                         actionsMenuEnabled = isCurrent,
+                                        pressureNote = if (isCurrent) pressureNoteByThreadId[entry.thread.id] else null,
                                         modifier = Modifier.animateItem(
                                             fadeInSpec = itemFadeInSpec,
                                             placementSpec = itemPlacementSpec,
@@ -3502,7 +3528,7 @@ private fun ThreadRowItem(
     machineBadgeName: String? = null,
     machineBadgeIsSsh: Boolean = false,
     machineSwitching: Boolean = false,
-    actionsMenuEnabled: Boolean = true,
+    actionsMenuEnabled: Boolean? = null,
     swipes: SwipeActions = SwipeActions(),
     groupMenu: (@Composable () -> Unit)? = null,
     onLongPressSelect: (() -> Unit)? = null,
@@ -3536,7 +3562,8 @@ private fun ThreadRowItem(
         machineBadgeName = machineBadgeName,
         machineBadgeIsSsh = machineBadgeIsSsh,
         machineSwitching = machineSwitching,
-        actionsMenuEnabled = actionsMenuEnabled,
+        desktopRow = tabletChrome && LocalDesktopWindowChrome.current != null,
+        actionsMenuEnabled = actionsMenuEnabled?.let { rememberUpdatedState(it) },
         swipes = swipes,
         groupMenu = groupMenu,
         onLongPressSelect = onLongPressSelect,

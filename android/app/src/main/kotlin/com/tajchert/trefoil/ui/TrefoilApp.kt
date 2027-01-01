@@ -1779,7 +1779,15 @@ private fun BoxScope.TrefoilWindowShell(
         rawPolicy
     }
     val twoPane = policy.twoPane
-    val hasDesktopSidebarNav = useDesktopSingleSidebar && connected && twoPane && policy.splitFold == null
+    // A cold cross-machine open briefly has no primary client. Keep the split view
+    // and cached list alive only for that pending open. A disconnect still shows Machines.
+    val desktopSplit = useDesktopSingleSidebar && twoPane && policy.splitFold == null
+    val openingScopedThread = desktopSplit && !connected && inputs.destination == ShellDestination.Threads &&
+        LocalInboxUi.current.let { inbox ->
+            val scope = resolveEffectiveScopedMachineIds(inbox.savedEnvironments, null, inbox.scopedMachineIds)
+            scope.size > 1 && inbox.openingEnvironmentId in scope && inbox.openingThreadId != null
+        }
+    val hasDesktopSidebarNav = desktopSplit && (connected || openingScopedThread)
     SideEffect { wideLayout = twoPane }
     val listState = rememberShellListState(policy, environmentId, start.listCollapsed)
     // The Issues destination's own list width, never collapsed (the thread list's collapsed flag belongs to Threads).
@@ -1832,7 +1840,7 @@ private fun BoxScope.TrefoilWindowShell(
     val browserHosted = portBrowser != null && !docked
     SideEffect { conversationCovered = destination != ShellDestination.Threads || browserHosted || presentation.changesRoute }
     val split = policy.splitFold != null
-    val machines = !connected || choosingEnvironment
+    val machines = (!connected && !openingScopedThread) || choosingEnvironment
     // Destinations that are not the thread list and conversation; the full-window screen viewer stays full-window even beside a hinge.
     val secondaryHosted = isSecondaryHosted(showInbox, showUsage, machines, browserHosted, showPorts, portsAvailable, showScreens, showIssues) || destination == ShellDestination.Settings
     // On a hinged window the collapsed flag is the conversation's full screen; other destinations keep the list's region beside them.
@@ -2343,10 +2351,28 @@ private fun BoxScope.TrefoilWindowShell(
         val listModifier = modifier.statusBarsPadding().then(if (twoPane) Modifier.paneGroup(tr("Thread list", "对话列表"), PaneOrder.List).then(trackFocus(PaneFocus.List)) else Modifier)
         val listBody: @Composable (Modifier) -> Unit = { bodyMod ->
             Box(bodyMod) {
-                conversationBundle.conversationState.SaveableStateProvider("thread-list:${frozenOrLiveThreadListSlice.environment?.id}") {
-                    CompositionLocalProvider(LocalThreadListDerivedCache provides threadListDerivedCache) {
+                // In a desktop split view the sidebar belongs to the selected machines. Opening
+                // a detail on another machine must not replace the LazyColumn or restore its old offset.
+                val ownerId = frozenOrLiveThreadListSlice.environment?.id
+                val scope = if (desktopSplit) {
+                    val inbox = LocalInboxUi.current
+                    remember(inbox.savedEnvironments, inbox.scopedMachineIds, ownerId) {
+                        resolveEffectiveScopedMachineIds(inbox.savedEnvironments, ownerId, inbox.scopedMachineIds)
+                    }
+                } else emptySet()
+                val merged = scope.size > 1
+                val listKey = if (merged) remember(scope) {
+                    scope.sorted().joinToString(prefix = "desktop-threads:", separator = "") { "${it.length}:$it" }
+                } else "thread-list:$ownerId"
+                // Keep the picker open while its checkboxes change the list scope.
+                val pickerOpen = remember(ownerId) { mutableStateOf(false) }
+                conversationBundle.conversationState.SaveableStateProvider(listKey) {
+                    val cache = if (merged) remember { ThreadListDerivedCache() } else threadListDerivedCache
+                    CompositionLocalProvider(LocalThreadListDerivedCache provides cache) {
                         ThreadList(
                             slice = frozenOrLiveThreadListSlice,
+                            listStateKey = listKey,
+                            scopePickerState = pickerOpen,
                             readMenuState = readThreadListMenuState,
                             select = stableListSelect,
                             create = onNavNewThread,
@@ -2626,7 +2652,7 @@ private fun BoxScope.TrefoilWindowShell(
             enrichedDesktopChrome.isWindows ||
                 listHidden ||
                 secondaryHosted ||
-                !connected ||
+                (!connected && !openingScopedThread) ||
                 !twoPane
             )
         if (showDesktopTopStrip && enrichedDesktopChrome != null) {

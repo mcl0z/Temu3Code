@@ -84,7 +84,7 @@ class ShellReviewFixesTest {
 
     @Test fun screensSitsInTheEndRegionBesideTheThreadList() {
         setApp(start = ShellStart(showScreens = true), fold = bookFold)
-        assertSides(compose.onNodeWithText("Fixture thread"), compose.onNode(hasText("Choose a conversation first", substring = true)))
+        assertSides(compose.onNodeWithText("Fixture thread"), compose.onNode(hasText("Choose a conversation or open a browser", substring = true)))
         assertNothingUnderTheHinge(bookFold, 673f)
     }
 

@@ -161,6 +161,62 @@ class MultiMachineThreadMergeTest {
     }
 
     @Test
+    fun switchingDesktopPrimaryReusesTheOrderButUpdatesOwnershipAndRealActivity() {
+        val machines = listOf(env("win", "Windows"), env("mac", "Mac"))
+        val snapshots = machines.map { machine ->
+            InboxMachineSnapshot(
+                machine.id, machine.name, isCurrent = false, isSsh = false,
+                projects = listOf(Project("p1", "Project")),
+                threads = listOf(thread("same-id", machine.name), thread("other", "Second")),
+                syncedAtMillis = 1000L, isLive = true,
+            )
+        }
+        val cache = ThreadListDerivedCache()
+        var sorts = 0
+        fun merge(index: Int, rows: List<ThreadSummary> = snapshots[index].threads) = mergeMultiMachineThreads(
+            currentEnvironment = machines[index],
+            currentConnection = ConnectionStatus.Connected,
+            currentShellLive = true,
+            currentShellLoaded = true,
+            currentProjects = snapshots[index].projects,
+            currentThreads = rows,
+            currentRowProviders = emptyList(),
+            effectiveScopeIds = setOf("mac", "win"),
+            savedEnvironments = machines,
+            aggregation = aggregateInbox(snapshots, nowMillis = 1000L),
+            selectedProjectKey = null,
+            query = "",
+            filter = ThreadFilter.All,
+            nowMillis = 1000L,
+            preferCurrentMachine = false,
+            resolveShelves = { threads ->
+                cache.shelves(threads, null, 0, false, 1000L) {
+                    sorts++
+                    threadShelves(threads, 1000L, alreadyNormalized = true)
+                }
+            },
+        )
+        val first = merge(0)
+        val second = merge(1)
+        assertEquals(1, sorts)
+        assertEquals(first.projects, second.projects)
+        assertEquals(listOf("win", "mac"), second.scopedMachines.map { it.environmentId })
+        assertEquals(first.sections.flatMap { it.entries }.map { it.stableKey },
+            second.sections.flatMap { it.entries }.map { it.stableKey })
+        assertEquals("mac", second.scopedMachines.single { it.isCurrent }.environmentId)
+        for (entry in second.sections.flatMap { it.entries }) {
+            assertEquals(entry.environmentId == "mac", entry.isCurrentMachine)
+        }
+
+        val updated = merge(1, snapshots[1].threads.map {
+            if (it.id == "same-id") it.copy(pendingRequestKind = "approval") else it
+        })
+        assertEquals(2, sorts)
+        assertEquals(1, updated.counts[ThreadFilter.NeedsYou])
+        assertEquals(4, updated.totalListedCount)
+    }
+
+    @Test
     fun uiZoomNormalizesSnapsAndRoundTripsWireMap() {
         assertEquals(1.0f, normalizeUiZoom(Float.NaN), 0.001f)
         assertEquals(MIN_UI_ZOOM, normalizeUiZoom(0.2f), 0.001f)
